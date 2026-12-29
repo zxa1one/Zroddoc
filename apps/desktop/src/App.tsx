@@ -314,6 +314,23 @@ export default function App() {
     [formatPainter, handleEdit, showToast],
   );
 
+  const activeSectionIndex = useMemo(() => {
+    if (!session || session.document.sections.length <= 1) return 0;
+    const targetId = syncedActiveSelection?.paragraph.id;
+    if (!targetId) return session.document.sections.length - 1;
+    const idx = session.document.blocks.findIndex(
+      (b) => b.id === targetId || (b.type === 'table' && targetId.startsWith(`${b.id}:`)),
+    );
+    if (idx === -1) return session.document.sections.length - 1;
+    const match = session.document.sections.find(
+      (s) => idx >= s.startBlockIndex && idx <= s.endBlockIndex,
+    );
+    return match ? match.sectionIndex : session.document.sections.length - 1;
+  }, [session, syncedActiveSelection?.paragraph.id]);
+
+  const activeSectionPageSetup =
+    session?.document.sections[activeSectionIndex]?.pageSetup ?? session?.document.pageSetup;
+
   const resolvedMultiSelection = useMemo(
     () => (session ? resolveOrderedMultiSelection(session.document.blocks, multiSelection) : null),
     [multiSelection, session],
@@ -880,7 +897,9 @@ export default function App() {
         <FormatBar
           active={syncedActiveSelection}
           multiSelectionIds={resolvedMultiSelection?.targetIds}
-          pageSetup={session.document.pageSetup}
+          pageSetup={activeSectionPageSetup ?? session.document.pageSetup}
+          sections={session.document.sections}
+          activeSectionIndex={activeSectionIndex}
           showRuler={showRuler}
           formatPainter={formatPainter}
           installedFonts={installedFonts}

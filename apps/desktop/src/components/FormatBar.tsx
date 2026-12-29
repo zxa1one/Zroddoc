@@ -18,6 +18,7 @@ import {
   FileEdit,
   FileText,
   Grid3x3,
+  Hash,
   Highlighter,
   ImagePlus,
   IndentDecrease,
@@ -48,7 +49,13 @@ import {
   Underline,
   XCircle,
 } from 'lucide-react';
-import type { EditOperation, PageSetup, ParagraphBlock } from '@intact-office/core';
+import type {
+  EditOperation,
+  PageNumberFormat,
+  PageSetup,
+  ParagraphBlock,
+  SectionLayoutInfo,
+} from '@intact-office/core';
 import { cmToPt, ptToCm } from './PageRuler';
 import type { FormatPainterPayload } from './richPaste';
 import { getFormatAtSelection } from './richText';
@@ -69,6 +76,8 @@ interface FormatBarProps {
   active: ActiveSelectionContext | null;
   multiSelectionIds?: string[];
   pageSetup: PageSetup;
+  sections?: SectionLayoutInfo[];
+  activeSectionIndex?: number;
   showRuler: boolean;
   formatPainter: FormatPainterPayload | null;
   installedFonts: string[];
@@ -318,6 +327,8 @@ export const FormatBar: React.FC<FormatBarProps> = ({
   active,
   multiSelectionIds = [],
   pageSetup,
+  sections = [],
+  activeSectionIndex = 0,
   showRuler,
   formatPainter,
   installedFonts,
@@ -347,8 +358,13 @@ export const FormatBar: React.FC<FormatBarProps> = ({
     | 'paperSize'
     | 'columns'
     | 'sectionBreak'
+    | 'pageNumbers'
     | null
   >(null);
+  const [applyToAllSections, setApplyToAllSections] = useState(false);
+  const [pnFormat, setPnFormat] = useState<PageNumberFormat>(pageSetup.pageNumberFormat ?? 'decimal');
+  const [pnStart, setPnStart] = useState(String(pageSetup.pageNumberStart ?? 1));
+  const [pnDiffFirst, setPnDiffFirst] = useState(Boolean(pageSetup.differentFirstPage));
   const [fontSearch, setFontSearch] = useState('');
   const [hoverTable, setHoverTable] = useState<{ r: number; c: number }>({ r: 3, c: 3 });
   const [linkUrl, setLinkUrl] = useState('https://');
@@ -372,6 +388,23 @@ export const FormatBar: React.FC<FormatBarProps> = ({
       });
     }
   }, [openMenu, pageSetup]);
+
+  useEffect(() => {
+    if (openMenu === 'pageNumbers') {
+      setPnFormat(pageSetup.pageNumberFormat ?? 'decimal');
+      setPnStart(String(pageSetup.pageNumberStart ?? 1));
+      setPnDiffFirst(Boolean(pageSetup.differentFirstPage));
+    }
+  }, [openMenu, pageSetup]);
+
+  const applySectionPageSetup = (patch: Partial<PageSetup>) => {
+    void onFormatOp({
+      type: 'updatePageSetup',
+      pageSetup: patch,
+      sectionIndex: sections.length > 1 && !applyToAllSections ? activeSectionIndex : undefined,
+      applyToAllSections: sections.length > 1 && applyToAllSections,
+    });
+  };
 
   useEffect(() => {
     const close = (e: MouseEvent) => {
@@ -1422,6 +1455,23 @@ export const FormatBar: React.FC<FormatBarProps> = ({
 
       {ribbonTab === 'layout' && (
         <div className="format-bar-scroll">
+          {sections.length > 1 && (
+            <>
+              <button
+                className={`fmt-btn text-btn ${!applyToAllSections ? 'active' : ''}`}
+                onMouseDown={keepFocus}
+                onClick={() => setApplyToAllSections((v) => !v)}
+                title={
+                  applyToAllSections
+                    ? '当前更改作用于整篇所有分节（点击切为仅作用于当前节）'
+                    : `当前更改仅作用于第 ${activeSectionIndex + 1} 节（共 ${sections.length} 节，点击切为整篇应用）`
+                }
+              >
+                <span>{applyToAllSections ? `整篇 (${sections.length}节)` : `第 ${activeSectionIndex + 1}/${sections.length} 节`}</span>
+              </button>
+              <div className="fmt-divider" />
+            </>
+          )}
           {/* Page Margins Picker */}
           <div className="fmt-popover-anchor">
             <button
@@ -1449,14 +1499,11 @@ export const FormatBar: React.FC<FormatBarProps> = ({
                         key={preset.id}
                         className={`layout-preset-item ${isMatch ? 'selected' : ''}`}
                         onClick={() => {
-                          void onFormatOp({
-                            type: 'updatePageSetup',
-                            pageSetup: {
-                              marginTopPt: preset.marginTopPt,
-                              marginBottomPt: preset.marginBottomPt,
-                              marginLeftPt: preset.marginLeftPt,
-                              marginRightPt: preset.marginRightPt,
-                            },
+                          applySectionPageSetup({
+                            marginTopPt: preset.marginTopPt,
+                            marginBottomPt: preset.marginBottomPt,
+                            marginLeftPt: preset.marginLeftPt,
+                            marginRightPt: preset.marginRightPt,
                           });
                           setOpenMenu(null);
                         }}
@@ -1506,14 +1553,11 @@ export const FormatBar: React.FC<FormatBarProps> = ({
                     const left = Number.parseFloat(customMargins.left);
                     const right = Number.parseFloat(customMargins.right);
                     if ([top, bottom, left, right].some((n) => !Number.isFinite(n) || n < 0)) return;
-                    void onFormatOp({
-                      type: 'updatePageSetup',
-                      pageSetup: {
-                        marginTopPt: cmToPt(top),
-                        marginBottomPt: cmToPt(bottom),
-                        marginLeftPt: cmToPt(left),
-                        marginRightPt: cmToPt(right),
-                      },
+                    applySectionPageSetup({
+                      marginTopPt: cmToPt(top),
+                      marginBottomPt: cmToPt(bottom),
+                      marginLeftPt: cmToPt(left),
+                      marginRightPt: cmToPt(right),
                     });
                     setOpenMenu(null);
                   }}
@@ -1528,12 +1572,7 @@ export const FormatBar: React.FC<FormatBarProps> = ({
           <button
             className={`fmt-btn text-btn ${pageSetup.orientation === 'portrait' ? 'active' : ''}`}
             onMouseDown={keepFocus}
-            onClick={() =>
-              void onFormatOp({
-                type: 'updatePageSetup',
-                pageSetup: { orientation: 'portrait' },
-              })
-            }
+            onClick={() => applySectionPageSetup({ orientation: 'portrait' })}
             title="纵向纸张（Portrait）"
           >
             <RectangleVertical size={14} />
@@ -1542,12 +1581,7 @@ export const FormatBar: React.FC<FormatBarProps> = ({
           <button
             className={`fmt-btn text-btn ${pageSetup.orientation === 'landscape' ? 'active' : ''}`}
             onMouseDown={keepFocus}
-            onClick={() =>
-              void onFormatOp({
-                type: 'updatePageSetup',
-                pageSetup: { orientation: 'landscape' },
-              })
-            }
+            onClick={() => applySectionPageSetup({ orientation: 'landscape' })}
             title="横向纸张（Landscape）"
           >
             <RectangleHorizontal size={14} />
@@ -1578,13 +1612,10 @@ export const FormatBar: React.FC<FormatBarProps> = ({
                         key={size.id}
                         className={`layout-preset-item ${isSelected ? 'selected' : ''}`}
                         onClick={() => {
-                          void onFormatOp({
-                            type: 'updatePageSetup',
-                            pageSetup: {
-                              widthPt: isLand ? size.heightPt : size.widthPt,
-                              heightPt: isLand ? size.widthPt : size.heightPt,
-                              orientation: pageSetup.orientation,
-                            },
+                          applySectionPageSetup({
+                            widthPt: isLand ? size.heightPt : size.widthPt,
+                            heightPt: isLand ? size.widthPt : size.heightPt,
+                            orientation: pageSetup.orientation,
                           });
                           setOpenMenu(null);
                         }}
@@ -1630,13 +1661,10 @@ export const FormatBar: React.FC<FormatBarProps> = ({
                         key={opt.count}
                         className={`layout-preset-item ${isCur ? 'selected' : ''}`}
                         onClick={() => {
-                          void onFormatOp({
-                            type: 'updatePageSetup',
-                            pageSetup: {
-                              columnCount: opt.count,
-                              columnSpacePt: opt.spacePt,
-                              columnSeparator: opt.count > 1 ? pageSetup.columnSeparator : false,
-                            },
+                          applySectionPageSetup({
+                            columnCount: opt.count,
+                            columnSpacePt: opt.spacePt,
+                            columnSeparator: opt.count > 1 ? pageSetup.columnSeparator : false,
                           });
                           setOpenMenu(null);
                         }}
@@ -1652,10 +1680,7 @@ export const FormatBar: React.FC<FormatBarProps> = ({
                     className={`small-btn ${pageSetup.columnSeparator ? 'active' : ''}`}
                     style={{ width: '100%', marginTop: 6, justifyContent: 'center' }}
                     onClick={() => {
-                      void onFormatOp({
-                        type: 'updatePageSetup',
-                        pageSetup: { columnSeparator: !pageSetup.columnSeparator },
-                      });
+                      applySectionPageSetup({ columnSeparator: !pageSetup.columnSeparator });
                       setOpenMenu(null);
                     }}
                   >
@@ -1714,6 +1739,110 @@ export const FormatBar: React.FC<FormatBarProps> = ({
                     <span>在当前页原位开启新节（不换页）</span>
                   </button>
                 </div>
+              </div>
+            )}
+          </div>
+
+          {/* Page Numbers Picker */}
+          <div className="fmt-popover-anchor">
+            <button
+              className={`fmt-btn text-btn ${openMenu === 'pageNumbers' ? 'active' : ''}`}
+              onMouseDown={keepFocus}
+              onClick={() => setOpenMenu((m) => (m === 'pageNumbers' ? null : 'pageNumbers'))}
+              title="配置 Word 原生页码（支持罗马/阿拉伯数字、起始页码与首页不同）"
+            >
+              <Hash size={13} />
+              <span>页码</span>
+              <ChevronDown size={11} />
+            </button>
+            {openMenu === 'pageNumbers' && (
+              <div className="fmt-color-popover layout-popover" style={{ minWidth: 258 }}>
+                <div className="fmt-popover-title">页码格式与首页控制</div>
+                <div style={{ display: 'flex', gap: 4, marginBottom: 6 }}>
+                  {(
+                    [
+                      ['decimal', '1, 2, 3'],
+                      ['upperRoman', 'I, II, III'],
+                      ['lowerRoman', 'i, ii, iii'],
+                    ] as const
+                  ).map(([val, label]) => (
+                    <button
+                      key={val}
+                      className={`small-btn ${pnFormat === val ? 'active' : ''}`}
+                      style={{ flex: 1, justifyContent: 'center' }}
+                      onClick={() => setPnFormat(val)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>
+                  <label className="margin-field" style={{ flex: 1 }}>
+                    <span>起始页码</span>
+                    <input
+                      type="number"
+                      min="1"
+                      max="999"
+                      value={pnStart}
+                      onChange={(e) => setPnStart(e.target.value)}
+                    />
+                  </label>
+                  <button
+                    className={`small-btn ${pnDiffFirst ? 'active' : ''}`}
+                    onClick={() => setPnDiffFirst((v) => !v)}
+                    title="封面 / 第一页不显示页眉页脚与页码 (<w:titlePg/>)"
+                  >
+                    {pnDiffFirst ? '✓ 首页不同' : '首页不同'}
+                  </button>
+                </div>
+                <div className="fmt-popover-title">选择页码样式并插入</div>
+                <div className="layout-preset-list" onMouseDown={keepFocus}>
+                  {(
+                    [
+                      { pos: 'bottom-center', style: 'number', label: '底部居中（纯页码）', detail: '如：1 / I' },
+                      { pos: 'bottom-right', style: 'number', label: '底部右侧（纯页码）', detail: '适合报告 / 合同' },
+                      { pos: 'bottom-center', style: 'zh-page-of-total', label: '第 1 页 / 共 N 页', detail: '中文公文与标书常用' },
+                      { pos: 'bottom-center', style: 'page-of-total', label: '1 / N（页码 / 总页）', detail: '简洁双数字格式' },
+                    ] as const
+                  ).map((item) => (
+                    <button
+                      key={`${item.pos}-${item.style}`}
+                      className="layout-preset-item"
+                      onClick={() => {
+                        const startNum = Math.max(1, Number.parseInt(pnStart, 10) || 1);
+                        void onFormatOp({
+                          type: 'configurePageNumbers',
+                          enabled: true,
+                          position: item.pos,
+                          style: item.style,
+                          format: pnFormat,
+                          startAt: startNum,
+                          differentFirstPage: pnDiffFirst,
+                          sectionIndex: sections.length > 1 && !applyToAllSections ? activeSectionIndex : undefined,
+                        });
+                        setOpenMenu(null);
+                      }}
+                    >
+                      <strong>{item.label}</strong>
+                      <span>{item.detail}</span>
+                    </button>
+                  ))}
+                </div>
+                <button
+                  className="small-btn"
+                  style={{ width: '100%', marginTop: 6, justifyContent: 'center', color: '#dc2626' }}
+                  onClick={() => {
+                    void onFormatOp({
+                      type: 'configurePageNumbers',
+                      enabled: false,
+                      differentFirstPage: false,
+                      sectionIndex: sections.length > 1 && !applyToAllSections ? activeSectionIndex : undefined,
+                    });
+                    setOpenMenu(null);
+                  }}
+                >
+                  移除当前页码
+                </button>
               </div>
             )}
           </div>

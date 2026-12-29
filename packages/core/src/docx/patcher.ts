@@ -2285,26 +2285,9 @@ function serializeXmlAttrs(attrs: Record<string, string>): string {
     .join(' ');
 }
 
-/**
- * Surgically updates document page size, orientation (<w:pgSz>), and margins
- * (<w:pgMar>) inside the body's <w:sectPr>, preserving headers/footers,
- * columns, docGrid, page borders, and header/footer/gutter distances verbatim.
- */
-export function patchPageSetup(
-  xml: string,
-  patch: Partial<PageSetup>,
-): { xml: string; changed: boolean } {
-  const parsedDoc = parseXml(xml);
-  if (!parsedDoc.root) return { xml, changed: false };
-  const bodyEl = findChild(parsedDoc.root, 'w:body');
-  if (!bodyEl) return { xml, changed: false };
-
-  const existingSectPr = findChild(bodyEl, 'w:sectPr');
-  const rawSectPr = existingSectPr
-    ? xml.slice(existingSectPr.start, existingSectPr.end)
-    : '<w:sectPr></w:sectPr>';
+function patchSingleSectPrXml(rawSectPr: string, patch: Partial<PageSetup>): string {
   const parsedSect = parseXml(rawSectPr);
-  if (!parsedSect.root) return { xml, changed: false };
+  if (!parsedSect.root) return rawSectPr;
   const sectRoot = parsedSect.root;
 
   const cur = parsePageSetup(sectRoot);
@@ -2328,14 +2311,17 @@ export function patchPageSetup(
     patch.columnCount !== undefined ||
     patch.columnSpacePt !== undefined ||
     patch.columnSeparator !== undefined;
-  if (!touchSize && !touchMargins && !touchCols) return { xml, changed: false };
+  const touchPgNum =
+    patch.pageNumberFormat !== undefined || patch.pageNumberStart !== undefined;
+  const touchTitlePg = patch.differentFirstPage !== undefined;
+
+  if (!touchSize && !touchMargins && !touchCols && !touchPgNum && !touchTitlePg) return rawSectPr;
 
   let nextTop = patch.marginTopPt !== undefined ? Math.max(0, patch.marginTopPt) : cur.marginTopPt;
   let nextBottom = patch.marginBottomPt !== undefined ? Math.max(0, patch.marginBottomPt) : cur.marginBottomPt;
   let nextLeft = patch.marginLeftPt !== undefined ? Math.max(0, patch.marginLeftPt) : cur.marginLeftPt;
   let nextRight = patch.marginRightPt !== undefined ? Math.max(0, patch.marginRightPt) : cur.marginRightPt;
 
-  // Keep printable body at least 72pt x 72pt even when switching to smaller paper (e.g. A5).
   let marginsClamped = false;
   if (nextLeft + nextRight > widthPt - 72 && nextLeft + nextRight > 0) {
     const scale = Math.max(0, widthPt - 72) / (nextLeft + nextRight);
@@ -2353,7 +2339,9 @@ export function patchPageSetup(
   const sectPatches: XmlPatch[] = [];
   const existingPgSz = findChild(sectRoot, 'w:pgSz');
   const existingPgMar = findChild(sectRoot, 'w:pgMar');
+  const existingPgNumType = findChild(sectRoot, 'w:pgNumType');
   const existingCols = findChild(sectRoot, 'w:cols');
+  const existingTitlePg = findChild(sectRoot, 'w:titlePg');
 
   let pgSzXml: string | null = null;
   if (touchSize) {
@@ -2388,6 +2376,18 @@ export function patchPageSetup(
     pgMarXml = `<w:pgMar ${serializeXmlAttrs(attrs)}/>`;
   }
 
+  let pgNumXml: string | null = null;
+  if (touchPgNum) {
+    const attrs: Record<string, string> = existingPgNumType ? { ...existingPgNumType.attrs } : {};
+    const fmt = patch.pageNumberFormat ?? cur.pageNumberFormat ?? 'decimal';
+    attrs['w:fmt'] = fmt;
+    if (patch.pageNumberStart !== undefined) {
+      if (patch.pageNumberStart >= 1) attrs['w:start'] = String(Math.floor(patch.pageNumberStart));
+      else delete attrs['w:start'];
+    }
+    pgNumXml = `<w:pgNumType ${serializeXmlAttrs(attrs)}/>`;
+  }
+
   let colsXml: string | null = null;
   if (touchCols) {
     const nextCount = Math.max(1, Math.min(4, Math.round(patch.columnCount ?? cur.columnCount ?? 1)));
@@ -2403,6 +2403,17 @@ export function patchPageSetup(
     colsXml = `<w:cols ${serializeXmlAttrs(attrs)}/>`;
   }
 
+  const SECTPR_AFTER_PGNUM = new Set([
+    'w:cols',
+    'w:formProt',
+    'w:vAlign',
+    'w:noEndnote',
+    'w:titlePg',
+    'w:textDirection',
+    'w:bidi',
+    'w:rtlGutter',
+    'w:docGrid',
+  ]);
   const SECTPR_AFTER_COLS = new Set([
     'w:formProt',
     'w:vAlign',
@@ -2413,58 +2424,252 @@ export function patchPageSetup(
     'w:rtlGutter',
     'w:docGrid',
   ]);
+  const SECTPR_AFTER_TITLEPG = new Set([
+    'w:textDirection',
+    'w:bidi',
+    'w:rtlGutter',
+    'w:docGrid',
+  ]);
 
-  let updatedSectPr: string;
   if (sectRoot.selfClosing) {
-    updatedSectPr = `<w:sectPr>${pgSzXml ?? ''}${pgMarXml ?? ''}${colsXml ?? ''}</w:sectPr>`;
-  } else {
-    const insertAtPos = new Map<number, string>();
-    const addInsertion = (pos: number, chunk: string) => {
-      insertAtPos.set(pos, (insertAtPos.get(pos) ?? '') + chunk);
-    };
-    if (pgSzXml) {
-      if (existingPgSz) {
-        sectPatches.push({ start: existingPgSz.start, end: existingPgSz.end, replacement: pgSzXml });
-      } else {
-        const anchor = sectRoot.children.find((c) => SECTPR_AFTER_PGSZ.has(c.name));
-        addInsertion(anchor ? anchor.start : sectRoot.closeTagStart, pgSzXml);
-      }
-    }
-    if (pgMarXml) {
-      if (existingPgMar) {
-        sectPatches.push({ start: existingPgMar.start, end: existingPgMar.end, replacement: pgMarXml });
-      } else if (existingPgSz) {
-        addInsertion(existingPgSz.end, pgMarXml);
-      } else {
-        const anchor = sectRoot.children.find((c) => SECTPR_AFTER_PGMAR.has(c.name));
-        addInsertion(anchor ? anchor.start : sectRoot.closeTagStart, pgMarXml);
-      }
-    }
-    if (colsXml) {
-      if (existingCols) {
-        sectPatches.push({ start: existingCols.start, end: existingCols.end, replacement: colsXml });
-      } else {
-        const anchor = sectRoot.children.find((c) => SECTPR_AFTER_COLS.has(c.name));
-        addInsertion(anchor ? anchor.start : sectRoot.closeTagStart, colsXml);
-      }
-    }
-    for (const [pos, chunk] of insertAtPos.entries()) {
-      sectPatches.push({ start: pos, end: pos, replacement: chunk });
-    }
-    updatedSectPr = applyXmlPatches(rawSectPr, sectPatches);
+    const titleTag = touchTitlePg && patch.differentFirstPage ? '<w:titlePg/>' : '';
+    return `<w:sectPr>${pgSzXml ?? ''}${pgMarXml ?? ''}${pgNumXml ?? ''}${colsXml ?? ''}${titleTag}</w:sectPr>`;
   }
 
-  const nextXml = existingSectPr
-    ? applyXmlPatches(xml, [{ start: existingSectPr.start, end: existingSectPr.end, replacement: updatedSectPr }])
-    : bodyEl.selfClosing
-      ? applyXmlPatches(xml, [
-          { start: bodyEl.start, end: bodyEl.end, replacement: `<${bodyEl.name}${bodyEl.rawAttrs}>${updatedSectPr}</${bodyEl.name}>` },
-        ])
-      : applyXmlPatches(xml, [{ start: bodyEl.closeTagStart, end: bodyEl.closeTagStart, replacement: updatedSectPr }]);
+  const insertAtPos = new Map<number, string>();
+  const addInsertion = (pos: number, chunk: string) => {
+    insertAtPos.set(pos, (insertAtPos.get(pos) ?? '') + chunk);
+  };
+  if (pgSzXml) {
+    if (existingPgSz) {
+      sectPatches.push({ start: existingPgSz.start, end: existingPgSz.end, replacement: pgSzXml });
+    } else {
+      const anchor = sectRoot.children.find((c) => SECTPR_AFTER_PGSZ.has(c.name));
+      addInsertion(anchor ? anchor.start : sectRoot.closeTagStart, pgSzXml);
+    }
+  }
+  if (pgMarXml) {
+    if (existingPgMar) {
+      sectPatches.push({ start: existingPgMar.start, end: existingPgMar.end, replacement: pgMarXml });
+    } else if (existingPgSz) {
+      addInsertion(existingPgSz.end, pgMarXml);
+    } else {
+      const anchor = sectRoot.children.find((c) => SECTPR_AFTER_PGMAR.has(c.name));
+      addInsertion(anchor ? anchor.start : sectRoot.closeTagStart, pgMarXml);
+    }
+  }
+  if (pgNumXml) {
+    if (existingPgNumType) {
+      sectPatches.push({ start: existingPgNumType.start, end: existingPgNumType.end, replacement: pgNumXml });
+    } else {
+      const anchor = sectRoot.children.find((c) => SECTPR_AFTER_PGNUM.has(c.name));
+      addInsertion(anchor ? anchor.start : sectRoot.closeTagStart, pgNumXml);
+    }
+  }
+  if (colsXml) {
+    if (existingCols) {
+      sectPatches.push({ start: existingCols.start, end: existingCols.end, replacement: colsXml });
+    } else {
+      const anchor = sectRoot.children.find((c) => SECTPR_AFTER_COLS.has(c.name));
+      addInsertion(anchor ? anchor.start : sectRoot.closeTagStart, colsXml);
+    }
+  }
+  if (touchTitlePg) {
+    if (patch.differentFirstPage) {
+      if (!existingTitlePg) {
+        const anchor = sectRoot.children.find((c) => SECTPR_AFTER_TITLEPG.has(c.name));
+        addInsertion(anchor ? anchor.start : sectRoot.closeTagStart, '<w:titlePg/>');
+      } else {
+        sectPatches.push({ start: existingTitlePg.start, end: existingTitlePg.end, replacement: '<w:titlePg/>' });
+      }
+    } else if (existingTitlePg) {
+      sectPatches.push({ start: existingTitlePg.start, end: existingTitlePg.end, replacement: '' });
+    }
+  }
+  for (const [pos, chunk] of insertAtPos.entries()) {
+    sectPatches.push({ start: pos, end: pos, replacement: chunk });
+  }
+  return applyXmlPatches(rawSectPr, sectPatches);
+}
 
-  if (nextXml === xml) return { xml, changed: false };
+/**
+ * Surgically updates document page size, orientation (<w:pgSz>), margins (<w:pgMar>),
+ * columns (<w:cols>), page numbering (<w:pgNumType>), and <w:titlePg/> on either
+ * a specific section, all sections, or the document's main body <w:sectPr>.
+ */
+export function patchPageSetup(
+  xml: string,
+  patch: Partial<PageSetup>,
+  options?: { sectionIndex?: number; applyToAllSections?: boolean },
+): { xml: string; changed: boolean } {
+  const parsedDoc = parseXml(xml);
+  if (!parsedDoc.root) return { xml, changed: false };
+  const bodyEl = findChild(parsedDoc.root, 'w:body');
+  if (!bodyEl) return { xml, changed: false };
+
+  const allSectPrs: XmlElement[] = [];
+  for (const child of bodyEl.children) {
+    if (child.name === 'w:p') {
+      const pPr = findChild(child, 'w:pPr');
+      const pSect = pPr ? findChild(pPr, 'w:sectPr') : undefined;
+      if (pSect) allSectPrs.push(pSect);
+    }
+  }
+  const bodySectPr = findChild(bodyEl, 'w:sectPr');
+  if (bodySectPr) allSectPrs.push(bodySectPr);
+
+  if (allSectPrs.length === 0) {
+    const created = patchSingleSectPrXml('<w:sectPr></w:sectPr>', patch);
+    if (created === '<w:sectPr></w:sectPr>') return { xml, changed: false };
+    const nextXml = bodyEl.selfClosing
+      ? applyXmlPatches(xml, [
+          { start: bodyEl.start, end: bodyEl.end, replacement: `<${bodyEl.name}${bodyEl.rawAttrs}>${created}</${bodyEl.name}>` },
+        ])
+      : applyXmlPatches(xml, [{ start: bodyEl.closeTagStart, end: bodyEl.closeTagStart, replacement: created }]);
+    assertValidXml(nextXml);
+    return { xml: nextXml, changed: true };
+  }
+
+  let targets: XmlElement[];
+  if (options?.applyToAllSections) {
+    targets = allSectPrs;
+  } else if (options?.sectionIndex !== undefined && allSectPrs[options.sectionIndex]) {
+    targets = [allSectPrs[options.sectionIndex]];
+  } else {
+    targets = [allSectPrs[allSectPrs.length - 1]];
+  }
+
+  const patches: XmlPatch[] = [];
+  for (const sectEl of targets) {
+    const raw = xml.slice(sectEl.start, sectEl.end);
+    const updated = patchSingleSectPrXml(raw, patch);
+    if (updated !== raw) {
+      patches.push({ start: sectEl.start, end: sectEl.end, replacement: updated });
+    }
+  }
+  if (patches.length === 0) return { xml, changed: false };
+
+  const nextXml = applyXmlPatches(xml, patches);
   assertValidXml(nextXml);
   return { xml: nextXml, changed: true };
+}
+
+/**
+ * Ensures the target <w:sectPr> (or body's main <w:sectPr>) contains a default
+ * <w:footerReference w:type="default" r:id="..."/> pointing to `relId`.
+ */
+export function patchEnsureFooterReference(
+  xml: string,
+  relId: string,
+  sectionIndex?: number,
+): { xml: string; existingRelId?: string } {
+  const parsedDoc = parseXml(xml);
+  const bodyEl = parsedDoc.root ? findChild(parsedDoc.root, 'w:body') : undefined;
+  if (!bodyEl) return { xml };
+
+  const allSectPrs: XmlElement[] = [];
+  for (const child of bodyEl.children) {
+    if (child.name === 'w:p') {
+      const pPr = findChild(child, 'w:pPr');
+      const pSect = pPr ? findChild(pPr, 'w:sectPr') : undefined;
+      if (pSect) allSectPrs.push(pSect);
+    }
+  }
+  const bodySect = findChild(bodyEl, 'w:sectPr');
+  if (bodySect) allSectPrs.push(bodySect);
+  const targetSect =
+    sectionIndex !== undefined && allSectPrs[sectionIndex]
+      ? allSectPrs[sectionIndex]
+      : allSectPrs[allSectPrs.length - 1];
+  if (!targetSect) return { xml };
+
+  const existingFooterRef = findChildren(targetSect, 'w:footerReference').find(
+    (ref) => (getAttr(ref, 'type') ?? 'default').toLowerCase() === 'default',
+  );
+  if (existingFooterRef) {
+    return { xml, existingRelId: getAttr(existingFooterRef, 'id') };
+  }
+
+  const tag = `<w:footerReference w:type="default" r:id="${escapeXmlAttr(relId)}"/>`;
+  const nextXml = targetSect.selfClosing
+    ? applyXmlPatches(xml, [{ start: targetSect.start, end: targetSect.end, replacement: `<w:sectPr>${tag}</w:sectPr>` }])
+    : applyXmlPatches(xml, [{ start: targetSect.openTagEnd, end: targetSect.openTagEnd, replacement: tag }]);
+  assertValidXml(nextXml);
+  return { xml: nextXml };
+}
+
+/**
+ * Builds or removes a genuine Word OOXML page-number paragraph (using native
+ * <w:fldChar> PAGE / NUMPAGES fields) inside a footer XML part.
+ */
+export function patchFooterPageNumbers(
+  footerXml: string,
+  options: {
+    enabled: boolean;
+    position?: 'bottom-center' | 'bottom-right' | 'bottom-left';
+    style?: 'number' | 'page-of-total' | 'zh-page-of-total';
+  },
+): { xml: string; changed: boolean } {
+  const parsed = parseXml(footerXml);
+  if (!parsed.root) return { xml: footerXml, changed: false };
+
+  const isPageNumberParagraph = (pEl: XmlElement) => {
+    const instrs = collectDescendants(pEl, (n) => n.name === 'w:instrText').map((n) => n.directText);
+    const simpleInstrs = collectDescendants(pEl, (n) => n.name === 'w:fldSimple').map((n) => getAttr(n, 'instr') ?? '');
+    return [...instrs, ...simpleInstrs].some((s) => /\bPAGE\b/i.test(s));
+  };
+
+  const pEls = findChildren(parsed.root, 'w:p');
+  const existingPn = pEls.find(isPageNumberParagraph);
+
+  if (!options.enabled) {
+    if (!existingPn) return { xml: footerXml, changed: false };
+    const replacement = pEls.length === 1 ? '<w:p/>' : '';
+    const nextXml = applyXmlPatches(footerXml, [{ start: existingPn.start, end: existingPn.end, replacement }]);
+    assertValidXml(nextXml);
+    return { xml: nextXml, changed: true };
+  }
+
+  const align =
+    options.position === 'bottom-left' ? 'left' : options.position === 'bottom-right' ? 'right' : 'center';
+  const rPr = '<w:rPr><w:color w:val="64748B"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr>';
+  const fieldRun = (field: 'PAGE' | 'NUMPAGES') =>
+    `<w:r>${rPr}<w:fldChar w:fldCharType="begin"/></w:r>` +
+    `<w:r>${rPr}<w:instrText xml:space="preserve"> ${field} </w:instrText></w:r>` +
+    `<w:r>${rPr}<w:fldChar w:fldCharType="separate"/></w:r>` +
+    `<w:r>${rPr}<w:t>1</w:t></w:r>` +
+    `<w:r>${rPr}<w:fldChar w:fldCharType="end"/></w:r>`;
+
+  let runsXml: string;
+  if (options.style === 'zh-page-of-total') {
+    runsXml =
+      `<w:r>${rPr}<w:t xml:space="preserve">第 </w:t></w:r>` +
+      fieldRun('PAGE') +
+      `<w:r>${rPr}<w:t xml:space="preserve"> 页 / 共 </w:t></w:r>` +
+      fieldRun('NUMPAGES') +
+      `<w:r>${rPr}<w:t xml:space="preserve"> 页</w:t></w:r>`;
+  } else if (options.style === 'page-of-total') {
+    runsXml =
+      fieldRun('PAGE') +
+      `<w:r>${rPr}<w:t xml:space="preserve"> / </w:t></w:r>` +
+      fieldRun('NUMPAGES');
+  } else {
+    runsXml = fieldRun('PAGE');
+  }
+
+  const newPXml = `<w:p><w:pPr><w:jc w:val="${align}"/></w:pPr>${runsXml}</w:p>`;
+  let nextXml: string;
+  if (existingPn) {
+    nextXml = applyXmlPatches(footerXml, [{ start: existingPn.start, end: existingPn.end, replacement: newPXml }]);
+  } else if (parsed.root.selfClosing) {
+    nextXml = footerXml.replace(/\/>$/, `>${newPXml}</${parsed.root.name}>`);
+  } else {
+    nextXml = applyXmlPatches(footerXml, [
+      { start: parsed.root.closeTagStart, end: parsed.root.closeTagStart, replacement: newPXml },
+    ]);
+  }
+  assertValidXml(nextXml);
+  return { xml: nextXml, changed: nextXml !== footerXml };
 }
 
 function buildRichRunXml(run: RichPasteRun, baseRPrXml: string): string {

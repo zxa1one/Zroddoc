@@ -306,6 +306,19 @@ export function renderRichParagraphInto(
       continue;
     }
 
+    if (seg.kind === 'field') {
+      const chip = doc.createElement('span');
+      chip.className = 'protected-chip';
+      chip.setAttribute('contenteditable', 'false');
+      chip.setAttribute('data-rich-noneditable', 'true');
+      chip.textContent = seg.fieldKind === 'page' ? '[页码]' : '[总页数]';
+      frag.appendChild(chip);
+      protectedCount++;
+      lastWasLineBreak = false;
+      lastWasNonEditable = true;
+      continue;
+    }
+
     if (seg.kind === 'protected') {
       if (seg.category === 'equation' && seg.mathHtml) {
         const box = doc.createElement('span');

@@ -3,7 +3,7 @@ export { IntactDocxSession, type SessionOptions } from './docx/session.js';
 export { createSampleDocx } from './docx/sample.js';
 export { createNewDocx, type DocxTemplateKind } from './docx/templates.js';
 export { renderOmmlToHtml } from './docx/omml.js';
-export { WINDOWS_STANDARD_FONTS } from './docx/styles.js';
+export { WINDOWS_STANDARD_FONTS, formatPageNumberValue } from './docx/styles.js';
 export {
   parseXml,
   validateXmlWellFormed,

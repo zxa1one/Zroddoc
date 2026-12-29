@@ -2,6 +2,7 @@ import type {
   ChangeRecord,
   DocxDocumentModel,
   EditOperation,
+  PageSetup,
   ParagraphBlock,
   SaveVerificationReport,
 } from '../types.js';
@@ -32,6 +33,8 @@ import {
   patchDeleteParagraph,
   patchDeleteTableColumn,
   patchDeleteTableRow,
+  patchEnsureFooterReference,
+  patchFooterPageNumbers,
   patchInsertHyperlinkInParagraph,
   patchInsertImageAfter,
   patchInsertPageBreakAfter,
@@ -687,24 +690,124 @@ export class IntactDocxSession {
       const partPath = 'word/document.xml';
       const curXml = this.getCurrentXml(partPath);
       if (!curXml) throw new Error('Missing word/document.xml');
-      const res = patchPageSetup(curXml, op.pageSetup);
+      const res = patchPageSetup(curXml, op.pageSetup, {
+        sectionIndex: op.sectionIndex,
+        applyToAllSections: op.applyToAllSections,
+      });
       if (!res.changed) return { changed: false };
       this.pushUndoSnapshot();
       this.xmlOverrides.set(partPath, res.xml);
       this.cachedDoc = null;
-      const next = this.getDocument().pageSetup;
+      const docAfter = this.getDocument();
+      const next =
+        op.sectionIndex !== undefined && docAfter.sections[op.sectionIndex]
+          ? docAfter.sections[op.sectionIndex].pageSetup
+          : docAfter.pageSetup;
       const cm = (pt: number) => `${Math.round((pt / 28.3465) * 100) / 100}cm`;
       const colSummary = next.columnCount && next.columnCount > 1 ? ` · ${next.columnCount} 栏` : '';
+      const secLabel =
+        op.applyToAllSections
+          ? '（整篇所有节）'
+          : op.sectionIndex !== undefined
+            ? `（第 ${op.sectionIndex + 1} 节）`
+            : '';
       const record: ChangeRecord = {
         id: `chg-${this.changeSeq++}`,
         targetId: 'document:pageSetup',
-        targetLabel: '页面设置',
+        targetLabel: `页面设置${secLabel}`,
         kind: op.type,
         before: '原页面设置',
         after: `${Math.round(next.widthPt)}×${Math.round(next.heightPt)}pt (${next.orientation === 'landscape' ? '横向' : '纵向'}${colSummary}) · 边距 上${cm(next.marginTopPt)} 下${cm(next.marginBottomPt)} 左${cm(next.marginLeftPt)} 右${cm(next.marginRightPt)}`,
         timestamp: new Date().toISOString(),
       };
       this.changes.push(record);
+      return { changed: true, change: record };
+    }
+
+    if (op.type === 'configurePageNumbers') {
+      const partPath = 'word/document.xml';
+      const curXml = this.getCurrentXml(partPath);
+      if (!curXml) throw new Error('Missing word/document.xml');
+      const previous = this.snapshot();
+
+      let docXml = curXml;
+      const sectPatch: Partial<PageSetup> = {};
+      if (op.format !== undefined) sectPatch.pageNumberFormat = op.format;
+      if (op.startAt !== undefined) sectPatch.pageNumberStart = op.startAt;
+      if (op.differentFirstPage !== undefined) sectPatch.differentFirstPage = op.differentFirstPage;
+
+      if (Object.keys(sectPatch).length > 0) {
+        docXml = patchPageSetup(docXml, sectPatch, {
+          sectionIndex: op.sectionIndex,
+          applyToAllSections: op.sectionIndex === undefined,
+        }).xml;
+      }
+
+      // Resolve or create the default footer part
+      const relsXmlBefore = this.getCurrentXml('word/_rels/document.xml.rels');
+      const relMap = new Map<string, string>();
+      if (relsXmlBefore) {
+        const parsedRels = parseXml(relsXmlBefore);
+        if (parsedRels.root) {
+          for (const r of findChildren(parsedRels.root, 'Relationship')) {
+            const id = getAttr(r, 'Id');
+            const target = getAttr(r, 'Target');
+            if (id && target) relMap.set(id, target);
+          }
+        }
+      }
+
+      const probe = patchEnsureFooterReference(docXml, '__probe__', op.sectionIndex);
+      let footerPartPath: string;
+      if (probe.existingRelId && relMap.has(probe.existingRelId)) {
+        const relTarget = relMap.get(probe.existingRelId)!;
+        footerPartPath = relTarget.startsWith('word/') ? relTarget : `word/${relTarget.replace(/^\//, '')}`;
+      } else {
+        footerPartPath = 'word/footer1.xml';
+        if (!this.getCurrentXml(footerPartPath)) {
+          this.xmlOverrides.set(
+            footerPartPath,
+            `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p/></w:ftr>`,
+          );
+          this.ensureContentTypeOverride(
+            '/word/footer1.xml',
+            'application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml',
+          );
+        }
+        const newRelId = this.ensureDocumentRelationship(
+          'http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer',
+          'footer1.xml',
+        );
+        docXml = patchEnsureFooterReference(docXml, newRelId, op.sectionIndex).xml;
+      }
+
+      const footerXml =
+        this.getCurrentXml(footerPartPath) ??
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p/></w:ftr>`;
+      const patchedFooter = patchFooterPageNumbers(footerXml, {
+        enabled: op.enabled,
+        position: op.position,
+        style: op.style,
+      });
+
+      this.xmlOverrides.set(partPath, docXml);
+      if (patchedFooter.changed || !this.archive.entries.has(footerPartPath)) {
+        this.xmlOverrides.set(footerPartPath, patchedFooter.xml);
+      }
+      this.pushUndoSnapshot(previous);
+      const record: ChangeRecord = {
+        id: `chg-${this.changeSeq++}`,
+        targetId: 'document:pageNumbers',
+        targetLabel: '页码设置',
+        kind: op.type,
+        before: '原页码配置',
+        after: op.enabled
+          ? `启用 Word 原生页码 (${op.format ?? 'decimal'}${op.differentFirstPage ? ' · 首页不同' : ''})`
+          : '移除页码',
+        timestamp: new Date().toISOString(),
+      };
+      this.changes.push(record);
+      this.cachedDoc = null;
       return { changed: true, change: record };
     }
 

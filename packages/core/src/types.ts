@@ -21,6 +21,8 @@ export interface TrackChangeMeta {
 
 export type ImageWrapMode = 'inline' | 'square-left' | 'square-right' | 'top-bottom';
 
+export type PageNumberFormat = 'decimal' | 'upperRoman' | 'lowerRoman';
+
 export type ParagraphSegment =
   | {
       kind: 'text';
@@ -28,6 +30,12 @@ export type ParagraphSegment =
       format: RunFormat;
       trackChange?: TrackChangeMeta;
       hyperlink?: string;
+    }
+  | {
+      kind: 'field';
+      fieldKind: 'page' | 'numpages';
+      fallbackText: string;
+      format: RunFormat;
     }
   | {
       kind: 'image';
@@ -163,6 +171,16 @@ export interface PageSetup {
   columnCount?: number;
   columnSpacePt?: number;
   columnSeparator?: boolean;
+  pageNumberFormat?: PageNumberFormat;
+  pageNumberStart?: number;
+  differentFirstPage?: boolean;
+}
+
+export interface SectionLayoutInfo {
+  sectionIndex: number;
+  startBlockIndex: number;
+  endBlockIndex: number;
+  pageSetup: PageSetup;
 }
 
 export interface StyleDefinition {
@@ -220,6 +238,7 @@ export interface DocxDocumentModel {
   /** Extension for lossless saves, including older copies with a mislabeled suffix. */
   saveExtension: 'docx' | 'docm';
   pageSetup: PageSetup;
+  sections: SectionLayoutInfo[];
   headers: HeaderFooterPart[];
   footers: HeaderFooterPart[];
   blocks: DocBlock[];
@@ -383,6 +402,18 @@ export type EditOperation =
   | {
       type: 'updatePageSetup';
       pageSetup: Partial<PageSetup>;
+      sectionIndex?: number;
+      applyToAllSections?: boolean;
+    }
+  | {
+      type: 'configurePageNumbers';
+      enabled: boolean;
+      position?: 'bottom-center' | 'bottom-right' | 'bottom-left';
+      style?: 'number' | 'page-of-total' | 'zh-page-of-total';
+      format?: PageNumberFormat;
+      startAt?: number;
+      differentFirstPage?: boolean;
+      sectionIndex?: number;
     }
   | {
       type: 'insertParagraphAfter';

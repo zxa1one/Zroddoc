@@ -1,4 +1,11 @@
-import type { DocBlock, PageSetup, ParagraphBlock, ParagraphSegment, TableBlock } from '@intact-office/core';
+import type {
+  DocBlock,
+  PageSetup,
+  ParagraphBlock,
+  ParagraphSegment,
+  SectionLayoutInfo,
+  TableBlock,
+} from '@intact-office/core';
 
 const PX = 96 / 72;
 const MIN_BODY_PX = 72;
@@ -81,8 +88,91 @@ function paragraphPiece(p: ParagraphBlock, segments: ParagraphSegment[], start: 
   return { ...piece(block), start, first };
 }
 
-// Separate flows retain intentional empty pages, including consecutive manual breaks
-// and next-page section breaks.
+export interface SectionFlow {
+  sectionIndex: number;
+  fragments: Fragment[];
+}
+
+export interface MeasuredPage {
+  sectionIndex: number;
+  fragments: Fragment[];
+}
+
+export function sectionFlows(blocks: DocBlock[], sections: SectionLayoutInfo[]): SectionFlow[] {
+  const secOf = (blockIndex: number): number => {
+    for (const s of sections) {
+      if (blockIndex >= s.startBlockIndex && blockIndex <= s.endBlockIndex) return s.sectionIndex;
+    }
+    return Math.max(0, sections.length - 1);
+  };
+
+  const flows: SectionFlow[] = [{ sectionIndex: secOf(0), fragments: [] }];
+  blocks.forEach((block, blockIndex) => {
+    const isLastBlock = blockIndex === blocks.length - 1;
+    const curSec = secOf(blockIndex);
+    if (flows.at(-1)!.sectionIndex !== curSec) {
+      if (flows.at(-1)!.fragments.length === 0) flows.at(-1)!.sectionIndex = curSec;
+      else flows.push({ sectionIndex: curSec, fragments: [] });
+    }
+    if (block.type === 'paragraph' && block.pageBreakBefore && flows.at(-1)!.fragments.length) {
+      flows.push({ sectionIndex: curSec, fragments: [] });
+    }
+    if (block.type !== 'paragraph' || !block.segments.some(s => s.kind === 'break' && s.breakType === 'page')) {
+      flows.at(-1)!.fragments.push(piece(block));
+    } else {
+      let start = 0;
+      let first = true;
+      let segments: ParagraphSegment[] = [];
+      let emittedBeforeBreak = false;
+      for (const seg of block.segments) {
+        if (seg.kind === 'break' && seg.breakType === 'page') {
+          if (segments.length) {
+            const part = paragraphPiece(block, segments, start, first, false);
+            flows.at(-1)!.fragments.push(part);
+            start += segments.map(editableText).join('').length;
+            first = false;
+            emittedBeforeBreak = true;
+          }
+          flows.push({ sectionIndex: curSec, fragments: [] });
+          segments = [];
+        } else {
+          segments.push(seg);
+        }
+      }
+      if (segments.length) {
+        flows.at(-1)!.fragments.push(paragraphPiece(block, segments, start, first, true));
+      } else if (!emittedBeforeBreak && isLastBlock) {
+        flows.at(-1)!.fragments.push(paragraphPiece(block, [], 0, true, true));
+      }
+    }
+    if (block.type === 'paragraph' && block.sectionBreakNextPage && !isLastBlock) {
+      flows.push({ sectionIndex: secOf(blockIndex + 1), fragments: [] });
+    }
+  });
+  return flows;
+}
+
+export function measureSectionPages(
+  root: HTMLElement,
+  flows: SectionFlow[],
+  sections: SectionLayoutInfo[],
+  fallbackPageSetup: PageSetup,
+): MeasuredPage[] {
+  const allPages: MeasuredPage[] = [];
+  flows.forEach((flow, flowIndex) => {
+    const container = root.children[flowIndex] as HTMLElement | undefined;
+    if (!container) return;
+    const secSetup = sections[flow.sectionIndex]?.pageSetup ?? fallbackPageSetup;
+    const geo = pageGeometry(secSetup);
+    // Wrap single flow container into a temporary proxy with one child matching measurePages's contract
+    const fakeRoot = { children: [container] } as unknown as HTMLElement;
+    const measured = measurePages(fakeRoot, [flow.fragments], geo.columnWidth, geo.columnCount);
+    for (const pageFrags of measured) {
+      allPages.push({ sectionIndex: flow.sectionIndex, fragments: pageFrags });
+    }
+  });
+  return allPages.length > 0 ? allPages : [{ sectionIndex: 0, fragments: [] }];
+}
 export function pageFlows(blocks: DocBlock[]): Fragment[][] {
   const flows: Fragment[][] = [[]];
   blocks.forEach((block, blockIndex) => {

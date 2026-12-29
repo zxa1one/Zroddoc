@@ -12,6 +12,7 @@ import type {
   ParagraphSegment,
   ProtectedFeatureItem,
   RunFormat,
+  SectionLayoutInfo,
   TableBlock,
   TableBorderSpec,
   TableCellModel,
@@ -313,6 +314,13 @@ export function parseParagraphElement(
   const sectionType = sectionTypeEl ? getAttr(sectionTypeEl, 'val')?.toLowerCase() : undefined;
   const sectionBreakNextPage = Boolean(pSectPr && sectionType !== 'continuous');
   const commentIds: string[] = [];
+  let fieldState: { phase: 'instr' | 'result'; instr: string; emitted: boolean } | null = null;
+
+  const detectPageFieldKind = (instr: string): 'page' | 'numpages' | null => {
+    const m = /^\s*(PAGE|NUMPAGES)\b/i.exec(instr.trim());
+    if (!m) return null;
+    return m[1].toLowerCase() as 'page' | 'numpages';
+  };
 
   const walkInline = (
     container: XmlElement,
@@ -330,6 +338,52 @@ export function parseParagraphElement(
         continue;
       }
       if (child.name === 'w:r') {
+        const fldChar = findChild(child, 'w:fldChar');
+        const instrEl = findChild(child, 'w:instrText');
+        if (fldChar) {
+          const fType = getAttr(fldChar, 'fldCharType');
+          if (fType === 'begin') {
+            hasProtected = true;
+            ctx.protectedCounts.fields++;
+            fieldState = { phase: 'instr', instr: '', emitted: false };
+            continue;
+          }
+          if (fType === 'separate' && fieldState) {
+            fieldState.phase = 'result';
+            continue;
+          }
+          if (fType === 'end' && fieldState) {
+            const fk = detectPageFieldKind(fieldState.instr);
+            if (fk && !fieldState.emitted) {
+              const rFmt = mergeRunFormats(defaultFormat, parseRunProperties(findChild(child, 'w:rPr')));
+              segments.push({ kind: 'field', fieldKind: fk, fallbackText: '1', format: rFmt });
+            }
+            fieldState = null;
+            continue;
+          }
+        }
+        if (instrEl && fieldState && fieldState.phase === 'instr') {
+          fieldState.instr += instrEl.directText;
+          continue;
+        }
+        if (fieldState && fieldState.phase === 'result') {
+          const fk = detectPageFieldKind(fieldState.instr);
+          if (fk) {
+            if (!fieldState.emitted) {
+              const rFmt = mergeRunFormats(defaultFormat, parseRunProperties(findChild(child, 'w:rPr')));
+              const tEl = findChild(child, 'w:t');
+              segments.push({
+                kind: 'field',
+                fieldKind: fk,
+                fallbackText: tEl?.directText || '1',
+                format: rFmt,
+              });
+              fieldState.emitted = true;
+            }
+            continue;
+          }
+        }
+
         const res = parseRunElement(child, defaultFormat, rels, partPath, ctx, trackChange, hyperlink);
         for (const s of res.segments) {
           if (s.kind === 'protected' && s.category === 'comment' && s.refId) {
@@ -385,7 +439,17 @@ export function parseParagraphElement(
       } else if (child.name === 'w:fldSimple') {
         hasProtected = true;
         ctx.protectedCounts.fields++;
-        walkInline(child, trackChange, hyperlink);
+        const fk = detectPageFieldKind(getAttr(child, 'instr') ?? '');
+        if (fk) {
+          const firstR = findChild(child, 'w:r');
+          const rFmt = mergeRunFormats(defaultFormat, parseRunProperties(firstR ? findChild(firstR, 'w:rPr') : undefined));
+          const fallback = collectDescendants(child, (n) => n.name === 'w:t')
+            .map((t) => t.directText)
+            .join('') || '1';
+          segments.push({ kind: 'field', fieldKind: fk, fallbackText: fallback, format: rFmt });
+        } else {
+          walkInline(child, trackChange, hyperlink);
+        }
       } else if (child.name === 'w:smartTag') {
         walkInline(child, trackChange, hyperlink);
       }
@@ -708,6 +772,8 @@ export function parseDocxArchive(
 
   const blocks: DocBlock[] = [];
   const outline: OutlineItem[] = [];
+  const sections: SectionLayoutInfo[] = [];
+  let sectionStartBlock = 0;
   let pCounter = 0;
   let tCounter = 0;
 
@@ -724,6 +790,17 @@ export function parseDocxArchive(
             text: pBlock.plainText.trim(),
           });
         }
+        const pPrEl = findChild(child, 'w:pPr');
+        const pSectPr = pPrEl ? findChild(pPrEl, 'w:sectPr') : undefined;
+        if (pSectPr) {
+          sections.push({
+            sectionIndex: sections.length,
+            startBlockIndex: sectionStartBlock,
+            endBlockIndex: blocks.length - 1,
+            pageSetup: parsePageSetup(pSectPr),
+          });
+          sectionStartBlock = blocks.length;
+        }
       } else if (child.name === 'w:tbl') {
         const tid = `body:t:${tCounter++}`;
         blocks.push(parseTableElement(child, tid, 'word/document.xml', mainRels, ctx));
@@ -739,12 +816,21 @@ export function parseDocxArchive(
 
   const sectPr = findChild(bodyEl, 'w:sectPr');
   const pageSetup = parsePageSetup(sectPr);
+  sections.push({
+    sectionIndex: sections.length,
+    startBlockIndex: Math.min(sectionStartBlock, Math.max(0, blocks.length - 1)),
+    endBlockIndex: Math.max(sectionStartBlock, blocks.length - 1),
+    pageSetup,
+  });
 
-  // Parse headers and footers
+  // Parse headers and footers (including parts newly added via xmlOverrides)
   const headers: HeaderFooterPart[] = [];
   const footers: HeaderFooterPart[] = [];
+  const allCandidatePaths = [
+    ...new Set([...archive.originalOrder, ...(options.xmlOverrides?.keys() ?? [])]),
+  ];
 
-  for (const path of archive.originalOrder) {
+  for (const path of allCandidatePaths) {
     const isHeader = /^word\/header\d*\.xml$/i.test(path);
     const isFooter = /^word\/footer\d*\.xml$/i.test(path);
     if (!isHeader && !isFooter) continue;
@@ -760,7 +846,9 @@ export function parseDocxArchive(
       const pid = `${isHeader ? 'hdr' : 'ftr'}:${shortName}:p:${i}`;
       hfParas.push(parseParagraphElement(pEls[i], pid, path, hfRels, ctx));
     }
-    const nonEmpty = hfParas.some((p) => p.plainText.trim().length > 0);
+    const nonEmpty = hfParas.some(
+      (p) => p.plainText.trim().length > 0 || p.segments.some((s) => s.kind === 'field'),
+    );
     if (nonEmpty) {
       const item: HeaderFooterPart = {
         partPath: path,
@@ -906,6 +994,7 @@ export function parseDocxArchive(
     fileName: options.fileName ?? 'Untitled.docx',
     saveExtension: useDocm ? 'docm' : 'docx',
     pageSetup,
+    sections,
     headers,
     footers,
     blocks,

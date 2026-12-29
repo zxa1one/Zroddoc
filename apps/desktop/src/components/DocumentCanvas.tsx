@@ -1,11 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CopyPlus, Lock, MessageSquare, Trash2 } from 'lucide-react';
-import type {
-  DocxDocumentModel,
-  EditOperation,
-  PageSetup,
-  ParagraphBlock,
-  TableBlock,
+import {
+  formatPageNumberValue,
+  type DocxDocumentModel,
+  type EditOperation,
+  type PageSetup,
+  type ParagraphBlock,
+  type TableBlock,
 } from '@intact-office/core';
 import type { ParagraphDraft } from '../../electron/recovery.js';
 import { PageRuler, ptToCm } from './PageRuler';
@@ -16,12 +17,13 @@ import {
 import { hasRichFormatting, parseHtmlToRichParagraphs } from './richPaste';
 import {
   COLUMN_GAP,
-  measurePages,
-  pageFlows,
+  measureSectionPages,
   pageGeometry,
   resolveTableColumnWidths,
   rowGroups,
+  sectionFlows,
   type Fragment,
+  type MeasuredPage,
 } from './pagination';
 import {
   PT_TO_PX,
@@ -97,6 +99,8 @@ interface EditableParagraphProps {
   omitId?: boolean;
   fragmentStart?: number;
   multiSelRange?: { start: number; end: number };
+  livePageNumber?: string;
+  liveTotalPages?: string;
   editorHeight?: number;
   initialOffset?: number;
   media: DocxDocumentModel['media'];
@@ -139,6 +143,8 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
   omitId,
   fragmentStart = 0,
   multiSelRange,
+  livePageNumber,
+  liveTotalPages,
   editorHeight,
   initialOffset,
   media,
@@ -959,6 +965,23 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
                     </span>
                   );
                 }
+                if (seg.kind === 'field') {
+                  const css = runFormatToCss(seg.format);
+                  const val =
+                    seg.fieldKind === 'page'
+                      ? (livePageNumber ?? seg.fallbackText)
+                      : (liveTotalPages ?? seg.fallbackText);
+                  return (
+                    <span
+                      key={idx}
+                      className="live-page-field"
+                      style={css}
+                      title={seg.fieldKind === 'page' ? 'Word 原生动态页码域 (PAGE)' : 'Word 原生总页数域 (NUMPAGES)'}
+                    >
+                      {val}
+                    </span>
+                  );
+                }
                 if (seg.kind === 'image') {
                   return renderImageSegment(seg, idx);
                 }
@@ -1305,32 +1328,41 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
   const visibleHeaders = expandHeaders ? document.headers : document.headers.slice(0, 1);
   const visibleFooters = expandFooters ? document.footers : document.footers.slice(0, 1);
 
-  const geometry = pageGeometry(document.pageSetup);
-  const {
-    width,
-    height,
-    top,
-    bottom,
-    left,
-    right,
-    bodyWidth,
-    bodyHeight,
-    columnCount,
-    columnSpacePx,
-    columnWidth,
-  } = geometry;
-  const flows = useMemo(() => pageView ? pageFlows(document.blocks) : [], [pageView, document.blocks]);
+  const sections = document.sections;
+  const activeSecIndex = useMemo(() => {
+    if (!activeTargetId || sections.length <= 1) return Math.max(0, sections.length - 1);
+    const idx = document.blocks.findIndex((b) =>
+      b.id === activeTargetId || (b.type === 'table' && activeTargetId.startsWith(`${b.id}:`)),
+    );
+    if (idx === -1) return Math.max(0, sections.length - 1);
+    const match = sections.find((s) => idx >= s.startBlockIndex && idx <= s.endBlockIndex);
+    return match ? match.sectionIndex : Math.max(0, sections.length - 1);
+  }, [activeTargetId, document.blocks, sections]);
+
+  const activeSectionSetup = sections[activeSecIndex]?.pageSetup ?? document.pageSetup;
+  const geometry = pageGeometry(activeSectionSetup);
+  const { width, bodyHeight, columnWidth } = geometry;
+  const flows = useMemo(
+    () => (pageView ? sectionFlows(document.blocks, sections) : []),
+    [pageView, document.blocks, sections],
+  );
   const originals = useMemo(() => new Map(document.blocks.map(b => [b.id, b])), [document.blocks]);
   const measureRef = useRef<HTMLDivElement>(null);
-  const [pages, setPages] = useState<Fragment[][]>([]);
+  const [pages, setPages] = useState<MeasuredPage[]>([]);
   const [clicked, setClicked] = useState<{ id: string; offset: number } | null>(null);
+  const sectionSig = sections
+    .map(
+      (s) =>
+        `${s.sectionIndex}:${s.pageSetup.widthPt}:${s.pageSetup.heightPt}:${s.pageSetup.marginTopPt}:${s.pageSetup.marginRightPt}:${s.pageSetup.marginBottomPt}:${s.pageSetup.marginLeftPt}:${s.pageSetup.columnCount ?? 1}:${s.pageSetup.columnSpacePt ?? 0}`,
+    )
+    .join('|');
 
   React.useLayoutEffect(() => {
     const root = measureRef.current;
     if (!root || !pageView) return;
     let frame = 0;
     const measure = () => {
-      const result = measurePages(root, flows, columnWidth, columnCount);
+      const result = measureSectionPages(root, flows, sections, document.pageSetup);
       setPages(result);
       onPageCount(result.length);
     };
@@ -1347,10 +1379,23 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
       fonts.removeEventListener('loadingdone', schedule);
       root.removeEventListener('load', schedule, true);
     };
-  }, [flows, columnWidth, columnCount, bodyHeight, pageView, onPageCount]);
+  }, [flows, sectionSig, pageView, onPageCount, document.pageSetup, sections]);
 
-  const blockPages = pageView ? pages : [document.blocks.map(block =>
-    ({ block, start: 0, first: true, top: 0, height: 0, colIndex: 0 }))];
+  const blockPages: MeasuredPage[] = pageView
+    ? pages
+    : [
+        {
+          sectionIndex: Math.max(0, sections.length - 1),
+          fragments: document.blocks.map((block) => ({
+            block,
+            start: 0,
+            first: true,
+            top: 0,
+            height: 0,
+            colIndex: 0,
+          })),
+        },
+      ];
   // A continued paragraph still has just one editor and one undo/recovery target.
   // Activate it on the clicked sheet using the offset in the original paragraph.
   const cursor = pendingCursor?.targetId === activeTargetId ? pendingCursor.offset
@@ -1359,7 +1404,7 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
   let firstMatchingPart: Fragment | undefined;
   if (activeTargetId) {
     for (const page of blockPages) {
-      for (const part of page) {
+      for (const part of page.fragments) {
         if (part.block.id === activeTargetId) {
           if (!firstMatchingPart) firstMatchingPart = part;
           if (part.start <= cursor) activePart = part;
@@ -1369,6 +1414,31 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
     if (!activePart) activePart = firstMatchingPart;
   }
   const clampedHfPage = Math.min(activeHfPage, Math.max(0, blockPages.length - 1));
+
+  // Compute logical page numbers per sheet respecting section pageNumberStart & format
+  const pageNumberMeta = useMemo(() => {
+    const out: Array<{ label: string; isFirstInSection: boolean; totalLabel: string }> = [];
+    let counter = 0;
+    let prevSection = -1;
+    const totalCount = Math.max(1, blockPages.length);
+    for (let i = 0; i < blockPages.length; i++) {
+      const secIdx = blockPages[i].sectionIndex;
+      const secSetup = sections[secIdx]?.pageSetup ?? document.pageSetup;
+      const isFirstInSection = secIdx !== prevSection;
+      if (isFirstInSection && secSetup.pageNumberStart !== undefined) {
+        counter = secSetup.pageNumberStart;
+      } else {
+        counter += 1;
+      }
+      prevSection = secIdx;
+      out.push({
+        label: formatPageNumberValue(counter, secSetup.pageNumberFormat),
+        isFirstInSection,
+        totalLabel: formatPageNumberValue(totalCount, secSetup.pageNumberFormat),
+      });
+    }
+    return out;
+  }, [blockPages, document.pageSetup, sections]);
 
   const paragraph = (p: ParagraphBlock, measuring: boolean, props: Partial<EditableParagraphProps> = {}) => {
     const effectiveEditing = !readOnly && (props.isEditing ?? (!measuring && activeTargetId === p.id));
@@ -1669,11 +1739,16 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
   const handleRulerPageSetup = useCallback(
     (patch: Partial<PageSetup>) => {
       const commit = localCommitRef.current;
-      const run = () => void onEdit({ type: 'updatePageSetup', pageSetup: patch });
+      const run = () =>
+        void onEdit({
+          type: 'updatePageSetup',
+          pageSetup: patch,
+          sectionIndex: sections.length > 1 ? activeSecIndex : undefined,
+        });
       if (commit) void commit().then(run);
       else run();
     },
-    [onEdit],
+    [activeSecIndex, onEdit, sections.length],
   );
 
   const handleRulerParagraphIndent = useCallback(
@@ -1720,7 +1795,7 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
     >
       {showRuler && !readOnly && (
         <PageRuler
-          pageSetup={document.pageSetup}
+          pageSetup={activeSectionSetup}
           zoom={zoom}
           activeParagraph={activeSelection?.paragraph ?? null}
           showIndentHandles={Boolean(
@@ -1731,32 +1806,65 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
         />
       )}
       {pageView && (
-        <div ref={measureRef} className="page-measure paged-layout" inert aria-hidden="true"
-          style={{ '--body-height': `${bodyHeight}px` } as React.CSSProperties}>
-          {flows.map((flow, i) => (
-            <div key={i} className="page-flow" style={{ width: columnWidth, height: bodyHeight, columnGap: COLUMN_GAP }}>
-              {flow.map(part => renderBlock(part, true))}
-            </div>
-          ))}
+        <div ref={measureRef} className="page-measure paged-layout" inert aria-hidden="true">
+          {flows.map((flow, i) => {
+            const flowSetup = sections[flow.sectionIndex]?.pageSetup ?? document.pageSetup;
+            const flowGeo = pageGeometry(flowSetup);
+            return (
+              <div
+                key={i}
+                className="page-flow"
+                style={{
+                  width: flowGeo.columnWidth,
+                  height: flowGeo.bodyHeight,
+                  columnGap: COLUMN_GAP,
+                  '--body-height': `${flowGeo.bodyHeight}px`,
+                } as React.CSSProperties}
+              >
+                {flow.fragments.map(part => renderBlock(part, true))}
+              </div>
+            );
+          })}
         </div>
       )}
+      {(() => {
+        const sheetGeos = blockPages.map((pg) => {
+          const setup = sections[pg.sectionIndex]?.pageSetup ?? document.pageSetup;
+          return { setup, geo: pageGeometry(setup) };
+        });
+        const maxSheetWidth = Math.max(width, ...sheetGeos.map((g) => g.geo.width));
+        const totalStackHeight = sheetGeos.reduce((sum, g) => sum + g.geo.height, 0) + Math.max(0, blockPages.length - 1) * 24;
+        return (
       <div className="paper-wrapper" style={{
-        width: width * zoom,
-        height: pageView ? (blockPages.length * height + Math.max(0, blockPages.length - 1) * 24) * zoom : undefined,
+        width: maxSheetWidth * zoom,
+        height: pageView ? totalStackHeight * zoom : undefined,
       }}>
         <div className={pageView ? 'paper-stack paged-layout' : 'paper-stack'}
           style={{
-            width, zoom: pageView ? undefined : zoom,
+            width: maxSheetWidth, zoom: pageView ? undefined : zoom,
             transform: pageView ? `scale(${zoom})` : undefined,
-            '--pad-top': `${top}px`, '--pad-bottom': `${bottom}px`,
-            '--pad-left': `${left}px`, '--pad-right': `${right}px`, '--body-height': `${bodyHeight}px`,
           } as React.CSSProperties}>
-        {blockPages.map((pageBlocks, pageIdx) => {
-          const pageHeaders = pageIdx === 0 ? visibleHeaders : document.headers.slice(0, 1);
-          const pageFooters = pageIdx === blockPages.length - 1 ? visibleFooters : document.footers.slice(0, 1);
+        {blockPages.map((pageObj, pageIdx) => {
+          const pageBlocks = pageObj.fragments;
+          const { setup: sheetSetup, geo: sheetGeo } = sheetGeos[pageIdx];
+          const pnMeta = pageNumberMeta[pageIdx] ?? { label: String(pageIdx + 1), isFirstInSection: pageIdx === 0, totalLabel: String(blockPages.length) };
+          const suppressHf = Boolean(sheetSetup.differentFirstPage && pnMeta.isFirstInSection);
+          const pageHeaders = suppressHf ? [] : (pageIdx === 0 ? visibleHeaders : document.headers.slice(0, 1));
+          const pageFooters = suppressHf ? [] : (pageIdx === blockPages.length - 1 ? visibleFooters : document.footers.slice(0, 1));
           return (
           <article key={pageIdx} className={`paper-sheet ${pageView ? 'paged-sheet' : ''}`}
-            style={{ width, height: pageView ? height : undefined, padding: `${top}px ${right}px ${bottom}px ${left}px` }}>
+            data-section-index={pageObj.sectionIndex}
+            style={{
+              width: sheetGeo.width,
+              height: pageView ? sheetGeo.height : undefined,
+              padding: `${sheetGeo.top}px ${sheetGeo.right}px ${sheetGeo.bottom}px ${sheetGeo.left}px`,
+              marginInline: 'auto',
+              '--pad-top': `${sheetGeo.top}px`,
+              '--pad-bottom': `${sheetGeo.bottom}px`,
+              '--pad-left': `${sheetGeo.left}px`,
+              '--pad-right': `${sheetGeo.right}px`,
+              '--body-height': `${sheetGeo.bodyHeight}px`,
+            } as React.CSSProperties}>
             {pageHeaders.length > 0 && (
               <div className="hf-band">
                 {pageIdx === 0 && (
@@ -1780,6 +1888,8 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
                   hf.paragraphs.map(p => paragraph(p, false, {
                     isHeaderFooter: true,
                     omitId: pageIdx !== 0,
+                    livePageNumber: pnMeta.label,
+                    liveTotalPages: pnMeta.totalLabel,
                     isEditing: activeTargetId === p.id && clampedHfPage === pageIdx,
                     initialOffset: clicked?.id === p.id ? clicked.offset : undefined,
                     onActivate: (ctx, e) => {
@@ -1803,24 +1913,24 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
             )}
 
             <div
-              className={`paper-body-content ${pageView && columnCount > 1 ? 'multi-column' : ''} ${document.pageSetup.columnSeparator ? 'with-col-sep' : ''}`}
+              className={`paper-body-content ${pageView && sheetGeo.columnCount > 1 ? 'multi-column' : ''} ${sheetSetup.columnSeparator ? 'with-col-sep' : ''}`}
               style={
-                columnCount > 1
+                sheetGeo.columnCount > 1
                   ? pageView
                     ? ({
-                        '--col-count': columnCount,
-                        '--col-gap': `${columnSpacePx}px`,
+                        '--col-count': sheetGeo.columnCount,
+                        '--col-gap': `${sheetGeo.columnSpacePx}px`,
                       } as React.CSSProperties)
                     : {
-                        columnCount,
-                        columnGap: `${columnSpacePx}px`,
-                        columnRule: document.pageSetup.columnSeparator ? '1px solid #cbd5e1' : undefined,
+                        columnCount: sheetGeo.columnCount,
+                        columnGap: `${sheetGeo.columnSpacePx}px`,
+                        columnRule: sheetSetup.columnSeparator ? '1px solid #cbd5e1' : undefined,
                       }
                   : undefined
               }
             >
-              {pageView && columnCount > 1
-                ? Array.from({ length: columnCount }, (_, cIdx) => (
+              {pageView && sheetGeo.columnCount > 1
+                ? Array.from({ length: sheetGeo.columnCount }, (_, cIdx) => (
                     <div key={cIdx} className="page-column-track" data-col-index={cIdx}>
                       {pageBlocks
                         .filter((part) => part.colIndex === cIdx)
@@ -1869,6 +1979,8 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
                   hf.paragraphs.map(p => paragraph(p, false, {
                     isHeaderFooter: true,
                     omitId: pageIdx !== blockPages.length - 1,
+                    livePageNumber: pnMeta.label,
+                    liveTotalPages: pnMeta.totalLabel,
                     isEditing: activeTargetId === p.id && clampedHfPage === pageIdx,
                     initialOffset: clicked?.id === p.id ? clicked.offset : undefined,
                     onActivate: (ctx, e) => {
@@ -1893,7 +2005,7 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
 
             {pageView && (
               <div className="page-number-badge">
-                第 {pageIdx + 1} / {blockPages.length} 页
+                {sections.length > 1 ? `第 ${pageObj.sectionIndex + 1} 节 · ` : ''}第 {pnMeta.label} / {pnMeta.totalLabel} 页
               </div>
             )}
           </article>
@@ -1901,6 +2013,8 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
         })}
         </div>
       </div>
+        );
+      })()}
     </main>
   );
 };

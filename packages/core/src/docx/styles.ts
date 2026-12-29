@@ -1,4 +1,4 @@
-import type { PageSetup, RunFormat, StyleDefinition } from '../types.js';
+import type { PageNumberFormat, PageSetup, RunFormat, StyleDefinition } from '../types.js';
 import {
   findChild,
   findChildren,
@@ -468,7 +468,56 @@ export function parsePageSetup(sectPr: XmlElement | undefined): PageSetup {
     }
   }
 
+  const pgNumType = findChild(sectPr, 'w:pgNumType');
+  if (pgNumType) {
+    const fmt = getAttr(pgNumType, 'fmt');
+    if (fmt === 'upperRoman' || fmt === 'lowerRoman' || fmt === 'decimal') {
+      setup.pageNumberFormat = fmt;
+    }
+    const startRaw = getAttr(pgNumType, 'start');
+    if (startRaw !== undefined) {
+      const startNum = Number.parseInt(startRaw, 10);
+      if (Number.isFinite(startNum) && startNum >= 1) {
+        setup.pageNumberStart = startNum;
+      }
+    }
+  }
+
+  const titlePg = findChild(sectPr, 'w:titlePg');
+  if (titlePg && parseBoolFlag(titlePg) !== false) {
+    setup.differentFirstPage = true;
+  }
+
   return setup;
+}
+
+export function formatPageNumberValue(num: number, fmt: PageNumberFormat = 'decimal'): string {
+  const n = Math.max(1, Math.floor(num));
+  if (fmt === 'decimal') return String(n);
+  const table: Array<[number, string]> = [
+    [1000, 'M'],
+    [900, 'CM'],
+    [500, 'D'],
+    [400, 'CD'],
+    [100, 'C'],
+    [90, 'XC'],
+    [50, 'L'],
+    [40, 'XL'],
+    [10, 'X'],
+    [9, 'IX'],
+    [5, 'V'],
+    [4, 'IV'],
+    [1, 'I'],
+  ];
+  let rem = n;
+  let roman = '';
+  for (const [val, sym] of table) {
+    while (rem >= val) {
+      roman += sym;
+      rem -= val;
+    }
+  }
+  return fmt === 'lowerRoman' ? roman.toLowerCase() : roman;
 }
 
 export function parseFontTableNames(xml: string | null): string[] {
