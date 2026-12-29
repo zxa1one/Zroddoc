@@ -1,118 +1,106 @@
-import React from 'react';
-import {
-  FilePlus2,
-  FileText,
-  FolderOpen,
-  GraduationCap,
-  Presentation,
-  ShieldCheck,
-  Sparkles,
-} from 'lucide-react';
-import type { DocxTemplateKind } from '@intact-office/core';
+import React, { useState } from 'react';
+import { FilePlus2, FileText, Folder, FolderOpen, Search, SearchX } from 'lucide-react';
+import icon from '../../build/icon.png';
 import type { RecentFileItem } from '../../electron/preload.js';
 
 interface WelcomeScreenProps {
   recentFiles: RecentFileItem[];
   onOpenDialog: () => void;
-  onOpenSample: () => void;
-  onNewTemplate: (tpl: DocxTemplateKind) => void;
+  onNewBlank: () => void;
   onOpenRecent: (filePath: string) => void;
+}
+
+function formatOpenedAt(iso: string) {
+  const date = new Date(iso);
+  const today = new Date();
+  const yesterday = new Date(today);
+  yesterday.setDate(today.getDate() - 1);
+  const time = date.toTimeString().slice(0, 5);
+  if (date.toDateString() === today.toDateString()) return '今天 ' + time;
+  if (date.toDateString() === yesterday.toDateString()) return '昨天 ' + time;
+  return date.toLocaleDateString('zh-CN');
 }
 
 export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
   recentFiles,
   onOpenDialog,
-  onOpenSample,
-  onNewTemplate,
+  onNewBlank,
   onOpenRecent,
 }) => {
+  const [query, setQuery] = useState('');
+  const term = query.trim().toLowerCase();
+  const results = recentFiles.filter(item => item.path.toLowerCase().includes(term));
+  const hasHistory = recentFiles.length > 0;
+
   return (
-    <div className="welcome-screen">
-      <div className="welcome-card">
-        <div className="welcome-badge">
-          <ShieldCheck size={14} />
-          <span>开源 MIT · Surgical OOXML Word 专精版</span>
-        </div>
+    <main className={hasHistory ? 'welcome-screen' : 'welcome-screen first-launch'}>
+      <section className="welcome-actions">
+        <h1><img src={icon} alt="" draggable={false} />Zroddoc</h1>
+        <button className="welcome-open" onClick={onOpenDialog}>
+          <FolderOpen size={18} />打开文档<kbd>⌘O</kbd>
+        </button>
+        <button onClick={onNewBlank}>
+          <FilePlus2 size={18} />新建空白文档<kbd>⌘N</kbd>
+        </button>
+        <p>也可以将 .docx 或 .docm 文件拖入窗口</p>
+      </section>
 
-        <h1 className="welcome-title">Zroddoc</h1>
-        <p className="welcome-sub">
-          在 Mac 上编辑 <code>.docx</code> 和 <code>.docm</code> 文档，保留原有样式、页眉页脚、公式与图表。保存时原样保留 VBA 宏，编辑器不会运行宏。
-        </p>
-
-        <div className="welcome-actions">
-          <button className="btn-hero primary" onClick={onOpenDialog}>
-            <FolderOpen size={16} />
-            <span>打开 Word 文档</span>
-          </button>
-          <button className="btn-hero secondary" onClick={() => onNewTemplate('blank')}>
-            <FilePlus2 size={16} />
-            <span>新建空白文档</span>
-          </button>
-          <button className="btn-hero secondary" onClick={onOpenSample}>
-            <Sparkles size={16} />
-            <span>示例评审报告</span>
-          </button>
-        </div>
-
-        <div className="template-grid">
-          <button className="template-card" onClick={() => onNewTemplate('thesis')}>
-            <GraduationCap size={18} color="#2563eb" />
-            <div>
-              <strong>中文学术论文模板</strong>
-              <span>含标准三线表、OMML 数学公式渲染、导师批注</span>
+      {hasHistory && (
+        <section className="recent-panel" aria-label="最近打开">
+          <header>
+            <h2>最近打开</h2>
+            <label className="recent-search">
+              <Search size={16} />
+              <input
+                id="recent-search"
+                type="search"
+                placeholder="搜索文件名或路径"
+                aria-label="搜索最近打开的文档"
+                value={query}
+                onChange={event => setQuery(event.target.value)}
+                onKeyDown={event => {
+                  if (event.nativeEvent.isComposing) return;
+                  if (event.key === 'Escape') setQuery('');
+                  if (event.key === 'Enter' && results.length) onOpenRecent(results[0].path);
+                }}
+              />
+            </label>
+          </header>
+          {results.length === 0 ? (
+            <div className="recent-empty" role="status">
+              <SearchX size={32} strokeWidth={1.5} />
+              没有匹配的最近文档
+              <button onClick={() => setQuery('')}>清除搜索</button>
             </div>
-          </button>
-          <button className="template-card" onClick={() => onNewTemplate('report')}>
-            <Presentation size={18} color="#059669" />
-            <div>
-              <strong>项目阶段汇报模板</strong>
-              <span>含结构化标题大纲与商务进度表格</span>
-            </div>
-          </button>
-        </div>
-
-        <div className="welcome-pillars">
-          <div className="pillar">
-            <h4>60 / 120 FPS 真 Word 手感</h4>
-            <p>支持 Enter 分段、Backspace 合并、表格 Tab 跳格、触控板捏合缩放与分页视图。</p>
-          </div>
-          <div className="pillar">
-            <h4>SHA-256 无损保证</h4>
-            <p>保存自动校验 XML 与未改组件哈希，原样式/公式/宏 0 破坏，关闭防误丢提醒。</p>
-          </div>
-          <div className="pillar">
-            <h4>原生修订 + 批注 + 公式</h4>
-            <p>支持微软红线修订、Word 原生批注卡片、三线表与 OMML 数学公式漂亮渲染。</p>
-          </div>
-        </div>
-
-        <div style={{ fontSize: 12, color: '#6b7280', marginBottom: recentFiles.length > 0 ? 14 : 0 }}>
-          💡 提示：直接把任意 <code>.docx</code> / <code>.docm</code> 文件拖进窗口，支持多标签页同时打开。
-        </div>
-
-        {recentFiles.length > 0 && (
-          <div className="recent-list">
-            <div style={{ fontSize: 11.5, fontWeight: 600, color: '#6b7280', marginBottom: 6 }}>
-              最近打开的文档
-            </div>
-            {recentFiles.map((item) => (
-              <button
-                key={item.path}
-                className="recent-item"
-                onClick={() => onOpenRecent(item.path)}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                  <FileText size={15} color="#2563eb" />
-                  <span className="recent-name">{item.name}</span>
-                </div>
-                <span className="recent-path" title={item.path}>
-                  {item.path}
-                </span>
-              </button>
-            ))}
-          </div>
-        )}
-      </div>
-    </div>
+          ) : (
+            <ul className="recent-list">
+              {results.map(item => {
+                const folder = item.path.slice(0, -item.name.length).replace(/\/$/, '') || '/';
+                return (
+                  <li key={item.path}>
+                    <button className="recent-open" title={item.path} onClick={() => onOpenRecent(item.path)}>
+                      <FileText className={/\.docm$/i.test(item.name) ? 'macro-file' : ''} size={34} strokeWidth={1.5} />
+                      <span className="recent-details">
+                        <strong>{item.name}</strong>
+                        <span dir="rtl"><bdi>{folder}</bdi></span>
+                      </span>
+                      <time dateTime={item.openedAt}>{formatOpenedAt(item.openedAt)}</time>
+                    </button>
+                    <button
+                      className="recent-reveal"
+                      title="在访达中显示"
+                      aria-label={'在访达中显示 ' + item.name}
+                      onClick={() => void window.intactApi.revealInFinder(item.path)}
+                    >
+                      <Folder size={17} />
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </section>
+      )}
+    </main>
   );
 };

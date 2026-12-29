@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
-import type { DocxTemplateKind, EditOperation, SaveVerificationReport } from '@intact-office/core';
+import type { EditOperation, SaveVerificationReport } from '@intact-office/core';
 import type { ParagraphDraft } from './recovery.js';
 import type { WorkspaceStatePayload } from './main.js';
 
@@ -28,8 +28,7 @@ export interface IntactDesktopApi {
   }>;
   openDialog(): Promise<WorkspaceStatePayload | null>;
   openPath(filePath: string): Promise<WorkspaceStatePayload>;
-  openSample(): Promise<WorkspaceStatePayload>;
-  newFromTemplate(template: DocxTemplateKind): Promise<WorkspaceStatePayload>;
+  newBlank(): Promise<WorkspaceStatePayload>;
   switchTab(tabId: string): Promise<WorkspaceStatePayload>;
   closeTab(tabId?: string): Promise<WorkspaceStatePayload>;
   setRecoveryDraft(tabId: string, draft: ParagraphDraft | null): void;
@@ -71,8 +70,7 @@ const api: IntactDesktopApi = {
   getSystemInfo: () => ipcRenderer.invoke('doc:get-system-info'),
   openDialog: () => ipcRenderer.invoke('doc:open-dialog'),
   openPath: (filePath) => ipcRenderer.invoke('doc:open-path', filePath),
-  openSample: () => ipcRenderer.invoke('doc:open-sample'),
-  newFromTemplate: (template) => ipcRenderer.invoke('doc:new-template', template),
+  newBlank: () => ipcRenderer.invoke('doc:new-blank'),
   switchTab: (tabId) => ipcRenderer.invoke('doc:switch-tab', tabId),
   closeTab: (tabId) => ipcRenderer.invoke('doc:close-tab', tabId),
   setRecoveryDraft: (tabId, draft) => ipcRenderer.send('doc:recovery-draft', tabId, draft),

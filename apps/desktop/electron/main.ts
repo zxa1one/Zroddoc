@@ -5,12 +5,10 @@ import path from 'node:path';
 import { listSnapshots, openSnapshot, TabRecovery, type ParagraphDraft, type Snapshot } from './recovery.js';
 import { resolveCustomSaveTarget } from './saveTarget.js';
 import {
-  createNewDocx,
-  createSampleDocx,
+  createBlankDocx,
   IntactDocxSession,
   type ChangeRecord,
   type DocxDocumentModel,
-  type DocxTemplateKind,
   type EditOperation,
   type SaveVerificationReport,
 } from '@intact-office/core';
@@ -18,7 +16,6 @@ import {
 export interface SessionStatePayload {
   tabId: string;
   filePath: string | null;
-  isSample: boolean;
   document: DocxDocumentModel;
   changes: ChangeRecord[];
   isDirty: boolean;
@@ -34,7 +31,6 @@ export interface TabSummary {
   fileName: string;
   filePath: string | null;
   isDirty: boolean;
-  isSample: boolean;
 }
 
 export interface WorkspaceStatePayload {
@@ -48,7 +44,6 @@ interface OpenTab {
   session: IntactDocxSession;
   recovery: TabRecovery;
   filePath: string | null;
-  isSample: boolean;
   lastSaveReport: SaveVerificationReport | null;
   lastSavedPath: string | null;
 }
@@ -162,7 +157,7 @@ async function offerRecovery(startup: boolean) {
           continue;
         }
         const session = openSnapshot(snapshot, { installedFonts, author: os.userInfo().username });
-        const workspace = addTab(session, null, false, snapshot);
+        const workspace = addTab(session, null, snapshot);
         win.webContents.send('doc:external-opened', workspace);
       } catch (err) {
         console.error('Could not process recovery file', err);
@@ -217,8 +212,20 @@ function rememberLastSaveDir(dirPath: string): void {
 function loadRecentFiles(): RecentItem[] {
   try {
     const raw = fs.readFileSync(getRecentFilePath(), 'utf-8');
-    const list = JSON.parse(raw) as RecentItem[];
-    return list.filter((item) => item?.path && fs.existsSync(item.path)).slice(0, 14);
+    const list: RecentItem[] = JSON.parse(raw);
+    if (!Array.isArray(list)) return [];
+    const seen = new Set<string>();
+    return list
+      .filter(item => typeof item?.path === 'string' && /\.doc[xm]$/i.test(item.path)
+        && typeof item.openedAt === 'string' && Number.isFinite(Date.parse(item.openedAt)))
+      .sort((a, b) => Date.parse(b.openedAt) - Date.parse(a.openedAt))
+      .filter(({ path: file }) => {
+        if (seen.has(file) || !fs.existsSync(file)) return false;
+        seen.add(file);
+        return true;
+      })
+      .slice(0, 14)
+      .map(item => ({ ...item, name: path.basename(item.path) }));
   } catch {
     return [];
   }
@@ -248,7 +255,6 @@ function toSessionPayload(tab: OpenTab): SessionStatePayload {
   return {
     tabId: tab.tabId,
     filePath: tab.filePath,
-    isSample: tab.isSample,
     document: tab.session.getDocument(),
     changes: tab.session.getChanges(),
     isDirty: tab.recovery.dirty,
@@ -270,7 +276,6 @@ function getWorkspacePayload(): WorkspaceStatePayload {
       fileName: tab.session.getDocument().fileName,
       filePath: tab.filePath,
       isDirty: tab.recovery.dirty,
-      isSample: tab.isSample,
     });
   }
   const active = getActiveTab();
@@ -284,7 +289,6 @@ function getWorkspacePayload(): WorkspaceStatePayload {
 function addTab(
   session: IntactDocxSession,
   filePath: string | null,
-  isSample: boolean,
   source?: Snapshot,
 ): WorkspaceStatePayload {
   getActiveTab()?.recovery.commitDraft();
@@ -294,7 +298,6 @@ function addTab(
     session,
     recovery: newRecovery(session, source),
     filePath,
-    isSample,
     lastSaveReport: null,
     lastSavedPath: null,
   });
@@ -308,6 +311,7 @@ function openDocxFromPath(filePath: string): WorkspaceStatePayload {
   for (const tab of openTabs.values()) {
     if (tab.filePath === filePath) {
       if (activeTabId !== tab.tabId) getActiveTab()?.recovery.commitDraft();
+      recordRecentFile(filePath);
       activeTabId = tab.tabId;
       return getWorkspacePayload();
     }
@@ -321,34 +325,16 @@ function openDocxFromPath(filePath: string): WorkspaceStatePayload {
     author,
   });
   recordRecentFile(filePath);
-  return addTab(session, filePath, false);
+  return addTab(session, filePath);
 }
 
-function openSampleDocx(): WorkspaceStatePayload {
-  const bytes = createSampleDocx();
-  const author = os.userInfo().username || 'Zroddoc';
-  const session = IntactDocxSession.fromBuffer(bytes, {
-    fileName: 'Zroddoc-示例评审报告.docx',
+function newBlankDocument(): WorkspaceStatePayload {
+  const session = IntactDocxSession.fromBuffer(createBlankDocx(), {
+    fileName: `未命名文档-${tabSeq}.docx`,
     installedFonts,
-    author,
+    author: os.userInfo().username || 'Zroddoc',
   });
-  return addTab(session, null, true);
-}
-
-function createNewFromTemplate(template: DocxTemplateKind): WorkspaceStatePayload {
-  const bytes = createNewDocx(template);
-  const author = os.userInfo().username || 'Zroddoc';
-  const nameMap: Record<DocxTemplateKind, string> = {
-    blank: `未命名文档-${tabSeq}.docx`,
-    thesis: `学术论文模板-${tabSeq}.docx`,
-    report: `项目汇报模板-${tabSeq}.docx`,
-  };
-  const session = IntactDocxSession.fromBuffer(bytes, {
-    fileName: nameMap[template],
-    installedFonts,
-    author,
-  });
-  return addTab(session, null, true);
+  return addTab(session, null);
 }
 
 function atomicWriteFile(destPath: string, data: Uint8Array): void {
@@ -374,7 +360,6 @@ function saveTabToPath(
   tab.lastSaveReport = report;
   tab.lastSavedPath = destPath;
   tab.filePath = destPath;
-  tab.isSample = false;
   recordRecentFile(destPath);
 
   tab.session.markSaved(path.basename(destPath), bytes.byteLength);
@@ -427,7 +412,7 @@ async function saveTabDefault(
 ): Promise<{ workspace: WorkspaceStatePayload; report: SaveVerificationReport } | null> {
   // An older build may have written a macro-enabled package under a .docx name.
   // Save to a correctly named copy instead of overwriting the mislabeled original.
-  if (tab.filePath && !tab.isSample &&
+  if (tab.filePath &&
       path.extname(tab.filePath).toLowerCase() === `.${tab.session.getDocument().saveExtension}`) {
     return saveTabToPath(tab, tab.filePath);
   }
@@ -589,12 +574,9 @@ function buildAppMenu(): void {
       label: '文件',
       submenu: [
         { label: '新建空白 Word 文档', accelerator: 'CmdOrCtrl+N', click: () => sendCmd('new-blank') },
-        { label: '新建学术论文模板', click: () => sendCmd('new-thesis') },
-        { label: '新建项目汇报模板', click: () => sendCmd('new-report') },
         { type: 'separator' },
         { label: '打开 Word 文档…', accelerator: 'CmdOrCtrl+O', click: () => sendCmd('open') },
         { label: '恢复未保存的文档…', click: () => void offerRecovery(false) },
-        { label: '打开内置示例文档', click: () => sendCmd('open-sample') },
         { type: 'separator' },
         { label: '无损保存', accelerator: 'CmdOrCtrl+S', click: () => sendCmd('save') },
         { label: '另存为无损副本…', accelerator: 'CmdOrCtrl+Shift+S', click: () => sendCmd('save-as') },
@@ -679,10 +661,7 @@ function registerIpcHandlers(): void {
     return openDocxFromPath(filePath);
   });
 
-  ipcMain.handle('doc:open-sample', () => openSampleDocx());
-  ipcMain.handle('doc:new-template', (_evt, template: DocxTemplateKind) =>
-    createNewFromTemplate(template),
-  );
+  ipcMain.handle('doc:new-blank', newBlankDocument);
 
   ipcMain.handle('doc:switch-tab', (_evt, tabId: string) => {
     if (openTabs.has(tabId) && activeTabId !== tabId) {
@@ -762,7 +741,7 @@ function registerIpcHandlers(): void {
     const desktopDir = app.getPath('desktop');
     const docsDir = app.getPath('documents');
     const downloadsDir = app.getPath('downloads');
-    const currentDir = tab.filePath && !tab.isSample ? path.dirname(tab.filePath) : null;
+    const currentDir = tab.filePath ? path.dirname(tab.filePath) : null;
     const defaultDir =
       (currentDir && fs.existsSync(currentDir) ? currentDir : null) ??
       lastDir ??
@@ -785,7 +764,7 @@ function registerIpcHandlers(): void {
 
     return {
       defaultDir,
-      currentFilePath: tab.filePath && !tab.isSample ? tab.filePath : null,
+      currentFilePath: tab.filePath,
       suggestedBaseName,
       extension: ext,
       quickDirs,
@@ -824,7 +803,7 @@ function registerIpcHandlers(): void {
     }
 
     const sameAsCurrent =
-      Boolean(tab.filePath && !tab.isSample) && path.resolve(tab.filePath!) === path.resolve(fullPath);
+      tab.filePath && path.resolve(tab.filePath) === path.resolve(fullPath);
     if (!sameAsCurrent && fs.existsSync(fullPath) && mainWindow) {
       const choice = await dialog.showMessageBox(mainWindow, {
         type: 'warning',

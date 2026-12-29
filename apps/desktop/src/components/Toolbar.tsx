@@ -17,7 +17,6 @@ import {
 
 interface ToolbarProps {
   fileName: string | null;
-  isSample: boolean;
   isDirty: boolean;
   canUndo: boolean;
   canRedo: boolean;
@@ -44,7 +43,6 @@ interface ToolbarProps {
 
 export const Toolbar: React.FC<ToolbarProps> = ({
   fileName,
-  isSample,
   isDirty,
   canUndo,
   canRedo,
@@ -113,7 +111,6 @@ export const Toolbar: React.FC<ToolbarProps> = ({
           <div className="doc-title-pill" title={fileName}>
             {isDirty && <span className="dirty-dot" title="有未保存的无损修改" />}
             <span>{fileName}</span>
-            {isSample && <span className="badge-sample">模板/示例</span>}
           </div>
         ) : (
           <div className="doc-title-pill">Zroddoc</div>

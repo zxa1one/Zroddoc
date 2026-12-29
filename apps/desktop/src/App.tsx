@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   DocxDocumentModel,
-  DocxTemplateKind,
   EditOperation,
   ParagraphBlock,
 } from '@intact-office/core';
@@ -74,7 +73,7 @@ export default function App() {
     activeSession: null,
   });
   const [historyVersion, setHistoryVersion] = useState(0);
-  const [recentFiles, setRecentFiles] = useState<RecentFileItem[]>([]);
+  const [recentFiles, setRecentFiles] = useState<RecentFileItem[] | null>(null);
   const [installedFonts, setInstalledFonts] = useState<string[]>([]);
   const [author, setAuthor] = useState('Zroddoc');
   const [trackChanges, setTrackChanges] = useState(false);
@@ -129,7 +128,7 @@ export default function App() {
       const list = await window.intactApi.getRecentFiles();
       setRecentFiles(list);
     } catch {
-      // Ignore
+      setRecentFiles([]);
     }
   }, []);
 
@@ -194,40 +193,25 @@ export default function App() {
         const ws = await window.intactApi.openPath(filePath);
         setWorkspace(ws);
         setActiveSelection(null);
-        void refreshRecents();
       } catch (err) {
         showToast(err instanceof Error ? err.message : String(err), true);
+      } finally {
+        void refreshRecents();
       }
     },
     [refreshRecents, showToast],
   );
 
-  const handleOpenSample = useCallback(async () => {
+  const handleNewBlank = useCallback(async () => {
     try {
-      const ws = await window.intactApi.openSample();
+      if (commitDraftRef.current) await commitDraftRef.current();
+      const ws = await window.intactApi.newBlank();
       setWorkspace(ws);
       setActiveSelection(null);
-      showToast('已打开内置示例文档（支持多标签页并行编辑）');
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), true);
     }
   }, [showToast]);
-
-  const handleNewTemplate = useCallback(
-    async (tpl: DocxTemplateKind) => {
-      try {
-        if (commitDraftRef.current) await commitDraftRef.current();
-        const ws = await window.intactApi.newFromTemplate(tpl);
-        setWorkspace(ws);
-        setActiveSelection(null);
-        const names = { blank: '空白 A4 文档', thesis: '学术论文模板（含三线表/公式/批注）', report: '项目汇报模板' };
-        showToast(`已新建：${names[tpl]}`);
-      } catch (err) {
-        showToast(err instanceof Error ? err.message : String(err), true);
-      }
-    },
-    [showToast],
-  );
 
   const handleSwitchTab = useCallback(async (tabId: string) => {
     if (commitDraftRef.current) await commitDraftRef.current();
@@ -239,9 +223,10 @@ export default function App() {
   const handleCloseTab = useCallback(async (tabId?: string) => {
     if (commitDraftRef.current) await commitDraftRef.current();
     const ws = await window.intactApi.closeTab(tabId);
+    if (!ws.activeSession) void refreshRecents();
     setWorkspace(ws);
     setActiveSelection(null);
-  }, []);
+  }, [refreshRecents]);
 
   const handleEdit = useCallback(
     async (op: EditOperation) => {
@@ -654,7 +639,7 @@ export default function App() {
   const handleQuickSave = useCallback(async () => {
     try {
       if (commitDraftRef.current) await commitDraftRef.current();
-      if (!session?.filePath || session.isSample) {
+      if (!session?.filePath) {
         await handleOpenSaveDialog(false);
         return;
       }
@@ -669,7 +654,7 @@ export default function App() {
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), true);
     }
-  }, [handleOpenSaveDialog, refreshRecents, session?.filePath, session?.isSample, showToast]);
+  }, [handleOpenSaveDialog, refreshRecents, session?.filePath, showToast]);
 
   const handleSaveAs = useCallback(async () => {
     await handleOpenSaveDialog(true);
@@ -679,19 +664,10 @@ export default function App() {
     const offMenu = window.intactApi.onMenuCommand((cmd) => {
       switch (cmd) {
         case 'new-blank':
-          void handleNewTemplate('blank');
-          break;
-        case 'new-thesis':
-          void handleNewTemplate('thesis');
-          break;
-        case 'new-report':
-          void handleNewTemplate('report');
+          void handleNewBlank();
           break;
         case 'open':
           void handleOpenDialog();
-          break;
-        case 'open-sample':
-          void handleOpenSample();
           break;
         case 'save':
           void handleQuickSave();
@@ -712,7 +688,8 @@ export default function App() {
           void handleRedo();
           break;
         case 'find':
-          setShowFind((prev) => !prev);
+          if (!session) document.getElementById('recent-search')?.focus();
+          else setShowFind((prev) => !prev);
           break;
         case 'toggle-page-view':
           void togglePageView();
@@ -744,9 +721,9 @@ export default function App() {
   }, [
     handleCloseTab,
     handleExportPdf,
-    handleNewTemplate,
+    handleNewBlank,
+    session,
     handleOpenDialog,
-    handleOpenSample,
     handleQuickSave,
     handleRedo,
     handleSaveAs,
@@ -899,10 +876,9 @@ export default function App() {
       }}
       onDrop={handleDrop}
     >
-      {!readingMode && (
+      {session && !readingMode && (
         <Toolbar
           fileName={session?.document.fileName ?? null}
-          isSample={Boolean(session?.isSample)}
           isDirty={Boolean(session?.isDirty)}
           canUndo={Boolean(session?.canUndo)}
           canRedo={Boolean(session?.canRedo)}
@@ -934,9 +910,7 @@ export default function App() {
           activeTabId={workspace.activeTabId}
           onSwitchTab={(id) => void handleSwitchTab(id)}
           onCloseTab={(id) => void handleCloseTab(id)}
-          onNewTemplate={(tpl) => void handleNewTemplate(tpl)}
-          onOpenSample={() => void handleOpenSample()}
-          onOpenDialog={() => void handleOpenDialog()}
+          onNewBlank={() => void handleNewBlank()}
         />
       )}
 
@@ -975,7 +949,7 @@ export default function App() {
               pageCount={pageView ? pageCount : undefined}
               document={session.document}
               currentFilePath={session.filePath}
-              recentFiles={recentFiles}
+              recentFiles={recentFiles ?? []}
               onJumpToBlock={handleJumpToBlock}
               onSwitchFile={(p) => void handleOpenPath(p)}
               onOpenDialog={() => void handleOpenDialog()}
@@ -1058,11 +1032,10 @@ export default function App() {
           )}
         </div>
       ) : (
-        <WelcomeScreen
+        recentFiles && <WelcomeScreen
           recentFiles={recentFiles}
           onOpenDialog={() => void handleOpenDialog()}
-          onOpenSample={() => void handleOpenSample()}
-          onNewTemplate={(tpl) => void handleNewTemplate(tpl)}
+          onNewBlank={() => void handleNewBlank()}
           onOpenRecent={(p) => void handleOpenPath(p)}
         />
       )}
@@ -1074,7 +1047,6 @@ export default function App() {
           pageCount={pageCount}
           wordCount={session.document.stats.words}
           filePath={session.filePath}
-          isSample={session.isSample}
           zoom={zoom}
           onZoomChange={setZoom}
           onZoomReset={() => setZoom(1)}

@@ -249,3 +249,42 @@ it('keeps ordinary documents in .docx when a conflicting extension is typed', as
   });
   expect(workspace().activeSession?.filePath).toBe(path.join(root, '普通.docx'));
 });
+
+it('loads existing history newest first and promotes a reopened document without duplicating its tab', () => {
+  const history = path.join(root, 'recent-files.json');
+  fs.writeFileSync(history, 'broken');
+  expect(invoke('get-recent')).toEqual([]);
+  const other = path.join(root, '报告.docm');
+  fs.writeFileSync(saved, createSampleDocx());
+  fs.copyFileSync(saved, other);
+  const item = (file: string, day: number) => ({
+    path: file, name: 'old name', openedAt: new Date(2023, 0, day).toISOString(),
+  });
+  fs.writeFileSync(history, JSON.stringify([
+    item(saved, 1), item(other, 2), item(other, 3), item(path.join(root, 'missing.docx'), 4),
+    item(history, 5), null, { path: saved, openedAt: 'invalid' },
+  ]));
+  expect(invoke('get-recent')).toEqual([
+    { ...item(other, 3), name: '报告.docm' }, { ...item(saved, 1), name: 'saved.docx' },
+  ]);
+  invoke('open-path', saved);
+  fs.writeFileSync(history, JSON.stringify([item(other, 2), item(saved, 1)]));
+  invoke('open-path', saved);
+  expect(workspace().tabs).toHaveLength(1);
+  expect(invoke('get-recent')).toMatchObject([{ path: saved }, { path: other }]);
+  fs.unlinkSync(other);
+  expect(invoke('get-recent')).toMatchObject([{ path: saved }]);
+});
+
+it('creates a truly blank document and only adds it to history after saving', async () => {
+  invoke('new-blank');
+  const blocks = workspace().activeSession!.document.blocks;
+  expect(blocks).toMatchObject([{ plainText: '' }]);
+  expect(invoke('get-recent')).toEqual([]);
+  invoke('apply-edit', { type: 'editParagraphText', targetId: blocks[0].id, newText: '新文档' });
+  showSaveDialog.mockResolvedValueOnce({ filePath: saved });
+  await invoke('save');
+  expect(invoke('get-recent')).toMatchObject([{ path: saved }]);
+  const reopened = IntactDocxSession.fromBuffer(fs.readFileSync(saved));
+  expect(reopened.getDocument().blocks).toMatchObject([{ plainText: '新文档' }]);
+});

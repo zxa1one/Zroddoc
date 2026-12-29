@@ -134,12 +134,12 @@ function buildPackage(opts: {
   return zipSync(payload);
 }
 
+export function createBlankDocx(): Uint8Array {
+  return buildPackage({ bodyXml: '<w:p><w:r><w:t></w:t></w:r></w:p>' });
+}
+
 export function createNewDocx(template: DocxTemplateKind = 'blank'): Uint8Array {
-  if (template === 'blank') {
-    return buildPackage({
-      bodyXml: `<w:p><w:r><w:t>开始输入你的文档内容…</w:t></w:r></w:p>`,
-    });
-  }
+  if (template === 'blank') return createBlankDocx();
 
   if (template === 'thesis') {
     return buildPackage({

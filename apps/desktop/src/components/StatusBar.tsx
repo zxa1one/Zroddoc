@@ -7,7 +7,6 @@ interface StatusBarProps {
   pageCount: number;
   wordCount: number;
   filePath: string | null;
-  isSample: boolean;
   zoom: number;
   onZoomChange: (nextZoom: number) => void;
   onZoomReset: () => void;
@@ -21,7 +20,6 @@ export const StatusBar: React.FC<StatusBarProps> = ({
   pageCount,
   wordCount,
   filePath,
-  isSample,
   zoom,
   onZoomChange,
   onZoomReset,
@@ -82,7 +80,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
   }
 
   const locationHint =
-    filePath && !isSample
+    filePath
       ? filePath.replace(/^\/Users\/[^/]+/, '~')
       : '未保存到自定义路径 · 点「保存」可自选文件夹并命名';
 
