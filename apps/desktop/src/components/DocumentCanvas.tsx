@@ -8,7 +8,7 @@ import type {
   TableBlock,
 } from '@intact-office/core';
 import type { ParagraphDraft } from '../../electron/recovery.js';
-import { PageRuler } from './PageRuler';
+import { PageRuler, ptToCm } from './PageRuler';
 import {
   COLUMN_GAP,
   measurePages,
@@ -804,6 +804,15 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
   const [expandFooters, setExpandFooters] = useState(false);
   const [activeHfPage, setActiveHfPage] = useState(0);
   const [selectedImageKey, setSelectedImageKey] = useState<string | null>(null);
+  const [colResize, setColResize] = useState<{
+    tableId: string;
+    boundaryIdx: number;
+    startClientX: number;
+    startWidthsPt: number[];
+    currentWidthsPt: number[];
+    tableWidthPx: number;
+  } | null>(null);
+  const colResizeRef = useRef<typeof colResize>(null);
   const viewportRef = useRef<HTMLElement>(null);
   const activeTargetIdRef = useRef<string | null>(activeTargetId);
   activeTargetIdRef.current = activeTargetId;
@@ -1045,8 +1054,81 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
 
   const renderTable = (tbl: TableBlock, measuring: boolean, first: boolean) => {
     const source = originals.get(tbl.id) as TableBlock;
-    const columns = resolveTableColumnWidths(source);
+    const baseColumns = resolveTableColumnWidths(source);
+    const activeResize = !measuring && colResize?.tableId === tbl.id ? colResize : null;
+    const columns = activeResize ? activeResize.currentWidthsPt : baseColumns;
     const totalWidth = columns.reduce((a, b) => a + b, 0) || 1;
+    const bodyWidthPt = Math.max(144, bodyWidth / PT_TO_PX);
+
+    const startColResize = (boundaryIdx: number) => (e: React.PointerEvent<HTMLSpanElement>) => {
+      e.preventDefault();
+      e.stopPropagation();
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // Ignore synthetic PointerEvents without active browser pointer ID.
+      }
+      const tableEl = e.currentTarget.closest('table');
+      const tableWidthPx = Math.max(100, (tableEl?.getBoundingClientRect().width ?? bodyWidth * zoom));
+      // Normalize pure-ratio fallback widths (e.g. [1,1,1]) to actual page-body points.
+      const baseSum = baseColumns.reduce((a, b) => a + b, 0) || 1;
+      const startWidthsPt =
+        source.colWidthsPt && source.colWidthsPt.length === baseColumns.length
+          ? [...source.colWidthsPt]
+          : baseColumns.map((w) => Math.round(((w / baseSum) * bodyWidthPt) * 10) / 10);
+      const next = {
+        tableId: tbl.id,
+        boundaryIdx,
+        startClientX: e.clientX,
+        startWidthsPt,
+        currentWidthsPt: [...startWidthsPt],
+        tableWidthPx,
+      };
+      colResizeRef.current = next;
+      setColResize(next);
+    };
+
+    const moveColResize = (e: React.PointerEvent<HTMLSpanElement>) => {
+      const cur = colResizeRef.current;
+      if (!cur || cur.tableId !== tbl.id) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const totalPt = cur.startWidthsPt.reduce((a, b) => a + b, 0) || bodyWidthPt;
+      const deltaPt = ((e.clientX - cur.startClientX) / cur.tableWidthPx) * totalPt;
+      const i = cur.boundaryIdx;
+      const minColPt = 24;
+      const pairSum = cur.startWidthsPt[i] + cur.startWidthsPt[i + 1];
+      const nextLeft = Math.max(minColPt, Math.min(pairSum - minColPt, cur.startWidthsPt[i] + deltaPt));
+      const nextRight = pairSum - nextLeft;
+      const updated = [...cur.startWidthsPt];
+      updated[i] = Math.round(nextLeft * 10) / 10;
+      updated[i + 1] = Math.round(nextRight * 10) / 10;
+      const nextState = { ...cur, currentWidthsPt: updated };
+      colResizeRef.current = nextState;
+      setColResize(nextState);
+    };
+
+    const endColResize = (commit: boolean) => (e: React.PointerEvent<HTMLSpanElement>) => {
+      const finalResize = colResizeRef.current;
+      if (!finalResize || finalResize.tableId !== tbl.id) return;
+      e.stopPropagation();
+      colResizeRef.current = null;
+      setColResize(null);
+      if (!commit) return;
+      const changed = finalResize.currentWidthsPt.some(
+        (w, idx) => Math.abs(w - finalResize.startWidthsPt[idx]) >= 0.5,
+      );
+      if (!changed) return;
+      const commitDraft = localCommitRef.current;
+      const run = () =>
+        void onEdit({
+          type: 'resizeTableColumns',
+          tableId: tbl.id,
+          colWidthsPt: finalResize.currentWidthsPt,
+        });
+      if (commitDraft) void commitDraft().then(run);
+      else run();
+    };
 
     const b = tbl.borders;
     const tableStyle: React.CSSProperties = b
@@ -1058,12 +1140,30 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
         }
       : {};
 
+    const activeResizeLeftPct = activeResize
+      ? (activeResize.currentWidthsPt
+          .slice(0, activeResize.boundaryIdx + 1)
+          .reduce((a, c) => a + c, 0) *
+          100) /
+        totalWidth
+      : null;
+
     return (
-      <div key={tbl.id} id={measuring || !first ? undefined : `block-${tbl.id}`} className="doc-table-wrap">
+      <div
+        key={tbl.id}
+        id={measuring || !first ? undefined : `block-${tbl.id}`}
+        className={`doc-table-wrap ${activeResize ? 'resizing-cols' : ''}`}
+      >
+        {activeResize && activeResizeLeftPct !== null && (
+          <div className="table-col-resize-tooltip" style={{ left: `${activeResizeLeftPct}%` }}>
+            左列 {ptToCm(activeResize.currentWidthsPt[activeResize.boundaryIdx]).toFixed(2)} cm · 右列{' '}
+            {ptToCm(activeResize.currentWidthsPt[activeResize.boundaryIdx + 1]).toFixed(2)} cm
+          </div>
+        )}
         <table className="doc-table" style={tableStyle}>
-          {pageView && <colgroup>
+          {columns.length > 0 && <colgroup>
             {columns.map((size, i) => <col key={i} style={{width: `${size * 100 / totalWidth}%`}} />)}
-            <col style={{width: 0}} />
+            <col style={{width: pageView ? 0 : 58}} />
           </colgroup>}
           {rowGroups(tbl.rows).map(group => (
           <tbody key={group[0].id} className={group.some(r => r.isHeader) ? 'table-header-group' : undefined}>
@@ -1071,9 +1171,13 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
               const canDeleteRow = source.rows.length > 1 && !row.hasVerticalMerge;
               const isFirstRow = row === source.rows[0];
               const isLastRow = row === source.rows.at(-1);
+              let gridColCursor = 0;
               return (
                 <tr key={row.id}>
                   {row.cells.map((cell, cIdx) => {
+                    const cellGridStart = gridColCursor;
+                    const cellGridEnd = cellGridStart + Math.max(1, cell.colSpan);
+                    gridColCursor = cellGridEnd;
                     if (cell.vMergedContinuation) return null;
                     const isFirstCol = cIdx === 0;
                     const isLastCol = cIdx === row.cells.length - 1;
@@ -1083,6 +1187,8 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
                     const borderBottom = cb?.bottom ?? (isLastRow ? b?.bottom : b?.insideH) ?? `1px solid ${cell.borderColor ?? tbl.borderColor ?? '#cbd5e1'}`;
                     const borderLeft = cb?.left ?? (isFirstCol ? b?.left : b?.insideV) ?? `1px solid ${cell.borderColor ?? tbl.borderColor ?? '#cbd5e1'}`;
                     const borderRight = cb?.right ?? (isLastCol ? b?.right : b?.insideV) ?? `1px solid ${cell.borderColor ?? tbl.borderColor ?? '#cbd5e1'}`;
+                    const boundaryIdx = cellGridEnd - 1;
+                    const canResizeRight = !measuring && boundaryIdx >= 0 && boundaryIdx < columns.length - 1;
 
                     return (
                       <td
@@ -1096,13 +1202,25 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
                           borderLeft,
                           borderRight,
                           verticalAlign: cell.verticalAlign === 'center' ? 'middle' : cell.verticalAlign,
-                          minWidth: !pageView && cell.widthPt ? `${Math.min(cell.widthPt * PT_TO_PX, 280)}px` : undefined,
                         }}
                       >
                         {cell.paragraphs.map(cp => paragraph(cp, measuring, {
                           inTableCell: true, tableId: tbl.id, rowIndex: row.rowIndex,
                           colIndex: cIdx, canDeleteRow,
                         }))}
+                        {canResizeRight && (
+                          <span
+                            className={`table-col-resizer ${activeResize?.boundaryIdx === boundaryIdx ? 'dragging' : ''}`}
+                            data-table-col-resizer={`${tbl.id}:${boundaryIdx}`}
+                            title="左右拖动调整列宽（无损更新 Word <w:tblGrid>）"
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={(e) => e.stopPropagation()}
+                            onPointerDown={startColResize(boundaryIdx)}
+                            onPointerMove={moveColResize}
+                            onPointerUp={endColResize(true)}
+                            onPointerCancel={endColResize(false)}
+                          />
+                        )}
                       </td>
                     );
                   })}

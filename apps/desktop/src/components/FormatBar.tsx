@@ -26,6 +26,7 @@ import {
   List,
   ListOrdered,
   Maximize2,
+  Merge,
   Minus,
   PaintBucket,
   Palette,
@@ -35,6 +36,7 @@ import {
   Ruler,
   Search,
   SeparatorHorizontal,
+  Split,
   Strikethrough,
   Subscript,
   Superscript,
@@ -1107,6 +1109,94 @@ export const FormatBar: React.FC<FormatBarProps> = ({
           >
             <Minus size={13} />
             <span>删列</span>
+          </button>
+
+          <button
+            className="fmt-btn text-btn"
+            disabled={
+              !active?.inTableCell ||
+              !active.tableId ||
+              active.rowIndex === undefined ||
+              active.colIndex === undefined
+            }
+            onMouseDown={keepFocus}
+            onClick={() => {
+              if (!active?.tableId || active.rowIndex === undefined || active.colIndex === undefined) return;
+              void onFormatOp({
+                type: 'mergeTableCells',
+                tableId: active.tableId,
+                rowIndex: active.rowIndex,
+                colIndex: active.colIndex,
+                direction: 'right',
+              });
+            }}
+            title="与右侧相邻单元格合并（自动校验矩形网格）"
+          >
+            <Merge size={13} />
+            <span>右合并</span>
+          </button>
+
+          <button
+            className="fmt-btn text-btn"
+            disabled={
+              !active?.inTableCell ||
+              !active.tableId ||
+              active.rowIndex === undefined ||
+              active.colIndex === undefined
+            }
+            onMouseDown={keepFocus}
+            onClick={() => {
+              if (!active?.tableId || active.rowIndex === undefined || active.colIndex === undefined) return;
+              void onFormatOp({
+                type: 'mergeTableCells',
+                tableId: active.tableId,
+                rowIndex: active.rowIndex,
+                colIndex: active.colIndex,
+                direction: 'down',
+              });
+            }}
+            title="与下方相邻单元格合并（写入标准 Word <w:vMerge>）"
+          >
+            <Merge size={13} style={{ transform: 'rotate(90deg)' }} />
+            <span>下合并</span>
+          </button>
+
+          <button
+            className="fmt-btn text-btn"
+            disabled={
+              !active?.inTableCell ||
+              !active.tableId ||
+              active.rowIndex === undefined ||
+              active.colIndex === undefined
+            }
+            onMouseDown={keepFocus}
+            onClick={() => {
+              if (!active?.tableId || active.rowIndex === undefined || active.colIndex === undefined) return;
+              void onFormatOp({
+                type: 'splitTableCell',
+                tableId: active.tableId,
+                rowIndex: active.rowIndex,
+                colIndex: active.colIndex,
+              });
+            }}
+            title="拆分已合并的单元格，或将当前单元格水平一分为二"
+          >
+            <Split size={13} />
+            <span>拆分格</span>
+          </button>
+
+          <button
+            className="fmt-btn text-btn"
+            disabled={!active?.inTableCell || !active.tableId}
+            onMouseDown={keepFocus}
+            onClick={() => {
+              if (!active?.tableId) return;
+              void onFormatOp({ type: 'autoFitTableToPage', tableId: active.tableId });
+            }}
+            title="按当前纸张正文宽度等比自适应调整全部列宽"
+          >
+            <Maximize2 size={12} />
+            <span>自适应宽</span>
           </button>
 
           {/* Three-line / Grid / Borderless table preset */}

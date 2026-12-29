@@ -38,16 +38,19 @@ import {
   patchInsertTableAfter,
   patchInsertTableColumn,
   patchMergeParagraphWithPrevious,
+  patchMergeTableCells,
   patchPageSetup,
   patchParagraphFormat,
   patchParagraphLayout,
   patchParagraphText,
   patchRemoveCommentAnchors,
   patchResizeImage,
+  patchResizeTableColumns,
   patchResolveAllTrackChanges,
   patchSetTableCellShading,
   patchSetTableCellVerticalAlign,
   patchSplitParagraph,
+  patchSplitTableCell,
   resolveTargetElement,
 } from './patcher.js';
 
@@ -763,6 +766,117 @@ export class IntactDocxSession {
       this.changes.push(record);
       this.cachedDoc = null;
       return { changed: true, change: record };
+    }
+
+    if (op.type === 'resizeTableColumns') {
+      const target = resolveTargetElement(op.tableId, this.getCurrentXml);
+      const res = patchResizeTableColumns(target.xml, target.element, op.colWidthsPt);
+      if (!res.changed) return { changed: false };
+      this.pushUndoSnapshot();
+      this.xmlOverrides.set(target.partPath, res.xml);
+      const record: ChangeRecord = {
+        id: `chg-${this.changeSeq++}`,
+        targetId: op.tableId,
+        targetLabel: this.formatTargetLabel(op.tableId),
+        kind: op.type,
+        before: '原列宽',
+        after: `调整列宽 (${op.colWidthsPt.map((w) => `${Math.round(w)}pt`).join(' / ')})`,
+        timestamp: new Date().toISOString(),
+      };
+      this.changes.push(record);
+      this.cachedDoc = null;
+      return { changed: true, change: record };
+    }
+
+    if (op.type === 'autoFitTableToPage') {
+      const doc = this.getDocument();
+      const tbl = doc.blocks.find((b) => b.type === 'table' && b.id === op.tableId);
+      if (!tbl || tbl.type !== 'table') throw new Error(`Table not found: ${op.tableId}`);
+      let colCount = 0;
+      for (const r of tbl.rows) {
+        colCount = Math.max(colCount, r.cells.reduce((s, c) => s + Math.max(1, c.colSpan), 0));
+      }
+      if (colCount === 0) return { changed: false };
+      const bodyPt = Math.max(144, doc.pageSetup.widthPt - doc.pageSetup.marginLeftPt - doc.pageSetup.marginRightPt);
+      const base =
+        tbl.colWidthsPt && tbl.colWidthsPt.length === colCount
+          ? tbl.colWidthsPt
+          : Array<number>(colCount).fill(bodyPt / colCount);
+      const baseSum = base.reduce((a, b) => a + b, 0) || 1;
+      const scaled = base.map((w) => Math.max(24, Math.round(((w / baseSum) * bodyPt) * 10) / 10));
+      const target = resolveTargetElement(op.tableId, this.getCurrentXml);
+      const res = patchResizeTableColumns(target.xml, target.element, scaled);
+      if (!res.changed) return { changed: false };
+      this.pushUndoSnapshot();
+      this.xmlOverrides.set(target.partPath, res.xml);
+      const record: ChangeRecord = {
+        id: `chg-${this.changeSeq++}`,
+        targetId: op.tableId,
+        targetLabel: this.formatTargetLabel(op.tableId),
+        kind: op.type,
+        before: '原列宽',
+        after: `自适应页面宽度 (${Math.round(bodyPt)}pt)`,
+        timestamp: new Date().toISOString(),
+      };
+      this.changes.push(record);
+      this.cachedDoc = null;
+      return { changed: true, change: record };
+    }
+
+    if (op.type === 'mergeTableCells') {
+      const target = resolveTargetElement(op.tableId, this.getCurrentXml);
+      const res = patchMergeTableCells(
+        target.xml,
+        target.element,
+        op.rowIndex,
+        op.colIndex,
+        op.direction,
+      );
+      if (!res.changed) return { changed: false };
+      this.pushUndoSnapshot();
+      this.xmlOverrides.set(target.partPath, res.xml);
+      const record: ChangeRecord = {
+        id: `chg-${this.changeSeq++}`,
+        targetId: `${op.tableId}:r:${op.rowIndex}:c:${op.colIndex}:p:0`,
+        targetLabel: this.formatTargetLabel(op.tableId),
+        kind: op.type,
+        before: '相邻单元格',
+        after: op.direction === 'right' ? '向右合并单元格' : '向下合并单元格',
+        timestamp: new Date().toISOString(),
+      };
+      this.changes.push(record);
+      this.cachedDoc = null;
+      return {
+        changed: true,
+        change: record,
+        focusTargetId: `${op.tableId}:r:${op.rowIndex}:c:${op.colIndex}:p:0`,
+        focusOffset: 0,
+      };
+    }
+
+    if (op.type === 'splitTableCell') {
+      const target = resolveTargetElement(op.tableId, this.getCurrentXml);
+      const res = patchSplitTableCell(target.xml, target.element, op.rowIndex, op.colIndex);
+      if (!res.changed) return { changed: false };
+      this.pushUndoSnapshot();
+      this.xmlOverrides.set(target.partPath, res.xml);
+      const record: ChangeRecord = {
+        id: `chg-${this.changeSeq++}`,
+        targetId: `${op.tableId}:r:${op.rowIndex}:c:${op.colIndex}:p:0`,
+        targetLabel: this.formatTargetLabel(op.tableId),
+        kind: op.type,
+        before: '原单元格',
+        after: '拆分单元格',
+        timestamp: new Date().toISOString(),
+      };
+      this.changes.push(record);
+      this.cachedDoc = null;
+      return {
+        changed: true,
+        change: record,
+        focusTargetId: `${op.tableId}:r:${op.rowIndex}:c:${op.colIndex}:p:0`,
+        focusOffset: 0,
+      };
     }
 
     if (op.type === 'applyTablePreset') {

@@ -1488,6 +1488,412 @@ export function patchDeleteTableColumn(
   return { xml: nextXml };
 }
 
+interface GridCellMeta {
+  tc: XmlElement;
+  rowIndex: number;
+  cellIndex: number;
+  gridCol: number;
+  colSpan: number;
+  vMerge?: 'restart' | 'continue';
+  rowSpan: number;
+}
+
+function analyzeTableGrid(tblEl: XmlElement): {
+  rows: XmlElement[];
+  grid: GridCellMeta[][];
+  colCount: number;
+} {
+  const rows = findChildren(tblEl, 'w:tr');
+  const grid: GridCellMeta[][] = [];
+  let colCount = 0;
+
+  for (let r = 0; r < rows.length; r++) {
+    const tcs = findChildren(rows[r], 'w:tc');
+    const rowMeta: GridCellMeta[] = [];
+    let gCol = 0;
+    for (let c = 0; c < tcs.length; c++) {
+      const tc = tcs[c];
+      const tcPr = findChild(tc, 'w:tcPr');
+      const gsEl = tcPr ? findChild(tcPr, 'w:gridSpan') : undefined;
+      const colSpan = Math.max(1, Number.parseInt(gsEl ? getAttr(gsEl, 'val') ?? '1' : '1', 10) || 1);
+      const vmEl = tcPr ? findChild(tcPr, 'w:vMerge') : undefined;
+      const vMerge: GridCellMeta['vMerge'] = vmEl
+        ? getAttr(vmEl, 'val') === 'restart'
+          ? 'restart'
+          : 'continue'
+        : undefined;
+      rowMeta.push({ tc, rowIndex: r, cellIndex: c, gridCol: gCol, colSpan, vMerge, rowSpan: 1 });
+      gCol += colSpan;
+    }
+    colCount = Math.max(colCount, gCol);
+    grid.push(rowMeta);
+  }
+
+  for (let r = 0; r < grid.length; r++) {
+    for (const cell of grid[r]) {
+      if (cell.vMerge === 'continue') continue;
+      let span = 1;
+      for (let nr = r + 1; nr < grid.length; nr++) {
+        const below = grid[nr].find((x) => x.gridCol === cell.gridCol);
+        if (below && below.vMerge === 'continue') span++;
+        else break;
+      }
+      cell.rowSpan = span;
+    }
+  }
+
+  return { rows, grid, colCount };
+}
+
+function patchTcPrElement(
+  rawTcPr: string,
+  updates: {
+    widthTwips?: number;
+    gridSpan?: number | null;
+    vMerge?: 'restart' | 'continue' | null;
+  },
+): string {
+  const parsed = parseXml(rawTcPr || '<w:tcPr></w:tcPr>');
+  if (!parsed.root) return rawTcPr;
+  const root = parsed.root;
+  const patches: XmlPatch[] = [];
+  const toPrepend: string[] = [];
+
+  const upsert = (tagName: string, replacement: string | null) => {
+    const existing = findChild(root, tagName);
+    if (existing) {
+      patches.push({ start: existing.start, end: existing.end, replacement: replacement ?? '' });
+    } else if (replacement) {
+      toPrepend.push(replacement);
+    }
+  };
+
+  if (updates.widthTwips !== undefined) {
+    upsert('w:tcW', `<w:tcW w:w="${Math.max(240, Math.round(updates.widthTwips))}" w:type="dxa"/>`);
+  }
+  if (updates.gridSpan !== undefined) {
+    upsert('w:gridSpan', updates.gridSpan && updates.gridSpan > 1 ? `<w:gridSpan w:val="${updates.gridSpan}"/>` : null);
+  }
+  if (updates.vMerge !== undefined) {
+    upsert(
+      'w:vMerge',
+      updates.vMerge === 'restart'
+        ? '<w:vMerge w:val="restart"/>'
+        : updates.vMerge === 'continue'
+          ? '<w:vMerge/>'
+          : null,
+    );
+  }
+
+  if (root.selfClosing) {
+    return `<w:tcPr>${toPrepend.join('')}</w:tcPr>`;
+  }
+  if (toPrepend.length > 0) {
+    patches.push({ start: root.openTagEnd, end: root.openTagEnd, replacement: toPrepend.join('') });
+  }
+  return applyXmlPatches(rawTcPr, patches);
+}
+
+function applyTcPrPatchToCell(
+  xml: string,
+  tc: XmlElement,
+  updates: Parameters<typeof patchTcPrElement>[1],
+): XmlPatch {
+  const tcPr = findChild(tc, 'w:tcPr');
+  if (tcPr) {
+    const nextTcPr = patchTcPrElement(xml.slice(tcPr.start, tcPr.end), updates);
+    return { start: tcPr.start, end: tcPr.end, replacement: nextTcPr };
+  }
+  const nextTcPr = patchTcPrElement('<w:tcPr></w:tcPr>', updates);
+  if (tc.selfClosing) {
+    return { start: tc.start, end: tc.end, replacement: `<${tc.name}${tc.rawAttrs}>${nextTcPr}<w:p/></${tc.name}>` };
+  }
+  return { start: tc.openTagEnd, end: tc.openTagEnd, replacement: nextTcPr };
+}
+
+function getCellBodyInnerXml(xml: string, tc: XmlElement): string {
+  if (tc.selfClosing) return '';
+  const tcPr = findChild(tc, 'w:tcPr');
+  const start = tcPr ? tcPr.end : tc.openTagEnd;
+  return xml.slice(start, tc.closeTagStart);
+}
+
+function isCellContentTriviallyEmpty(tc: XmlElement): boolean {
+  const texts = collectDescendants(tc, (n) => n.name === 'w:t').map((n) => n.directText).join('');
+  if (texts.trim().length > 0) return false;
+  const hasObjects = collectDescendants(
+    tc,
+    (n) =>
+      n.name === 'w:drawing' ||
+      n.name === 'w:pict' ||
+      n.localName === 'oMath' ||
+      n.name === 'w:tbl',
+  ).length > 0;
+  return !hasObjects;
+}
+
+function readTableGridWidthsTwips(tblEl: XmlElement, colCount: number): number[] {
+  const tblGrid = findChild(tblEl, 'w:tblGrid');
+  if (tblGrid) {
+    const cols = findChildren(tblGrid, 'w:gridCol')
+      .map((gc) => Number.parseInt(getAttr(gc, 'w') ?? '0', 10))
+      .filter((w) => Number.isFinite(w) && w > 0);
+    if (cols.length === colCount) return cols;
+  }
+  const perCol = Math.max(720, Math.round(9000 / Math.max(1, colCount)));
+  return Array(colCount).fill(perCol);
+}
+
+/**
+ * Surgically updates <w:tblGrid>, <w:tblW>, and every cell's <w:tcW> to match
+ * `colWidthsPt`, preserving all borders, shading, spans, and cell content.
+ */
+export function patchResizeTableColumns(
+  xml: string,
+  tblEl: XmlElement,
+  colWidthsPt: number[],
+): { xml: string; changed: boolean } {
+  const { grid, colCount } = analyzeTableGrid(tblEl);
+  if (colCount === 0 || colWidthsPt.length !== colCount) {
+    throw new Error(`表格列宽数量不匹配：需要 ${colCount} 列，收到 ${colWidthsPt.length} 列`);
+  }
+
+  const twips = colWidthsPt.map((pt) => Math.max(360, Math.round(pt * 20)));
+  const totalTwips = twips.reduce((a, b) => a + b, 0);
+  const patches: XmlPatch[] = [];
+
+  const tblPr = findChild(tblEl, 'w:tblPr');
+  const tblWXml = `<w:tblW w:w="${totalTwips}" w:type="dxa"/>`;
+  if (tblPr) {
+    const existingW = findChild(tblPr, 'w:tblW');
+    if (existingW) {
+      patches.push({ start: existingW.start, end: existingW.end, replacement: tblWXml });
+    } else if (tblPr.selfClosing) {
+      patches.push({ start: tblPr.start, end: tblPr.end, replacement: `<w:tblPr>${tblWXml}</w:tblPr>` });
+    } else {
+      patches.push({ start: tblPr.openTagEnd, end: tblPr.openTagEnd, replacement: tblWXml });
+    }
+  } else {
+    patches.push({ start: tblEl.openTagEnd, end: tblEl.openTagEnd, replacement: `<w:tblPr>${tblWXml}</w:tblPr>` });
+  }
+
+  const gridXml = `<w:tblGrid>${twips.map((w) => `<w:gridCol w:w="${w}"/>`).join('')}</w:tblGrid>`;
+  const existingGrid = findChild(tblEl, 'w:tblGrid');
+  if (existingGrid) {
+    patches.push({ start: existingGrid.start, end: existingGrid.end, replacement: gridXml });
+  } else {
+    const pos = tblPr ? tblPr.end : tblEl.openTagEnd;
+    patches.push({ start: pos, end: pos, replacement: gridXml });
+  }
+
+  for (const row of grid) {
+    for (const cell of row) {
+      let cellTwips = 0;
+      for (let i = 0; i < cell.colSpan && cell.gridCol + i < twips.length; i++) {
+        cellTwips += twips[cell.gridCol + i];
+      }
+      patches.push(applyTcPrPatchToCell(xml, cell.tc, { widthTwips: cellTwips }));
+    }
+  }
+
+  const nextXml = applyXmlPatches(xml, patches);
+  if (nextXml === xml) return { xml, changed: false };
+  assertValidXml(nextXml);
+  return { xml: nextXml, changed: true };
+}
+
+/**
+ * Surgically merges a table cell with its adjacent right or bottom neighbor,
+ * enforcing strict rectangular OOXML grid invariants so Word opens cleanly.
+ */
+export function patchMergeTableCells(
+  xml: string,
+  tblEl: XmlElement,
+  rowIndex: number,
+  colIndex: number,
+  direction: 'right' | 'down',
+): { xml: string; changed: boolean } {
+  const { grid, colCount } = analyzeTableGrid(tblEl);
+  const row = grid[rowIndex];
+  const cellA = row?.[colIndex];
+  if (!cellA || cellA.vMerge === 'continue') {
+    throw new Error('当前单元格无法合并');
+  }
+
+  const gridTwips = readTableGridWidthsTwips(tblEl, colCount);
+  const patches: XmlPatch[] = [];
+
+  if (direction === 'right') {
+    const cellB = row[colIndex + 1];
+    if (!cellB || cellB.vMerge === 'continue') {
+      throw new Error('右侧没有可合并的相邻单元格');
+    }
+    if (cellA.rowSpan !== cellB.rowSpan) {
+      throw new Error('左右相邻单元格跨行数不一致，无法形成合法矩形合并');
+    }
+
+    const newColSpan = cellA.colSpan + cellB.colSpan;
+    let combinedTwips = 0;
+    for (let i = 0; i < newColSpan && cellA.gridCol + i < gridTwips.length; i++) {
+      combinedTwips += gridTwips[cellA.gridCol + i];
+    }
+
+    patches.push(
+      applyTcPrPatchToCell(xml, cellA.tc, {
+        gridSpan: newColSpan,
+        widthTwips: combinedTwips,
+      }),
+    );
+    if (!isCellContentTriviallyEmpty(cellB.tc)) {
+      const moved = getCellBodyInnerXml(xml, cellB.tc);
+      if (moved) {
+        patches.push({ start: cellA.tc.closeTagStart, end: cellA.tc.closeTagStart, replacement: moved });
+      }
+    }
+    patches.push({ start: cellB.tc.start, end: cellB.tc.end, replacement: '' });
+
+    for (let r = rowIndex + 1; r < rowIndex + cellA.rowSpan; r++) {
+      const contA = grid[r]?.find((c) => c.gridCol === cellA.gridCol);
+      const contB = grid[r]?.find((c) => c.gridCol === cellB.gridCol);
+      if (contA && contB) {
+        patches.push(
+          applyTcPrPatchToCell(xml, contA.tc, {
+            gridSpan: newColSpan,
+            widthTwips: combinedTwips,
+          }),
+        );
+        patches.push({ start: contB.tc.start, end: contB.tc.end, replacement: '' });
+      }
+    }
+  } else {
+    const nextRowIdx = rowIndex + cellA.rowSpan;
+    const cellB = grid[nextRowIdx]?.find((c) => c.gridCol === cellA.gridCol);
+    if (!cellB) {
+      throw new Error('下方没有可合并的相邻单元格');
+    }
+    if (cellB.colSpan !== cellA.colSpan) {
+      throw new Error('上下相邻单元格跨列数不一致，无法形成合法矩形合并');
+    }
+
+    patches.push(applyTcPrPatchToCell(xml, cellA.tc, { vMerge: 'restart' }));
+    if (!isCellContentTriviallyEmpty(cellB.tc)) {
+      const moved = getCellBodyInnerXml(xml, cellB.tc);
+      if (moved) {
+        patches.push({ start: cellA.tc.closeTagStart, end: cellA.tc.closeTagStart, replacement: moved });
+      }
+    }
+    const bTcPr = findChild(cellB.tc, 'w:tcPr');
+    const nextBTcPr = patchTcPrElement(bTcPr ? xml.slice(bTcPr.start, bTcPr.end) : '<w:tcPr></w:tcPr>', {
+      vMerge: 'continue',
+    });
+    patches.push({
+      start: cellB.tc.start,
+      end: cellB.tc.end,
+      replacement: `<w:tc>${nextBTcPr}<w:p/></w:tc>`,
+    });
+  }
+
+  const nextXml = applyXmlPatches(xml, patches);
+  assertValidXml(nextXml);
+  return { xml: nextXml, changed: true };
+}
+
+/**
+ * Splits a merged cell back into its underlying grid cells, OR splits a normal
+ * 1x1 cell horizontally into 2 cells while updating <w:tblGrid> and other rows'
+ * <w:gridSpan> so every row matches the exact grid width.
+ */
+export function patchSplitTableCell(
+  xml: string,
+  tblEl: XmlElement,
+  rowIndex: number,
+  colIndex: number,
+): { xml: string; changed: boolean } {
+  const { grid, colCount } = analyzeTableGrid(tblEl);
+  const cellA = grid[rowIndex]?.[colIndex];
+  if (!cellA || cellA.vMerge === 'continue') {
+    throw new Error('无法拆分该单元格');
+  }
+
+  const gridTwips = readTableGridWidthsTwips(tblEl, colCount);
+  const patches: XmlPatch[] = [];
+
+  if (cellA.colSpan > 1 || cellA.rowSpan > 1) {
+    const baseTcPr = findChild(cellA.tc, 'w:tcPr');
+    const rawBaseTcPr = baseTcPr ? xml.slice(baseTcPr.start, baseTcPr.end) : '<w:tcPr></w:tcPr>';
+
+    for (let r = rowIndex; r < rowIndex + cellA.rowSpan; r++) {
+      const target = grid[r]?.find((c) => c.gridCol === cellA.gridCol);
+      if (!target) continue;
+      const firstColTwips = gridTwips[cellA.gridCol] ?? 1800;
+      patches.push(
+        applyTcPrPatchToCell(xml, target.tc, {
+          gridSpan: null,
+          vMerge: null,
+          widthTwips: firstColTwips,
+        }),
+      );
+      if (cellA.colSpan > 1) {
+        const clones: string[] = [];
+        for (let k = 1; k < cellA.colSpan; k++) {
+          const w = gridTwips[cellA.gridCol + k] ?? firstColTwips;
+          const cloneTcPr = patchTcPrElement(rawBaseTcPr, {
+            gridSpan: null,
+            vMerge: null,
+            widthTwips: w,
+          });
+          clones.push(`<w:tc>${cloneTcPr}<w:p/></w:tc>`);
+        }
+        patches.push({ start: target.tc.end, end: target.tc.end, replacement: clones.join('') });
+      }
+    }
+  } else {
+    const origW = gridTwips[cellA.gridCol] ?? 2400;
+    const w1 = Math.max(360, Math.floor(origW / 2));
+    const w2 = Math.max(360, origW - w1);
+    const nextGridTwips = [
+      ...gridTwips.slice(0, cellA.gridCol),
+      w1,
+      w2,
+      ...gridTwips.slice(cellA.gridCol + 1),
+    ];
+
+    const gridXml = `<w:tblGrid>${nextGridTwips.map((w) => `<w:gridCol w:w="${w}"/>`).join('')}</w:tblGrid>`;
+    const existingGrid = findChild(tblEl, 'w:tblGrid');
+    const tblPr = findChild(tblEl, 'w:tblPr');
+    if (existingGrid) {
+      patches.push({ start: existingGrid.start, end: existingGrid.end, replacement: gridXml });
+    } else {
+      const pos = tblPr ? tblPr.end : tblEl.openTagEnd;
+      patches.push({ start: pos, end: pos, replacement: gridXml });
+    }
+
+    const baseTcPr = findChild(cellA.tc, 'w:tcPr');
+    const rawBaseTcPr = baseTcPr ? xml.slice(baseTcPr.start, baseTcPr.end) : '<w:tcPr></w:tcPr>';
+    patches.push(applyTcPrPatchToCell(xml, cellA.tc, { widthTwips: w1 }));
+    const siblingTcPr = patchTcPrElement(rawBaseTcPr, { gridSpan: null, vMerge: null, widthTwips: w2 });
+    patches.push({
+      start: cellA.tc.end,
+      end: cellA.tc.end,
+      replacement: `<w:tc>${siblingTcPr}<w:p/></w:tc>`,
+    });
+
+    for (let r = 0; r < grid.length; r++) {
+      if (r === rowIndex) continue;
+      const cover = grid[r].find(
+        (c) => cellA.gridCol >= c.gridCol && cellA.gridCol < c.gridCol + c.colSpan,
+      );
+      if (cover) {
+        patches.push(applyTcPrPatchToCell(xml, cover.tc, { gridSpan: cover.colSpan + 1 }));
+      }
+    }
+  }
+
+  const nextXml = applyXmlPatches(xml, patches);
+  assertValidXml(nextXml);
+  return { xml: nextXml, changed: true };
+}
+
 /**
  * Applies a standard Word table border preset:
  * - 'three-line': Academic Chinese three-line table (1.5pt top/bottom, 0.75pt header bottom, no vertical lines)

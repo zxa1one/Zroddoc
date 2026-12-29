@@ -313,6 +313,28 @@ export type EditOperation =
       colIndex: number;
     }
   | {
+      type: 'resizeTableColumns';
+      tableId: string;
+      colWidthsPt: number[];
+    }
+  | {
+      type: 'autoFitTableToPage';
+      tableId: string;
+    }
+  | {
+      type: 'mergeTableCells';
+      tableId: string;
+      rowIndex: number;
+      colIndex: number;
+      direction: 'right' | 'down';
+    }
+  | {
+      type: 'splitTableCell';
+      tableId: string;
+      rowIndex: number;
+      colIndex: number;
+    }
+  | {
       type: 'applyTablePreset';
       tableId: string;
       preset: 'grid' | 'three-line' | 'borderless';

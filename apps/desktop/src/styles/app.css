@@ -1773,12 +1773,59 @@ body,
 .doc-table-wrap {
   margin: 14px 0;
   overflow-x: auto;
+  position: relative;
+}
+
+.doc-table-wrap.resizing-cols {
+  user-select: none;
+}
+
+.table-col-resizer {
+  position: absolute;
+  top: 0;
+  right: -3px;
+  bottom: 0;
+  width: 6px;
+  cursor: col-resize;
+  z-index: 8;
+}
+
+.table-col-resizer::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 2px;
+  width: 2px;
+  background: transparent;
+  transition: background 100ms ease;
+}
+
+.table-col-resizer:hover::after,
+.table-col-resizer.dragging::after {
+  background: var(--accent);
+}
+
+.table-col-resize-tooltip {
+  position: absolute;
+  top: -28px;
+  transform: translateX(-50%);
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: #111827;
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  pointer-events: none;
+  box-shadow: var(--shadow-popover);
+  z-index: 40;
 }
 
 .doc-table {
   width: 100%;
   border-collapse: collapse;
-  table-layout: auto;
+  table-layout: fixed;
   font-size: 13px;
 }
 
@@ -2271,6 +2318,8 @@ body,
   .toast,
   .drop-overlay,
   .row-actions-cell,
+  .table-col-resizer,
+  .table-col-resize-tooltip,
   .hf-tag,
   .page-number-badge,
   .comment-margin-badge,
