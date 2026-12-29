@@ -4,6 +4,8 @@ import {
   buildTextTag,
   collectDescendants,
   escapeXmlAttr,
+  escapeXmlText,
+  needsXmlSpacePreserve,
   findChild,
   findChildren,
   getAttr,
@@ -114,7 +116,12 @@ export function resolveTargetElement(
  * carefully skipping deleted text (<w:del>), equations (<m:oMath>), and
  * field instructions (<w:instrText>) so protected nodes are never corrupted.
  */
-function collectEditableSlots(pEl: XmlElement, xml: string): { slots: EditableTextSlot[]; plainText: string } {
+function collectEditableSlots(
+  pEl: XmlElement,
+  xml: string,
+  // Only a paragraph split needs the visible text range of each enclosing element.
+  ranges?: Map<XmlElement, { start: number; end: number }>,
+): { slots: EditableTextSlot[]; plainText: string } {
   const slots: EditableTextSlot[] = [];
   let plainText = '';
 
@@ -123,13 +130,14 @@ function collectEditableSlots(pEl: XmlElement, xml: string): { slots: EditableTe
       if (child.name === 'w:pPr' || child.name === 'w:del') continue;
       if (child.localName === 'oMath' || child.localName === 'oMathPara') continue;
 
+      const start = plainText.length;
       if (child.name === 'w:r') {
         const rPr = findChild(child, 'w:rPr');
         const rPrXml = rPr ? xml.slice(rPr.start, rPr.end) : '';
         for (const rChild of child.children) {
+          const charStart = plainText.length;
           if (rChild.name === 'w:t') {
             const text = rChild.directText;
-            const charStart = plainText.length;
             plainText += text;
             slots.push({
               tEl: rChild,
@@ -144,6 +152,7 @@ function collectEditableSlots(pEl: XmlElement, xml: string): { slots: EditableTe
           } else if (rChild.name === 'w:tab') {
             plainText += '\t';
           }
+          if (plainText.length > charStart) ranges?.set(rChild, { start: charStart, end: plainText.length });
         }
       } else if (
         child.name === 'w:hyperlink' ||
@@ -156,6 +165,7 @@ function collectEditableSlots(pEl: XmlElement, xml: string): { slots: EditableTe
         const content = findChild(child, 'w:sdtContent');
         if (content) walk(content);
       }
+      if (plainText.length > start) ranges?.set(child, { start, end: plainText.length });
     }
   };
 
@@ -165,7 +175,7 @@ function collectEditableSlots(pEl: XmlElement, xml: string): { slots: EditableTe
 
 function findNextRevisionId(xml: string): number {
   let maxId = 0;
-  const re = /<w:(?:ins|del)\b[^>]*\bw:id="(\d+)"/g;
+  const re = /<w:(?:ins|del)\b[^>]*\bw:id\s*=\s*["'](\d+)["']/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(xml)) !== null) {
     const n = Number.parseInt(m[1], 10);
@@ -1193,60 +1203,120 @@ export function patchResolveAllTrackChanges(
   return { xml: nextXml, count: targets.length };
 }
 
+// Keep extension attributes on a split text node. A space in the middle of
+// a sentence may now be at a run edge, where Word needs xml:space="preserve".
+function splitTextTag(el: XmlElement, text: string): string {
+  let attrs = el.rawAttrs;
+  if (needsXmlSpacePreserve(text) && el.attrs['xml:space'] !== 'preserve') {
+    attrs = attrs.replace(/\s+xml:space\s*=\s*(?:"[^"]*"|'[^']*')/, '') + ' xml:space="preserve"';
+  }
+  return `<w:t${attrs}>${escapeXmlText(text)}</w:t>`;
+}
+
 /**
- * Splits a paragraph at character `offset` (like pressing Enter in Word).
- * Clones <w:pPr> (stripping <w:sectPr> and <w:pageBreakBefore>, and demoting
- * Headings to Normal when splitting at the very end of a heading).
+ * Split at the caret by closing and reopening only the ancestors it crosses.
+ * All other runs, drawings, range markers and opaque XML stay in source order.
  */
 export function patchSplitParagraph(
   xml: string,
   pEl: XmlElement,
   offset: number,
 ): { xml: string; leftText: string; rightText: string } {
-  const { plainText } = collectEditableSlots(pEl, xml);
-  const clamped = Math.max(0, Math.min(plainText.length, Math.floor(offset)));
-  const leftText = plainText.slice(0, clamped);
-  const rightText = plainText.slice(clamped);
-
-  // First update the current paragraph's text to leftText cleanly
-  const firstRes = patchParagraphText(xml, pEl, leftText);
-  const delta = firstRes.xml.length - xml.length;
-  const newEnd = pEl.end + delta;
-
-  // Build cloned <w:pPr> for the new second paragraph
-  const pPr = findChild(pEl, 'w:pPr');
-  let pPrXml = '';
-  if (pPr) {
-    const rawPPr = xml.slice(pPr.start, pPr.end);
-    const parsedPPr = parseXml(rawPPr);
-    if (parsedPPr.root) {
-      const stripPatches: XmlPatch[] = [];
-      const sect = findChild(parsedPPr.root, 'w:sectPr');
-      const pb = findChild(parsedPPr.root, 'w:pageBreakBefore');
-      if (sect) stripPatches.push({ start: sect.start, end: sect.end, replacement: '' });
-      if (pb) stripPatches.push({ start: pb.start, end: pb.end, replacement: '' });
-      // Splitting at the end of a Heading starts a Normal body paragraph like real Word
-      const pStyle = findChild(parsedPPr.root, 'w:pStyle');
-      if (rightText.length === 0 && pStyle && /^(Heading|标题)\d+$/i.test(getAttr(pStyle, 'val') ?? '')) {
-        stripPatches.push({
-          start: pStyle.start,
-          end: pStyle.end,
-          replacement: '<w:pStyle w:val="Normal"/>',
-        });
-        const ol = findChild(parsedPPr.root, 'w:outlineLvl');
-        if (ol) stripPatches.push({ start: ol.start, end: ol.end, replacement: '' });
-      }
-      pPrXml = applyXmlPatches(rawPPr, stripPatches);
-    }
+  const ranges = new Map<XmlElement, { start: number; end: number }>();
+  const { plainText } = collectEditableSlots(pEl, xml, ranges);
+  const cut = Math.max(0, Math.min(plainText.length, Math.floor(offset)));
+  const splitsSurrogatePair = /[\uD800-\uDBFF]/.test(plainText.charAt(cut - 1)) &&
+    /[\uDC00-\uDFFF]/.test(plainText.charAt(cut));
+  if (!Number.isFinite(cut) || splitsSurrogatePair) {
+    throw new Error('无法在此字符中间分段。');
   }
 
-  const rPrXml = getParagraphDefaultRPrXml(pEl, xml);
-  const runXml = rightText.length > 0 ? `<w:r>${rPrXml}${buildRunContentWithLineBreaks(rightText, 'w:t')}</w:r>` : '';
-  const secondPXml = `<w:p>${pPrXml}${runXml}</w:p>`;
+  // Each step returns just one splice. At a run boundary the entire next
+  // run moves unchanged. Inside a run, both halves need its original rPr.
+  let nextRevisionId: number | undefined;
+  function splitInside(parent: XmlElement, separator: string): XmlPatch {
+    for (const [index, child] of parent.children.entries()) {
+      const span = ranges.get(child);
+      if (!span || span.end <= cut) continue;
+      if (span.start === cut) {
+        // Zero-width opening markers belong to the following annotated run.
+        let first = index;
+        while (first > 0 && /^(w:bookmarkStart|w:commentRangeStart|w:permStart)$/.test(parent.children[first - 1].name)) {
+          first--;
+        }
+        const start = parent.children[first].start;
+        return { start, end: start, replacement: separator };
+      }
+      if (child.name === 'w:t') {
+        const pos = cut - span.start;
+        return {
+          start: child.start, end: child.end,
+          replacement: splitTextTag(child, child.directText.slice(0, pos)) + separator +
+            splitTextTag(child, child.directText.slice(pos)),
+        };
+      }
+      if (child.name === 'w:sdt' || child.name === 'w:fldSimple') {
+        throw new Error('无法在内容控件或域内分段，请将光标移到其前后。');
+      }
 
-  const nextXml = applyXmlPatches(firstRes.xml, [{ start: newEnd, end: newEnd, replacement: secondPXml }]);
+      let opening = xml.slice(child.start, child.openTagEnd);
+      if (child.name === 'w:ins') {
+        nextRevisionId ??= findNextRevisionId(xml);
+        opening = opening.replace(/\bw:id\s*=\s*["']\d+["']/, `w:id="${nextRevisionId++}"`);
+      }
+      const props = child.name === 'w:r' ? findChild(child, 'w:rPr')
+        : child.name === 'w:smartTag' ? findChild(child, 'w:smartTagPr') : undefined;
+      if (props) opening += xml.slice(props.start, props.end);
+      return splitInside(child, `</${child.name}>${separator}${opening}`);
+    }
+    throw new Error('无法定位分段位置。');
+  }
+
+  const pPr = findChild(pEl, 'w:pPr');
+  const patches: XmlPatch[] = [];
+  let rightProps = '';
+  if (pPr) {
+    const remove: XmlElement[] = [];
+    const pageBreak = findChild(pPr, 'w:pageBreakBefore');
+    if (pageBreak) remove.push(pageBreak);
+    // The original section ends after its text, even when part of it moves.
+    const section = findChild(pPr, 'w:sectPr');
+    if (section) {
+      if (cut === plainText.length) remove.push(section);
+      else patches.push({ start: section.start, end: section.end, replacement: '' });
+    }
+    const style = findChild(pPr, 'w:pStyle');
+    const edits: XmlPatch[] = [];
+    if (cut === plainText.length && style && /^(Heading|标题)\d+$/i.test(getAttr(style, 'val') ?? '')) {
+      edits.push({ start: style.start - pPr.start, end: style.end - pPr.start,
+        replacement: '<w:pStyle w:val="Normal"/>' });
+      const level = findChild(pPr, 'w:outlineLvl');
+      if (level) remove.push(level);
+    }
+    for (const el of remove) {
+      edits.push({ start: el.start - pPr.start, end: el.end - pPr.start, replacement: '' });
+    }
+    rightProps = applyXmlPatches(xml.slice(pPr.start, pPr.end), edits);
+  }
+
+  // Locally declared namespaces may be needed by content moved to the right.
+  // Do not duplicate the paragraph's identity (w14:paraId, etc.).
+  const namespaces = Object.entries(pEl.attrs)
+    .filter(([name]) => name === 'xmlns' || name.startsWith('xmlns:'))
+    .map(([name, value]) => ` ${name}="${escapeXmlAttr(value)}"`).join('');
+  const newParagraph = `<w:p${namespaces}>${rightProps}`;
+  const separator = `</w:p>${newParagraph}`;
+  if (pEl.selfClosing || cut === plainText.length) {
+    patches.push({ start: pEl.end, end: pEl.end, replacement: newParagraph + '</w:p>' });
+  } else if (cut === 0) {
+    const start = pPr?.end ?? pEl.openTagEnd;
+    patches.push({ start, end: start, replacement: separator });
+  } else {
+    patches.push(splitInside(pEl, separator));
+  }
+  const nextXml = applyXmlPatches(xml, patches);
   assertValidXml(nextXml);
-  return { xml: nextXml, leftText, rightText };
+  return { xml: nextXml, leftText: plainText.slice(0, cut), rightText: plainText.slice(cut) };
 }
 
 /**
