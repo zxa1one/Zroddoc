@@ -281,4 +281,52 @@ describe('@intact-office/core surgical lossless DOCX engine', () => {
     const tbl = reopened.blocks.find((b) => b.type === 'table');
     expect(tbl && tbl.type === 'table' && tbl.rows.length).toBe(2);
   });
+
+  it('supports range-scoped formatting (bold/highlight/fontSize) and paragraph layout (align/lineHeight/indent/heading)', () => {
+    const buf = createSampleDocx();
+    const session = IntactDocxSession.fromBuffer(buf);
+
+    // Format ONLY a selected substring inside body:p:0 ("技术评审")
+    const rangeRes = session.applyEdit({
+      type: 'formatParagraph',
+      targetId: 'body:p:0',
+      format: { highlight: '#FEF08A', strike: true, fontSizePt: 20 },
+      range: { start: 4, end: 8 },
+    });
+    expect(rangeRes.changed).toBe(true);
+
+    // Update paragraph layout on body:p:1 (align right, 2.0 line height, no first-line indent, Heading2)
+    const layoutRes = session.applyEdit({
+      type: 'formatParagraphLayout',
+      targetId: 'body:p:1',
+      layout: { align: 'right', lineHeight: 2.0, indentFirstLinePt: 0, headingLevel: 2 },
+    });
+    expect(layoutRes.changed).toBe(true);
+
+    const { bytes, report } = session.exportAndVerify();
+    expect(report.validZip).toBe(true);
+    expect(report.xmlErrors).toEqual([]);
+    expect(report.untouchedSha256Verified).toBe(true);
+
+    const reopened = IntactDocxSession.fromBuffer(bytes).getDocument();
+    const p0 = reopened.blocks[0];
+    if (p0.type !== 'paragraph') throw new Error('expected paragraph');
+    expect(p0.plainText).toBe('项目季度技术评审报告（2026 Q4）');
+    const highlightedSeg = p0.segments.find((s) => s.kind === 'text' && s.text === '技术评审');
+    expect(highlightedSeg).toBeDefined();
+    if (highlightedSeg && highlightedSeg.kind === 'text') {
+      expect(highlightedSeg.format.highlight).toBe('#FEF08A');
+      expect(highlightedSeg.format.strike).toBe(true);
+      expect(highlightedSeg.format.fontSizePt).toBe(20);
+    }
+    const prefixSeg = p0.segments.find((s) => s.kind === 'text' && s.text === '项目季度');
+    expect(prefixSeg && prefixSeg.kind === 'text' && prefixSeg.format.highlight).toBeUndefined();
+
+    const p1 = reopened.blocks[1];
+    if (p1.type !== 'paragraph') throw new Error('expected paragraph');
+    expect(p1.align).toBe('right');
+    expect(p1.lineHeight).toBeCloseTo(2.0, 2);
+    expect(p1.outlineLevel).toBe(1);
+    expect(reopened.outline.some((o) => o.id === p1.id)).toBe(true);
+  });
 });

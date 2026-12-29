@@ -2,9 +2,9 @@ import { zipSync, type Zippable } from 'fflate';
 
 const enc = new TextEncoder();
 
-// Minimal valid 2x2 blue/indigo PNG (68 bytes) for embedded image preservation demos & tests
+// Crisp 160x48 mini bar-chart PNG badge for embedded image preservation demos & tests
 const SAMPLE_PNG_BASE64 =
-  'iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAYAAADED76LAAAAFklEQVR42mP8z8DwnwEPYMQqTzQAAH+YAg/2h+3OAAAAAElFTkSuQmCC';
+  'iVBORw0KGgoAAAANSUhEUgAAAKAAAAAwCAYAAACWqXFuAAAAz0lEQVR42u3bvRFAQBRGUSVoQhXKUQk16EATRApRgtwYYzDyTdfvCe4W8OYkX7BJP2y7dFfJ+czLKl0egAJQADqGABSAEoACUAJQACpQ2pXRAlAAAggggAIQQAABFIAAhsuKMVpvAFg37WMCEEAAAQQQQAABBNAIARBAAAEEEEAAvw8wr6ZoAQgggFbws1cwgAACCCCAAAIIoBFihAAIIIAAAggggAACCCCAVjCAAAIIIIAAAggggEaIf8ECUAJQAApAxxCAAlACUD8EKN3VAW6CoXlR/nvuAAAAAElFTkSuQmCC';
 
 function base64ToBytes(b64: string): Uint8Array {
   if (typeof Buffer !== 'undefined') return new Uint8Array(Buffer.from(b64, 'base64'));
@@ -183,7 +183,7 @@ export function createSampleDocx(): Uint8Array {
       <w:r>
         <w:drawing>
           <wp:inline>
-            <wp:extent cx="457200" cy="457200"/>
+            <wp:extent cx="1524000" cy="457200"/>
             <wp:docPr id="1" name="SampleBadge"/>
             <a:graphic>
               <a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">

@@ -201,7 +201,24 @@ export type EditOperation =
   | {
       type: 'formatParagraph';
       targetId: string;
-      format: Partial<Pick<RunFormat, 'bold' | 'italic' | 'underline' | 'color'>>;
+      format: Partial<
+        Pick<
+          RunFormat,
+          'bold' | 'italic' | 'underline' | 'strike' | 'color' | 'highlight' | 'fontSizePt' | 'fontFamily'
+        >
+      >;
+      /** Optional character range in paragraph plainText; omit to format entire paragraph. */
+      range?: { start: number; end: number };
+    }
+  | {
+      type: 'formatParagraphLayout';
+      targetId: string;
+      layout: {
+        align?: 'left' | 'center' | 'right' | 'justify';
+        lineHeight?: number;
+        indentFirstLinePt?: number;
+        headingLevel?: 0 | 1 | 2 | 3;
+      };
     }
   | {
       type: 'insertParagraphAfter';

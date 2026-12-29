@@ -1,12 +1,25 @@
 import React from 'react';
+import { FileText, FolderPlus } from 'lucide-react';
 import type { DocxDocumentModel } from '@intact-office/core';
+import type { RecentFileItem } from '../../electron/preload.js';
 
 interface OutlineSidebarProps {
   document: DocxDocumentModel;
+  currentFilePath: string | null;
+  recentFiles: RecentFileItem[];
   onJumpToBlock: (blockId: string) => void;
+  onSwitchFile: (filePath: string) => void;
+  onOpenDialog: () => void;
 }
 
-export const OutlineSidebar: React.FC<OutlineSidebarProps> = ({ document, onJumpToBlock }) => {
+export const OutlineSidebar: React.FC<OutlineSidebarProps> = ({
+  document,
+  currentFilePath,
+  recentFiles,
+  onJumpToBlock,
+  onSwitchFile,
+  onOpenDialog,
+}) => {
   return (
     <aside className="sidebar-left">
       <div className="sidebar-section-header">
@@ -17,7 +30,7 @@ export const OutlineSidebar: React.FC<OutlineSidebarProps> = ({ document, onJump
       <div className="outline-list">
         {document.outline.length === 0 ? (
           <div className="outline-empty">
-            未检测到标题样式（Heading 1–6）。正文可直接点击任意段落或表格单元格编辑。
+            未检测到标题样式（Heading 1–6）。你可以在顶部工具栏把任意段落设为「标题 1/2/3」，大纲会自动生成。
           </div>
         ) : (
           document.outline.map((item) => (
@@ -32,6 +45,45 @@ export const OutlineSidebar: React.FC<OutlineSidebarProps> = ({ document, onJump
             </button>
           ))
         )}
+      </div>
+
+      {/* Quick document switcher */}
+      <div className="sidebar-docs-section">
+        <div className="sidebar-section-header" style={{ paddingTop: 10 }}>
+          <span>快速切换文档</span>
+          <button
+            className="sidebar-mini-btn"
+            onClick={onOpenDialog}
+            title="打开其他 .docx 文档"
+          >
+            <FolderPlus size={12} />
+            <span>打开</span>
+          </button>
+        </div>
+        <div className="sidebar-docs-list">
+          {recentFiles.length === 0 ? (
+            <div className="outline-empty" style={{ padding: '4px 14px 8px' }}>
+              拖入或打开多个 .docx 后可在此一键切换。
+            </div>
+          ) : (
+            recentFiles.slice(0, 6).map((item) => {
+              const isCurrent = item.path === currentFilePath;
+              return (
+                <button
+                  key={item.path}
+                  className={`sidebar-doc-item ${isCurrent ? 'active' : ''}`}
+                  onClick={() => {
+                    if (!isCurrent) onSwitchFile(item.path);
+                  }}
+                  title={item.path}
+                >
+                  <FileText size={13} style={{ flexShrink: 0 }} />
+                  <span className="sidebar-doc-name">{item.name}</span>
+                </button>
+              );
+            })
+          )}
+        </div>
       </div>
 
       <div className="stats-footer">

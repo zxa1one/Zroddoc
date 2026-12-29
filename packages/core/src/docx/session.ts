@@ -20,6 +20,7 @@ import {
   patchDeleteTableRow,
   patchInsertParagraphAfter,
   patchParagraphFormat,
+  patchParagraphLayout,
   patchParagraphText,
   resolveTargetElement,
 } from './patcher.js';
@@ -184,7 +185,7 @@ export class IntactDocxSession {
 
     if (op.type === 'formatParagraph') {
       const target = resolveTargetElement(op.targetId, this.getCurrentXml);
-      const res = patchParagraphFormat(target.xml, target.element, op.format);
+      const res = patchParagraphFormat(target.xml, target.element, op.format, op.range);
       if (!res.changed) return { changed: false };
 
       this.pushUndoSnapshot();
@@ -192,13 +193,38 @@ export class IntactDocxSession {
       const summary = Object.entries(op.format)
         .map(([k, v]) => `${k}=${String(v)}`)
         .join(', ');
+      const scope = op.range ? `选区[${op.range.start}-${op.range.end}]` : '整段';
       const record: ChangeRecord = {
         id: `chg-${this.changeSeq++}`,
         targetId: op.targetId,
         targetLabel: this.formatTargetLabel(op.targetId),
         kind: op.type,
         before: '原样式',
-        after: `格式调整 (${summary})`,
+        after: `${scope}格式 (${summary})`,
+        timestamp: new Date().toISOString(),
+      };
+      this.changes.push(record);
+      this.cachedDoc = null;
+      return { changed: true, change: record };
+    }
+
+    if (op.type === 'formatParagraphLayout') {
+      const target = resolveTargetElement(op.targetId, this.getCurrentXml);
+      const res = patchParagraphLayout(target.xml, target.element, op.layout);
+      if (!res.changed) return { changed: false };
+
+      this.pushUndoSnapshot();
+      this.xmlOverrides.set(target.partPath, res.xml);
+      const summary = Object.entries(op.layout)
+        .map(([k, v]) => `${k}=${String(v)}`)
+        .join(', ');
+      const record: ChangeRecord = {
+        id: `chg-${this.changeSeq++}`,
+        targetId: op.targetId,
+        targetLabel: this.formatTargetLabel(op.targetId),
+        kind: op.type,
+        before: '原段落排版',
+        after: `段落排版 (${summary})`,
         timestamp: new Date().toISOString(),
       };
       this.changes.push(record);

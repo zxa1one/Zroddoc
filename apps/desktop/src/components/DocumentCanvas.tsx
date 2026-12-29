@@ -1,15 +1,5 @@
-import React, { useEffect, useRef, useState } from 'react';
-import {
-  Bold,
-  Check,
-  CopyPlus,
-  Italic,
-  Lock,
-  Plus,
-  Trash2,
-  Underline,
-  X,
-} from 'lucide-react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { CopyPlus, Lock, Trash2 } from 'lucide-react';
 import type {
   DocxDocumentModel,
   EditOperation,
@@ -17,6 +7,7 @@ import type {
   RunFormat,
   TableBlock,
 } from '@intact-office/core';
+import type { ActiveSelectionContext } from './FormatBar';
 
 interface DocumentCanvasProps {
   document: DocxDocumentModel;
@@ -26,6 +17,9 @@ interface DocumentCanvasProps {
   searchQuery: string;
   caseSensitive: boolean;
   activeHighlightId: string | null;
+  activeTargetId: string | null;
+  onActiveChange: (ctx: ActiveSelectionContext | null) => void;
+  onRegisterCommitDraft: (fn: (() => Promise<void>) | null) => void;
   onEdit: (op: EditOperation) => Promise<void>;
 }
 
@@ -106,12 +100,17 @@ interface EditableParagraphProps {
   isHighlighted: boolean;
   inTableCell?: boolean;
   isHeaderFooter?: boolean;
+  tableId?: string;
+  rowIndex?: number;
+  canDeleteRow?: boolean;
   trackChanges: boolean;
   author: string;
   searchQuery: string;
   caseSensitive: boolean;
-  onStartEdit: (id: string) => void;
-  onStopEdit: () => void;
+  onActivate: (ctx: ActiveSelectionContext) => void;
+  onDeactivate: () => void;
+  onSelectionRangeChange: (range: { start: number; end: number } | undefined) => void;
+  onRegisterCommitDraft: (fn: (() => Promise<void>) | null) => void;
   onEdit: (op: EditOperation) => Promise<void>;
 }
 
@@ -120,17 +119,24 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
   media,
   isEditing,
   isHighlighted,
-  inTableCell,
-  isHeaderFooter,
+  inTableCell = false,
+  isHeaderFooter = false,
+  tableId,
+  rowIndex,
+  canDeleteRow,
   trackChanges,
   author,
   searchQuery,
   caseSensitive,
-  onStartEdit,
-  onStopEdit,
+  onActivate,
+  onDeactivate,
+  onSelectionRangeChange,
+  onRegisterCommitDraft,
   onEdit,
 }) => {
   const [draft, setDraft] = useState(p.plainText);
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
@@ -140,49 +146,44 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
   useEffect(() => {
     if (isEditing && textareaRef.current) {
       const ta = textareaRef.current;
-      ta.focus();
-      ta.style.height = 'auto';
-      ta.style.height = `${Math.max(24, ta.scrollHeight)}px`;
+      if (document.activeElement !== ta) ta.focus();
+      ta.style.height = '0px';
+      ta.style.height = `${Math.max(20, ta.scrollHeight)}px`;
     }
   }, [isEditing, draft]);
 
-  const commit = async () => {
-    if (draft !== p.plainText) {
+  const commitTextOnly = useCallback(async () => {
+    const latest = draftRef.current;
+    if (latest !== p.plainText) {
       await onEdit({
         type: 'editParagraphText',
         targetId: p.id,
-        newText: draft,
+        newText: latest,
         trackChanges,
         author,
       });
     }
-    onStopEdit();
+  }, [author, onEdit, p.id, p.plainText, trackChanges]);
+
+  useEffect(() => {
+    if (!isEditing) return;
+    onRegisterCommitDraft(commitTextOnly);
+    return () => onRegisterCommitDraft(null);
+  }, [commitTextOnly, isEditing, onRegisterCommitDraft]);
+
+  const commitAndExit = async () => {
+    await commitTextOnly();
+    onDeactivate();
   };
 
-  const toggleFmt = async (key: 'bold' | 'italic' | 'underline') => {
-    const currentVal = Boolean(p.defaultFormat[key]);
-    await onEdit({
-      type: 'formatParagraph',
-      targetId: p.id,
-      format: { [key]: !currentVal },
-    });
-  };
-
-  const insertAfter = async () => {
-    await commit();
-    await onEdit({
-      type: 'insertParagraphAfter',
-      targetId: p.id,
-      text: '新段落内容',
-    });
-  };
-
-  const deleteSelf = async () => {
-    onStopEdit();
-    await onEdit({
-      type: 'deleteParagraph',
-      targetId: p.id,
-    });
+  const syncSelection = () => {
+    const ta = textareaRef.current;
+    if (!ta) return;
+    if (ta.selectionStart !== ta.selectionEnd) {
+      onSelectionRangeChange({ start: ta.selectionStart, end: ta.selectionEnd });
+    } else {
+      onSelectionRangeChange(undefined);
+    }
   };
 
   const pStyle = paragraphStyleToCss(p);
@@ -193,67 +194,72 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
       className={`doc-paragraph-wrap ${isEditing ? 'editing' : ''} ${isHighlighted ? 'highlighted' : ''}`}
       onClick={(e) => {
         e.stopPropagation();
-        if (!isEditing) onStartEdit(p.id);
+        if (!isEditing) {
+          onActivate({
+            paragraph: p,
+            inTableCell,
+            isHeaderFooter,
+            tableId,
+            rowIndex,
+            canDeleteRow,
+          });
+        }
       }}
     >
       {p.pageBreakBefore && <div className="page-break-line">分页符</div>}
 
       {isEditing ? (
         <>
-          <div
-            className="inline-editor-bar"
-            onMouseDown={(e) => e.preventDefault()}
-          >
-            <button onClick={() => void toggleFmt('bold')} title="切换整段加粗">
-              <Bold size={13} />
-            </button>
-            <button onClick={() => void toggleFmt('italic')} title="切换整段斜体">
-              <Italic size={13} />
-            </button>
-            <button onClick={() => void toggleFmt('underline')} title="切换整段下划线">
-              <Underline size={13} />
-            </button>
-            {!inTableCell && !isHeaderFooter && (
-              <>
-                <button onClick={() => void insertAfter()} title="在下方克隆同样式新段落">
-                  <Plus size={13} />
-                  <span>段落</span>
-                </button>
-                <button className="danger" onClick={() => void deleteSelf()} title="删除当前段落">
-                  <Trash2 size={13} />
-                </button>
-              </>
-            )}
-            <button className="commit" onClick={() => void commit()} title="确认无损写入 (⌘↵)">
-              <Check size={13} />
-              <span>完成</span>
-            </button>
-            <button
-              onClick={() => {
-                setDraft(p.plainText);
-                onStopEdit();
-              }}
-              title="取消 (Esc)"
-            >
-              <X size={13} />
-            </button>
-          </div>
-
           <textarea
             ref={textareaRef}
+            rows={1}
             className="inline-textarea"
-            style={{ ...pStyle, marginTop: 0, marginBottom: 0, textIndent: 0 }}
+            style={{
+              ...pStyle,
+              marginTop: 0,
+              marginBottom: 0,
+              textIndent: 0,
+              paddingLeft: 0,
+            }}
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
-            onBlur={() => void commit()}
+            onSelect={syncSelection}
+            onKeyUp={syncSelection}
+            onMouseUp={syncSelection}
+            onBlur={(e) => {
+              const nextEl = e.relatedTarget as HTMLElement | null;
+              if (nextEl?.closest('[data-format-bar="true"]')) {
+                void commitTextOnly();
+                return;
+              }
+              void commitAndExit();
+            }}
             onKeyDown={(e) => {
               if (e.key === 'Escape') {
                 e.preventDefault();
                 setDraft(p.plainText);
-                onStopEdit();
+                onDeactivate();
               } else if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
                 e.preventDefault();
-                void commit();
+                void commitAndExit();
+              } else if ((e.metaKey || e.ctrlKey) && ['b', 'i', 'u'].includes(e.key.toLowerCase())) {
+                e.preventDefault();
+                const ta = textareaRef.current;
+                const range =
+                  ta && ta.selectionStart !== ta.selectionEnd
+                    ? { start: ta.selectionStart, end: ta.selectionEnd }
+                    : undefined;
+                const key = e.key.toLowerCase();
+                const firstFmt = p.segments.find((s) => s.kind === 'text')?.format ?? p.defaultFormat;
+                const format =
+                  key === 'b'
+                    ? { bold: !firstFmt.bold }
+                    : key === 'i'
+                      ? { italic: !firstFmt.italic }
+                      : { underline: !firstFmt.underline };
+                void commitTextOnly().then(() =>
+                  onEdit({ type: 'formatParagraph', targetId: p.id, format, range }),
+                );
               }
             }}
           />
@@ -368,14 +374,40 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
   searchQuery,
   caseSensitive,
   activeHighlightId,
+  activeTargetId,
+  onActiveChange,
+  onRegisterCommitDraft,
   onEdit,
 }) => {
-  const [editingId, setEditingId] = useState<string | null>(null);
   const [expandHeaders, setExpandHeaders] = useState(false);
   const [expandFooters, setExpandFooters] = useState(false);
+  const activeCtxRef = useRef<ActiveSelectionContext | null>(null);
 
   const visibleHeaders = expandHeaders ? document.headers : document.headers.slice(0, 1);
   const visibleFooters = expandFooters ? document.footers : document.footers.slice(0, 1);
+
+  const handleActivate = useCallback(
+    (ctx: ActiveSelectionContext) => {
+      activeCtxRef.current = ctx;
+      onActiveChange(ctx);
+    },
+    [onActiveChange],
+  );
+
+  const handleDeactivate = useCallback(() => {
+    activeCtxRef.current = null;
+    onActiveChange(null);
+  }, [onActiveChange]);
+
+  const handleSelectionRangeChange = useCallback(
+    (range: { start: number; end: number } | undefined) => {
+      if (!activeCtxRef.current) return;
+      const updated = { ...activeCtxRef.current, selectionRange: range };
+      activeCtxRef.current = updated;
+      onActiveChange(updated);
+    },
+    [onActiveChange],
+  );
 
   const paperWidthPx = Math.round(document.pageSetup.widthPt * PT_TO_PX);
   const padTop = Math.max(32, Math.round(document.pageSetup.marginTopPt * PT_TO_PX * 0.72));
@@ -387,83 +419,91 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
     <div key={tbl.id} id={`block-${tbl.id}`} className="doc-table-wrap">
       <table className="doc-table">
         <tbody>
-          {tbl.rows.map((row) => (
-            <tr key={row.id}>
-              {row.cells.map((cell) => {
-                if (cell.vMergedContinuation) return null;
-                return (
-                  <td
-                    key={cell.id}
-                    colSpan={cell.colSpan}
-                    rowSpan={cell.rowSpan}
-                    style={{
-                      backgroundColor: cell.shadingColor,
-                      borderColor: cell.borderColor ?? tbl.borderColor ?? '#cbd5e1',
-                      verticalAlign: cell.verticalAlign === 'center' ? 'middle' : cell.verticalAlign,
-                      minWidth: cell.widthPt ? `${Math.min(cell.widthPt * PT_TO_PX, 280)}px` : undefined,
-                    }}
-                  >
-                    {cell.paragraphs.map((cp) => (
-                      <EditableParagraph
-                        key={cp.id}
-                        p={cp}
-                        media={document.media}
-                        isEditing={editingId === cp.id}
-                        isHighlighted={activeHighlightId === cp.id}
-                        inTableCell
-                        trackChanges={trackChanges}
-                        author={author}
-                        searchQuery={searchQuery}
-                        caseSensitive={caseSensitive}
-                        onStartEdit={setEditingId}
-                        onStopEdit={() => setEditingId(null)}
-                        onEdit={onEdit}
-                      />
-                    ))}
-                  </td>
-                );
-              })}
-              <td className="row-actions-cell">
-                <div className="row-actions">
-                  <button
-                    className="row-action-btn"
-                    title="在下方克隆一行（100% 保留原列宽、边框与样式）"
-                    onClick={() =>
-                      void onEdit({
-                        type: 'cloneTableRow',
-                        tableId: tbl.id,
-                        afterRowIndex: row.rowIndex,
-                      })
-                    }
-                  >
-                    <CopyPlus size={12} />
-                  </button>
-                  {tbl.rows.length > 1 && !row.hasVerticalMerge && (
+          {tbl.rows.map((row) => {
+            const canDeleteRow = tbl.rows.length > 1 && !row.hasVerticalMerge;
+            return (
+              <tr key={row.id}>
+                {row.cells.map((cell) => {
+                  if (cell.vMergedContinuation) return null;
+                  return (
+                    <td
+                      key={cell.id}
+                      colSpan={cell.colSpan}
+                      rowSpan={cell.rowSpan}
+                      style={{
+                        backgroundColor: cell.shadingColor,
+                        borderColor: cell.borderColor ?? tbl.borderColor ?? '#cbd5e1',
+                        verticalAlign: cell.verticalAlign === 'center' ? 'middle' : cell.verticalAlign,
+                        minWidth: cell.widthPt ? `${Math.min(cell.widthPt * PT_TO_PX, 280)}px` : undefined,
+                      }}
+                    >
+                      {cell.paragraphs.map((cp) => (
+                        <EditableParagraph
+                          key={cp.id}
+                          p={cp}
+                          media={document.media}
+                          isEditing={activeTargetId === cp.id}
+                          isHighlighted={activeHighlightId === cp.id}
+                          inTableCell
+                          tableId={tbl.id}
+                          rowIndex={row.rowIndex}
+                          canDeleteRow={canDeleteRow}
+                          trackChanges={trackChanges}
+                          author={author}
+                          searchQuery={searchQuery}
+                          caseSensitive={caseSensitive}
+                          onActivate={handleActivate}
+                          onDeactivate={handleDeactivate}
+                          onSelectionRangeChange={handleSelectionRangeChange}
+                          onRegisterCommitDraft={onRegisterCommitDraft}
+                          onEdit={onEdit}
+                        />
+                      ))}
+                    </td>
+                  );
+                })}
+                <td className="row-actions-cell">
+                  <div className="row-actions">
                     <button
-                      className="row-action-btn danger"
-                      title="删除本行"
+                      className="row-action-btn"
+                      title="在下方克隆一行（100% 保留原列宽、边框与样式）"
                       onClick={() =>
                         void onEdit({
-                          type: 'deleteTableRow',
+                          type: 'cloneTableRow',
                           tableId: tbl.id,
-                          rowIndex: row.rowIndex,
+                          afterRowIndex: row.rowIndex,
                         })
                       }
                     >
-                      <Trash2 size={12} />
+                      <CopyPlus size={12} />
                     </button>
-                  )}
-                </div>
-              </td>
-            </tr>
-          ))}
+                    {canDeleteRow && (
+                      <button
+                        className="row-action-btn danger"
+                        title="删除本行"
+                        onClick={() =>
+                          void onEdit({
+                            type: 'deleteTableRow',
+                            tableId: tbl.id,
+                            rowIndex: row.rowIndex,
+                          })
+                        }
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    )}
+                  </div>
+                </td>
+              </tr>
+            );
+          })}
         </tbody>
       </table>
     </div>
   );
 
   return (
-    <main className="canvas-viewport" onClick={() => setEditingId(null)}>
+    <main className="canvas-viewport" onClick={handleDeactivate}>
       <div
         className="paper-wrapper"
         style={{
@@ -501,15 +541,17 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
                     key={hp.id}
                     p={hp}
                     media={document.media}
-                    isEditing={editingId === hp.id}
+                    isEditing={activeTargetId === hp.id}
                     isHighlighted={activeHighlightId === hp.id}
                     isHeaderFooter
                     trackChanges={trackChanges}
                     author={author}
                     searchQuery={searchQuery}
                     caseSensitive={caseSensitive}
-                    onStartEdit={setEditingId}
-                    onStopEdit={() => setEditingId(null)}
+                    onActivate={handleActivate}
+                    onDeactivate={handleDeactivate}
+                    onSelectionRangeChange={handleSelectionRangeChange}
+                    onRegisterCommitDraft={onRegisterCommitDraft}
                     onEdit={onEdit}
                   />
                 )),
@@ -523,14 +565,16 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
                 key={block.id}
                 p={block}
                 media={document.media}
-                isEditing={editingId === block.id}
+                isEditing={activeTargetId === block.id}
                 isHighlighted={activeHighlightId === block.id}
                 trackChanges={trackChanges}
                 author={author}
                 searchQuery={searchQuery}
                 caseSensitive={caseSensitive}
-                onStartEdit={setEditingId}
-                onStopEdit={() => setEditingId(null)}
+                onActivate={handleActivate}
+                onDeactivate={handleDeactivate}
+                onSelectionRangeChange={handleSelectionRangeChange}
+                onRegisterCommitDraft={onRegisterCommitDraft}
                 onEdit={onEdit}
               />
             ) : (
@@ -561,15 +605,17 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
                     key={fp.id}
                     p={fp}
                     media={document.media}
-                    isEditing={editingId === fp.id}
+                    isEditing={activeTargetId === fp.id}
                     isHighlighted={activeHighlightId === fp.id}
                     isHeaderFooter
                     trackChanges={trackChanges}
                     author={author}
                     searchQuery={searchQuery}
                     caseSensitive={caseSensitive}
-                    onStartEdit={setEditingId}
-                    onStopEdit={() => setEditingId(null)}
+                    onActivate={handleActivate}
+                    onDeactivate={handleDeactivate}
+                    onSelectionRangeChange={handleSelectionRangeChange}
+                    onRegisterCommitDraft={onRegisterCommitDraft}
                     onEdit={onEdit}
                   />
                 )),

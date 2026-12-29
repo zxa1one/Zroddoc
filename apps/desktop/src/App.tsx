@@ -1,9 +1,10 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import type { EditOperation } from '@intact-office/core';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { DocxDocumentModel, EditOperation, ParagraphBlock } from '@intact-office/core';
 import type { SessionStatePayload } from '../electron/main.js';
 import type { RecentFileItem } from '../electron/preload.js';
 import { DocumentCanvas } from './components/DocumentCanvas';
 import { FindReplaceBar } from './components/FindReplaceBar';
+import { FormatBar, type ActiveSelectionContext } from './components/FormatBar';
 import { InspectorPanel } from './components/InspectorPanel';
 import { OutlineSidebar } from './components/OutlineSidebar';
 import { Toolbar } from './components/Toolbar';
@@ -12,6 +13,29 @@ import { WelcomeScreen } from './components/WelcomeScreen';
 interface ToastState {
   message: string;
   isError?: boolean;
+}
+
+function findParagraphById(doc: DocxDocumentModel, id: string): ParagraphBlock | null {
+  for (const b of doc.blocks) {
+    if (b.type === 'paragraph' && b.id === id) return b;
+    if (b.type === 'table') {
+      for (const r of b.rows) {
+        for (const c of r.cells) {
+          const hit = c.paragraphs.find((p) => p.id === id);
+          if (hit) return hit;
+        }
+      }
+    }
+  }
+  for (const h of doc.headers) {
+    const hit = h.paragraphs.find((p) => p.id === id);
+    if (hit) return hit;
+  }
+  for (const f of doc.footers) {
+    const hit = f.paragraphs.find((p) => p.id === id);
+    if (hit) return hit;
+  }
+  return null;
 }
 
 export default function App() {
@@ -27,8 +51,15 @@ export default function App() {
   const [replaceText, setReplaceText] = useState('');
   const [caseSensitive, setCaseSensitive] = useState(false);
   const [activeHighlightId, setActiveHighlightId] = useState<string | null>(null);
+  const [activeSelection, setActiveSelection] = useState<ActiveSelectionContext | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [toast, setToast] = useState<ToastState | null>(null);
+
+  const commitDraftRef = useRef<(() => Promise<void>) | null>(null);
+
+  const registerCommitDraft = useCallback((fn: (() => Promise<void>) | null) => {
+    commitDraftRef.current = fn;
+  }, []);
 
   const showToast = useCallback((message: string, isError = false) => {
     setToast({ message, isError });
@@ -60,6 +91,7 @@ export default function App() {
 
     const offExternal = window.intactApi.onExternalOpened((st) => {
       setSession(st);
+      setActiveSelection(null);
       void refreshRecents();
     });
     return () => {
@@ -67,11 +99,20 @@ export default function App() {
     };
   }, [refreshRecents]);
 
+  // Keep activeSelection's paragraph snapshot synchronized with latest document state
+  const syncedActiveSelection = useMemo<ActiveSelectionContext | null>(() => {
+    if (!activeSelection || !session) return null;
+    const fresh = findParagraphById(session.document, activeSelection.paragraph.id);
+    if (!fresh) return null;
+    return { ...activeSelection, paragraph: fresh };
+  }, [activeSelection, session]);
+
   const handleOpenDialog = useCallback(async () => {
     try {
       const st = await window.intactApi.openDialog();
       if (st) {
         setSession(st);
+        setActiveSelection(null);
         void refreshRecents();
       }
     } catch (err) {
@@ -84,6 +125,7 @@ export default function App() {
       try {
         const st = await window.intactApi.openPath(filePath);
         setSession(st);
+        setActiveSelection(null);
         void refreshRecents();
       } catch (err) {
         showToast(err instanceof Error ? err.message : String(err), true);
@@ -96,7 +138,8 @@ export default function App() {
     try {
       const st = await window.intactApi.openSample();
       setSession(st);
-      showToast('已加载内置示例文档：可点击任意段落/表格无损体验');
+      setActiveSelection(null);
+      showToast('已加载内置示例文档：点击任意段落或表格即可使用顶部 Word 工具栏编辑');
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), true);
     }
@@ -107,11 +150,24 @@ export default function App() {
       try {
         const res = await window.intactApi.applyEdit(op);
         setSession(res.state);
+        if (op.type === 'deleteParagraph' || op.type === 'deleteTableRow') {
+          setActiveSelection(null);
+        }
       } catch (err) {
         showToast(err instanceof Error ? err.message : String(err), true);
       }
     },
     [showToast],
+  );
+
+  const handleFormatBarOp = useCallback(
+    async (op: EditOperation) => {
+      if (commitDraftRef.current) {
+        await commitDraftRef.current();
+      }
+      await handleEdit(op);
+    },
+    [handleEdit],
   );
 
   const handleUndo = useCallback(async () => {
@@ -128,12 +184,14 @@ export default function App() {
     const st = await window.intactApi.resetAll();
     if (st) {
       setSession(st);
+      setActiveSelection(null);
       showToast('已还原全部未保存修改');
     }
   }, [showToast]);
 
   const handleSave = useCallback(async () => {
     try {
+      if (commitDraftRef.current) await commitDraftRef.current();
       const res = await window.intactApi.save();
       if (res) {
         setSession(res.state);
@@ -149,6 +207,7 @@ export default function App() {
 
   const handleSaveAs = useCallback(async () => {
     try {
+      if (commitDraftRef.current) await commitDraftRef.current();
       const res = await window.intactApi.saveAs();
       if (res) {
         setSession(res.state);
@@ -233,6 +292,7 @@ export default function App() {
   const handleReplaceAll = useCallback(async () => {
     if (!searchQuery) return;
     try {
+      if (commitDraftRef.current) await commitDraftRef.current();
       const res = await window.intactApi.applyEdit({
         type: 'replaceAll',
         find: searchQuery,
@@ -313,10 +373,19 @@ export default function App() {
         onToggleFind={() => setShowFind((v) => !v)}
       />
 
+      {session && <FormatBar active={syncedActiveSelection} onFormatOp={handleFormatBarOp} />}
+
       {session ? (
         <div className="workspace">
           {showLeft && (
-            <OutlineSidebar document={session.document} onJumpToBlock={handleJumpToBlock} />
+            <OutlineSidebar
+              document={session.document}
+              currentFilePath={session.filePath}
+              recentFiles={recentFiles}
+              onJumpToBlock={handleJumpToBlock}
+              onSwitchFile={(p) => void handleOpenPath(p)}
+              onOpenDialog={() => void handleOpenDialog()}
+            />
           )}
 
           <div style={{ flex: 1, minWidth: 0, display: 'flex', position: 'relative' }}>
@@ -346,6 +415,9 @@ export default function App() {
               searchQuery={showFind ? searchQuery : ''}
               caseSensitive={caseSensitive}
               activeHighlightId={activeHighlightId}
+              activeTargetId={syncedActiveSelection?.paragraph.id ?? null}
+              onActiveChange={setActiveSelection}
+              onRegisterCommitDraft={registerCommitDraft}
               onEdit={handleEdit}
             />
           </div>

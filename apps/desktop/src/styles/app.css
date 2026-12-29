@@ -206,6 +206,195 @@ body,
   font-variant-numeric: tabular-nums;
 }
 
+/* ---------- Fixed Word Formatting Ribbon ---------- */
+.format-bar {
+  height: 40px;
+  min-height: 40px;
+  padding: 0 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  background: #ffffff;
+  border-bottom: 1px solid var(--border-subtle);
+  user-select: none;
+  z-index: 26;
+}
+
+.format-bar-scroll {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: nowrap;
+  overflow: visible;
+  min-width: 0;
+}
+
+.fmt-select {
+  height: 26px;
+  padding: 0 6px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: #f9fafb;
+  color: var(--text-primary);
+  font-size: 12px;
+  font-family: var(--font-ui);
+  outline: none;
+  cursor: pointer;
+}
+
+.fmt-select:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  background: #ffffff;
+}
+
+.fmt-select:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.fmt-select.style-select {
+  width: 72px;
+}
+
+.fmt-select.font-select {
+  width: 122px;
+}
+
+.fmt-select.size-select {
+  width: 92px;
+}
+
+.fmt-select.spacing-select {
+  width: 84px;
+}
+
+.fmt-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 26px;
+  min-width: 26px;
+  padding: 0 6px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 110ms ease, color 110ms ease, border-color 110ms ease;
+}
+
+.fmt-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.fmt-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.fmt-btn.active {
+  background: var(--bg-active);
+  color: var(--accent);
+  border-color: rgba(37, 99, 235, 0.24);
+}
+
+.fmt-btn.danger:hover:not(:disabled) {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.fmt-divider {
+  width: 1px;
+  height: 16px;
+  background: var(--border-subtle);
+  margin: 0 3px;
+  flex-shrink: 0;
+}
+
+.fmt-popover-anchor {
+  position: relative;
+  display: inline-flex;
+}
+
+.color-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  border: 1px solid rgba(0, 0, 0, 0.15);
+}
+
+.fmt-color-popover {
+  position: absolute;
+  top: 32px;
+  left: 0;
+  background: #ffffff;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  box-shadow: var(--shadow-popover);
+  padding: 8px 10px;
+  z-index: 60;
+  min-width: 164px;
+}
+
+.fmt-popover-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  margin-bottom: 6px;
+  white-space: nowrap;
+}
+
+.swatch-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
+}
+
+.swatch-btn {
+  width: 28px;
+  height: 28px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.swatch-btn:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-subtle);
+}
+
+.swatch-circle {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.fmt-status-pill {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.fmt-status-pill strong {
+  color: var(--accent);
+}
+
 /* ---------- Workspace Layout ---------- */
 .workspace {
   display: flex;
@@ -275,6 +464,70 @@ body,
   font-size: 12px;
   color: var(--text-muted);
   line-height: 1.5;
+}
+
+.sidebar-docs-section {
+  border-top: 1px solid var(--border-subtle);
+  max-height: 210px;
+  display: flex;
+  flex-direction: column;
+}
+
+.sidebar-mini-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 20px;
+  padding: 0 6px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 5px;
+  background: #ffffff;
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.sidebar-mini-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.sidebar-docs-list {
+  overflow-y: auto;
+  padding: 0 8px 8px;
+}
+
+.sidebar-doc-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 8px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.sidebar-doc-item:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.sidebar-doc-item.active {
+  background: var(--bg-active);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.sidebar-doc-name {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .stats-footer {
@@ -446,64 +699,15 @@ body,
   border-top: 1px dashed #cbd5e1;
 }
 
-/* Inline Editor + Floating Action Bar */
-.inline-editor-bar {
-  position: absolute;
-  top: -36px;
-  right: 0;
-  display: flex;
-  align-items: center;
-  gap: 3px;
-  padding: 3px 6px;
-  border-radius: 8px;
-  background: #111827;
-  color: #f9fafb;
-  box-shadow: var(--shadow-popover);
-  z-index: 25;
-  user-select: none;
-}
-
-.inline-editor-bar button {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  height: 24px;
-  padding: 0 7px;
-  border: none;
-  border-radius: 5px;
-  background: transparent;
-  color: #e5e7eb;
-  font-size: 11.5px;
-  cursor: pointer;
-}
-
-.inline-editor-bar button:hover {
-  background: rgba(255, 255, 255, 0.14);
-  color: #ffffff;
-}
-
-.inline-editor-bar button.commit {
-  background: var(--accent);
-  color: #ffffff;
-  font-weight: 600;
-}
-
-.inline-editor-bar button.commit:hover {
-  background: var(--accent-hover);
-}
-
-.inline-editor-bar button.danger:hover {
-  background: rgba(220, 38, 38, 0.3);
-  color: #fecaca;
-}
-
+/* Inline Textarea (clean border-glow only; all formatting tools live in top FormatBar) */
 .inline-textarea {
   width: 100%;
+  display: block;
   border: none;
   outline: none;
   resize: none;
   background: transparent;
-  padding: 2px 0;
+  padding: 0;
   margin: 0;
   font: inherit;
   color: inherit;
