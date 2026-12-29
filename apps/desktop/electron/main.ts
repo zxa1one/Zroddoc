@@ -593,6 +593,7 @@ function buildAppMenu(): void {
       label: '视图',
       submenu: [
         { label: '切换分页纸张 / 连续卷轴视图', click: () => sendCmd('toggle-page-view') },
+        { label: '显示 / 隐藏标尺', click: () => sendCmd('toggle-ruler') },
         { type: 'separator' },
         { label: '放大视图', accelerator: 'CmdOrCtrl+=', click: () => sendCmd('zoom-in') },
         { label: '缩小视图', accelerator: 'CmdOrCtrl+-', click: () => sendCmd('zoom-out') },

@@ -15,6 +15,7 @@ import {
   Eraser,
   FileDown,
   FileEdit,
+  FileText,
   Grid3x3,
   Highlighter,
   ImagePlus,
@@ -24,10 +25,14 @@ import {
   Link2,
   List,
   ListOrdered,
+  Maximize2,
   Minus,
   PaintBucket,
   Palette,
   Plus,
+  RectangleHorizontal,
+  RectangleVertical,
+  Ruler,
   Search,
   SeparatorHorizontal,
   Strikethrough,
@@ -38,7 +43,8 @@ import {
   Underline,
   XCircle,
 } from 'lucide-react';
-import type { EditOperation, ParagraphBlock } from '@intact-office/core';
+import type { EditOperation, PageSetup, ParagraphBlock } from '@intact-office/core';
+import { cmToPt, ptToCm } from './PageRuler';
 import { getFormatAtSelection } from './richText';
 
 export interface ActiveSelectionContext {
@@ -55,11 +61,14 @@ export interface ActiveSelectionContext {
 
 interface FormatBarProps {
   active: ActiveSelectionContext | null;
+  pageSetup: PageSetup;
+  showRuler: boolean;
   installedFonts: string[];
   trackChanges: boolean;
   author: string;
   hasTrackChangesInDoc: boolean;
   onToggleTrackChanges: () => void;
+  onToggleRuler: () => void;
   onAuthorChange: (val: string) => void;
   onOpenFind: () => void;
   onInsertImage: (targetId: string) => Promise<void>;
@@ -229,29 +238,115 @@ const CELL_SHADING_COLORS = [
   { label: '暖米色', value: '#FEFCE8', swatch: '#FEFCE8' },
 ];
 
+const PAPER_SIZE_PRESETS = [
+  { id: 'A4', label: 'A4', detail: '21.0 × 29.7 cm', widthPt: 595.3, heightPt: 841.9 },
+  { id: 'Letter', label: 'US Letter', detail: '21.59 × 27.94 cm', widthPt: 612, heightPt: 792 },
+  { id: 'B5', label: 'B5 (JIS)', detail: '18.2 × 25.7 cm', widthPt: 515.9, heightPt: 728.5 },
+  { id: 'A5', label: 'A5', detail: '14.8 × 21.0 cm', widthPt: 419.5, heightPt: 595.3 },
+  { id: 'A3', label: 'A3', detail: '29.7 × 42.0 cm', widthPt: 841.9, heightPt: 1190.6 },
+  { id: 'Legal', label: 'US Legal', detail: '21.59 × 35.56 cm', widthPt: 612, heightPt: 1008 },
+];
+
+const MARGIN_PRESETS = [
+  {
+    id: 'normal',
+    label: '常规（Word 默认）',
+    detail: '上下 2.54 cm · 左右 3.18 cm',
+    marginTopPt: 72,
+    marginBottomPt: 72,
+    marginLeftPt: 90,
+    marginRightPt: 90,
+  },
+  {
+    id: 'narrow',
+    label: '窄边距',
+    detail: '四边 1.27 cm',
+    marginTopPt: 36,
+    marginBottomPt: 36,
+    marginLeftPt: 36,
+    marginRightPt: 36,
+  },
+  {
+    id: 'moderate',
+    label: '适中',
+    detail: '上下 2.54 cm · 左右 1.91 cm',
+    marginTopPt: 72,
+    marginBottomPt: 72,
+    marginLeftPt: 54,
+    marginRightPt: 54,
+  },
+  {
+    id: 'wide',
+    label: '宽边距',
+    detail: '上下 2.54 cm · 左右 5.08 cm',
+    marginTopPt: 72,
+    marginBottomPt: 72,
+    marginLeftPt: 144,
+    marginRightPt: 144,
+  },
+  {
+    id: 'official',
+    label: '公文 / 学术论文标准',
+    detail: '上 3.7 · 下 3.5 · 左 2.8 · 右 2.6 cm',
+    marginTopPt: 104.9,
+    marginBottomPt: 99.2,
+    marginLeftPt: 79.4,
+    marginRightPt: 73.7,
+  },
+];
+
+function detectPaperSizeLabel(pageSetup: PageSetup): string {
+  const shortPt = Math.min(pageSetup.widthPt, pageSetup.heightPt);
+  const longPt = Math.max(pageSetup.widthPt, pageSetup.heightPt);
+  const match = PAPER_SIZE_PRESETS.find(
+    (s) => Math.abs(s.widthPt - shortPt) < 4 && Math.abs(s.heightPt - longPt) < 4,
+  );
+  return match ? match.label : `${ptToCm(pageSetup.widthPt).toFixed(1)}×${ptToCm(pageSetup.heightPt).toFixed(1)}cm`;
+}
+
 export const FormatBar: React.FC<FormatBarProps> = ({
   active,
+  pageSetup,
+  showRuler,
   installedFonts,
   trackChanges,
   author,
   hasTrackChangesInDoc,
   onToggleTrackChanges,
+  onToggleRuler,
   onAuthorChange,
   onOpenFind,
   onInsertImage,
   onExportPdf,
   onFormatOp,
 }) => {
-  const [ribbonTab, setRibbonTab] = useState<'home' | 'insert' | 'review'>('home');
+  const [ribbonTab, setRibbonTab] = useState<'home' | 'insert' | 'layout' | 'review'>('home');
   const [openMenu, setOpenMenu] = useState<
-    'font' | 'color' | 'highlight' | 'table' | 'shading' | 'link' | 'tblPreset' | null
+    'font' | 'color' | 'highlight' | 'table' | 'shading' | 'link' | 'tblPreset' | 'margins' | 'paperSize' | null
   >(null);
   const [fontSearch, setFontSearch] = useState('');
   const [hoverTable, setHoverTable] = useState<{ r: number; c: number }>({ r: 3, c: 3 });
   const [linkUrl, setLinkUrl] = useState('https://');
   const [linkText, setLinkText] = useState('');
+  const [customMargins, setCustomMargins] = useState({
+    top: ptToCm(pageSetup.marginTopPt).toFixed(2),
+    bottom: ptToCm(pageSetup.marginBottomPt).toFixed(2),
+    left: ptToCm(pageSetup.marginLeftPt).toFixed(2),
+    right: ptToCm(pageSetup.marginRightPt).toFixed(2),
+  });
   const barRef = useRef<HTMLDivElement>(null);
   const fontSearchRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (openMenu === 'margins') {
+      setCustomMargins({
+        top: ptToCm(pageSetup.marginTopPt).toFixed(2),
+        bottom: ptToCm(pageSetup.marginBottomPt).toFixed(2),
+        left: ptToCm(pageSetup.marginLeftPt).toFixed(2),
+        right: ptToCm(pageSetup.marginRightPt).toFixed(2),
+      });
+    }
+  }, [openMenu, pageSetup]);
 
   useEffect(() => {
     const close = (e: MouseEvent) => {
@@ -389,6 +484,15 @@ export const FormatBar: React.FC<FormatBarProps> = ({
           }}
         >
           插入
+        </button>
+        <button
+          className={`ribbon-tab ${ribbonTab === 'layout' ? 'active' : ''}`}
+          onClick={() => {
+            setRibbonTab('layout');
+            setOpenMenu(null);
+          }}
+        >
+          布局
         </button>
         <button
           className={`ribbon-tab ${ribbonTab === 'review' ? 'active' : ''}`}
@@ -1161,6 +1265,241 @@ export const FormatBar: React.FC<FormatBarProps> = ({
             <Trash2 size={14} />
             <span>{active?.inTableCell ? '删除行' : '删除段落'}</span>
           </button>
+        </div>
+      )}
+
+      {ribbonTab === 'layout' && (
+        <div className="format-bar-scroll">
+          {/* Page Margins Picker */}
+          <div className="fmt-popover-anchor">
+            <button
+              className={`fmt-btn text-btn ${openMenu === 'margins' ? 'active' : ''}`}
+              onMouseDown={keepFocus}
+              onClick={() => setOpenMenu((m) => (m === 'margins' ? null : 'margins'))}
+              title="设置文档页边距（无损写回 Word <w:pgMar>，保留页眉页脚与装订线）"
+            >
+              <Maximize2 size={13} />
+              <span>页边距</span>
+              <ChevronDown size={11} />
+            </button>
+            {openMenu === 'margins' && (
+              <div className="fmt-color-popover layout-popover" style={{ minWidth: 268 }}>
+                <div className="fmt-popover-title">页边距预设</div>
+                <div className="layout-preset-list" onMouseDown={keepFocus}>
+                  {MARGIN_PRESETS.map((preset) => {
+                    const isMatch =
+                      Math.abs(pageSetup.marginTopPt - preset.marginTopPt) < 2 &&
+                      Math.abs(pageSetup.marginBottomPt - preset.marginBottomPt) < 2 &&
+                      Math.abs(pageSetup.marginLeftPt - preset.marginLeftPt) < 2 &&
+                      Math.abs(pageSetup.marginRightPt - preset.marginRightPt) < 2;
+                    return (
+                      <button
+                        key={preset.id}
+                        className={`layout-preset-item ${isMatch ? 'selected' : ''}`}
+                        onClick={() => {
+                          void onFormatOp({
+                            type: 'updatePageSetup',
+                            pageSetup: {
+                              marginTopPt: preset.marginTopPt,
+                              marginBottomPt: preset.marginBottomPt,
+                              marginLeftPt: preset.marginLeftPt,
+                              marginRightPt: preset.marginRightPt,
+                            },
+                          });
+                          setOpenMenu(null);
+                        }}
+                      >
+                        <strong>{preset.label}</strong>
+                        <span>{preset.detail}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="fmt-popover-title" style={{ marginTop: 8 }}>自定义页边距（cm）</div>
+                <div className="margin-input-grid">
+                  {([
+                    ['top', '上'],
+                    ['bottom', '下'],
+                    ['left', '左'],
+                    ['right', '右'],
+                  ] as const).map(([key, label]) => (
+                    <label key={key} className="margin-field">
+                      <span>{label}</span>
+                      <input
+                        type="number"
+                        step="0.1"
+                        min="0"
+                        max="10"
+                        value={customMargins[key]}
+                        onChange={(e) =>
+                          setCustomMargins((prev) => ({ ...prev, [key]: e.target.value }))
+                        }
+                      />
+                    </label>
+                  ))}
+                </div>
+                <button
+                  className="small-btn"
+                  style={{
+                    width: '100%',
+                    marginTop: 8,
+                    justifyContent: 'center',
+                    background: '#2563eb',
+                    color: '#fff',
+                    borderColor: '#2563eb',
+                  }}
+                  onClick={() => {
+                    const top = Number.parseFloat(customMargins.top);
+                    const bottom = Number.parseFloat(customMargins.bottom);
+                    const left = Number.parseFloat(customMargins.left);
+                    const right = Number.parseFloat(customMargins.right);
+                    if ([top, bottom, left, right].some((n) => !Number.isFinite(n) || n < 0)) return;
+                    void onFormatOp({
+                      type: 'updatePageSetup',
+                      pageSetup: {
+                        marginTopPt: cmToPt(top),
+                        marginBottomPt: cmToPt(bottom),
+                        marginLeftPt: cmToPt(left),
+                        marginRightPt: cmToPt(right),
+                      },
+                    });
+                    setOpenMenu(null);
+                  }}
+                >
+                  应用自定义页边距
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* Orientation Toggle */}
+          <button
+            className={`fmt-btn text-btn ${pageSetup.orientation === 'portrait' ? 'active' : ''}`}
+            onMouseDown={keepFocus}
+            onClick={() =>
+              void onFormatOp({
+                type: 'updatePageSetup',
+                pageSetup: { orientation: 'portrait' },
+              })
+            }
+            title="纵向纸张（Portrait）"
+          >
+            <RectangleVertical size={14} />
+            <span>纵向</span>
+          </button>
+          <button
+            className={`fmt-btn text-btn ${pageSetup.orientation === 'landscape' ? 'active' : ''}`}
+            onMouseDown={keepFocus}
+            onClick={() =>
+              void onFormatOp({
+                type: 'updatePageSetup',
+                pageSetup: { orientation: 'landscape' },
+              })
+            }
+            title="横向纸张（Landscape）"
+          >
+            <RectangleHorizontal size={14} />
+            <span>横向</span>
+          </button>
+
+          {/* Paper Size Picker */}
+          <div className="fmt-popover-anchor">
+            <button
+              className={`fmt-btn text-btn ${openMenu === 'paperSize' ? 'active' : ''}`}
+              onMouseDown={keepFocus}
+              onClick={() => setOpenMenu((m) => (m === 'paperSize' ? null : 'paperSize'))}
+              title="选择纸张大小（自动保持当前纵横向）"
+            >
+              <FileText size={13} />
+              <span>纸张: {detectPaperSizeLabel(pageSetup)}</span>
+              <ChevronDown size={11} />
+            </button>
+            {openMenu === 'paperSize' && (
+              <div className="fmt-color-popover layout-popover" style={{ minWidth: 210 }} onMouseDown={keepFocus}>
+                <div className="fmt-popover-title">纸张大小</div>
+                <div className="layout-preset-list">
+                  {PAPER_SIZE_PRESETS.map((size) => {
+                    const isSelected = detectPaperSizeLabel(pageSetup) === size.label;
+                    const isLand = pageSetup.orientation === 'landscape';
+                    return (
+                      <button
+                        key={size.id}
+                        className={`layout-preset-item ${isSelected ? 'selected' : ''}`}
+                        onClick={() => {
+                          void onFormatOp({
+                            type: 'updatePageSetup',
+                            pageSetup: {
+                              widthPt: isLand ? size.heightPt : size.widthPt,
+                              heightPt: isLand ? size.widthPt : size.heightPt,
+                              orientation: pageSetup.orientation,
+                            },
+                          });
+                          setOpenMenu(null);
+                        }}
+                      >
+                        <strong>{size.label}</strong>
+                        <span>{size.detail}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="fmt-divider" />
+
+          {/* Ruler Toggle */}
+          <button
+            className={`fmt-btn text-btn ${showRuler ? 'active' : ''}`}
+            onMouseDown={keepFocus}
+            onClick={onToggleRuler}
+            title="显示 / 隐藏页面顶部水平标尺（支持拖动页边距与段落缩进）"
+          >
+            <Ruler size={14} />
+            <span>{showRuler ? '标尺: 开' : '标尺: 关'}</span>
+          </button>
+
+          <div className="fmt-divider" />
+
+          {/* Paragraph Space Before / After */}
+          <select
+            className="fmt-select spacing-select"
+            disabled={disabled}
+            value={String(Math.round(p?.spaceBeforePt ?? 0))}
+            title="当前段落段前间距"
+            onChange={(e) => applyLayout({ spaceBeforePt: Number(e.target.value) })}
+          >
+            {![0, 4, 6, 8, 12, 18, 24].includes(Math.round(p?.spaceBeforePt ?? 0)) && (
+              <option value={String(Math.round(p?.spaceBeforePt ?? 0))}>
+                段前 {Math.round(p?.spaceBeforePt ?? 0)}pt
+              </option>
+            )}
+            {[0, 4, 6, 8, 12, 18, 24].map((v) => (
+              <option key={v} value={String(v)}>
+                段前 {v}pt
+              </option>
+            ))}
+          </select>
+
+          <select
+            className="fmt-select spacing-select"
+            disabled={disabled}
+            value={String(Math.round(p?.spaceAfterPt ?? 6))}
+            title="当前段落段后间距"
+            onChange={(e) => applyLayout({ spaceAfterPt: Number(e.target.value) })}
+          >
+            {![0, 4, 6, 8, 12, 18, 24].includes(Math.round(p?.spaceAfterPt ?? 6)) && (
+              <option value={String(Math.round(p?.spaceAfterPt ?? 6))}>
+                段后 {Math.round(p?.spaceAfterPt ?? 6)}pt
+              </option>
+            )}
+            {[0, 4, 6, 8, 12, 18, 24].map((v) => (
+              <option key={v} value={String(v)}>
+                段后 {v}pt
+              </option>
+            ))}
+          </select>
         </div>
       )}
 

@@ -74,6 +74,7 @@ export default function App() {
   const [printing, setPrinting] = useState(false);
   const [pageCount, setPageCount] = useState(1);
   const [pageView, setPageView] = useState(true);
+  const [showRuler, setShowRuler] = useState(true);
   const [zoom, setZoom] = useState(1);
   const [showLeft, setShowLeft] = useState(true);
   const [showRight, setShowRight] = useState(true);
@@ -390,6 +391,9 @@ export default function App() {
         case 'toggle-page-view':
           void togglePageView();
           break;
+        case 'toggle-ruler':
+          setShowRuler((v) => !v);
+          break;
         case 'zoom-in':
           setZoom((z) => Math.min(1.8, Math.round((z + 0.1) * 10) / 10));
           break;
@@ -559,11 +563,14 @@ export default function App() {
       {session && (
         <FormatBar
           active={syncedActiveSelection}
+          pageSetup={session.document.pageSetup}
+          showRuler={showRuler}
           installedFonts={installedFonts}
           trackChanges={trackChanges}
           author={author}
           hasTrackChangesInDoc={session.document.compatibility.hasTrackChanges}
           onToggleTrackChanges={() => setTrackChanges((v) => !v)}
+          onToggleRuler={() => setShowRuler((v) => !v)}
           onAuthorChange={setAuthor}
           onOpenFind={() => setShowFind(true)}
           onInsertImage={handleInsertImage}
@@ -612,11 +619,13 @@ export default function App() {
               document={session.document}
               zoom={zoom}
               pageView={pageView || printing}
+              showRuler={showRuler && !printing}
               trackChanges={trackChanges}
               author={author}
               searchQuery={showFind ? searchQuery : ''}
               caseSensitive={caseSensitive}
               activeHighlightId={activeHighlightId}
+              activeSelection={syncedActiveSelection}
               activeTargetId={syncedActiveSelection?.paragraph.id ?? null}
               pendingCursor={pendingCursor}
               onConsumePendingCursor={() => setPendingCursor(null)}

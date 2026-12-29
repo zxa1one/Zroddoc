@@ -48,6 +48,7 @@ export function paragraphStyleToCss(p: ParagraphBlock): React.CSSProperties {
     textAlign: p.align ?? 'left',
     textIndent: p.indentFirstLinePt ? `${p.indentFirstLinePt * PT_TO_PX}px` : undefined,
     paddingLeft: p.indentLeftPt ? `${p.indentLeftPt * PT_TO_PX}px` : undefined,
+    paddingRight: p.indentRightPt ? `${p.indentRightPt * PT_TO_PX}px` : undefined,
     marginTop: p.spaceBeforePt ? `${p.spaceBeforePt * PT_TO_PX}px` : undefined,
     marginBottom: p.spaceAfterPt !== undefined ? `${p.spaceAfterPt * PT_TO_PX}px` : '8px',
     lineHeight: p.lineHeight ?? 1.5,

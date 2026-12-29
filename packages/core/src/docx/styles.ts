@@ -132,6 +132,7 @@ export function parseParagraphProperties(pPr: XmlElement | undefined): {
   align?: 'left' | 'center' | 'right' | 'justify';
   indentFirstLinePt?: number;
   indentLeftPt?: number;
+  indentRightPt?: number;
   spaceBeforePt?: number;
   spaceAfterPt?: number;
   lineHeight?: number;
@@ -174,7 +175,9 @@ export function parseParagraphProperties(pPr: XmlElement | undefined): {
       if (Number.isFinite(chars)) result.indentFirstLinePt = chars * 12;
     }
     const left = twipsToPt(getAttr(ind, 'left') ?? getAttr(ind, 'start'));
-    if (left !== undefined) result.indentLeftPt = left;
+    if (left !== undefined) result.indentLeftPt = Math.max(0, left);
+    const right = twipsToPt(getAttr(ind, 'right') ?? getAttr(ind, 'end'));
+    if (right !== undefined) result.indentRightPt = Math.max(0, right);
   }
 
   const spacing = findChild(pPr, 'w:spacing');
@@ -298,6 +301,7 @@ export function parseStylesXml(xml: string | null): {
       align: pInfo.align,
       indentFirstLinePt: pInfo.indentFirstLinePt,
       indentLeftPt: pInfo.indentLeftPt,
+      indentRightPt: pInfo.indentRightPt,
       spaceBeforePt: pInfo.spaceBeforePt,
       spaceAfterPt: pInfo.spaceAfterPt,
       lineHeight: pInfo.lineHeight,
@@ -340,6 +344,7 @@ export function resolveStyleChain(
     if (s.align !== undefined) merged.align = s.align;
     if (s.indentFirstLinePt !== undefined) merged.indentFirstLinePt = s.indentFirstLinePt;
     if (s.indentLeftPt !== undefined) merged.indentLeftPt = s.indentLeftPt;
+    if (s.indentRightPt !== undefined) merged.indentRightPt = s.indentRightPt;
     if (s.spaceBeforePt !== undefined) merged.spaceBeforePt = s.spaceBeforePt;
     if (s.spaceAfterPt !== undefined) merged.spaceAfterPt = s.spaceAfterPt;
     if (s.lineHeight !== undefined) merged.lineHeight = s.lineHeight;

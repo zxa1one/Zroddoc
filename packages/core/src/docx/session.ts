@@ -38,6 +38,7 @@ import {
   patchInsertTableAfter,
   patchInsertTableColumn,
   patchMergeParagraphWithPrevious,
+  patchPageSetup,
   patchParagraphFormat,
   patchParagraphLayout,
   patchParagraphText,
@@ -462,6 +463,7 @@ export class IntactDocxSession {
         lineHeight: op.layout.lineHeight,
         indentFirstLinePt: op.layout.indentFirstLinePt,
         indentLeftPt: op.layout.indentLeftPt,
+        indentRightPt: op.layout.indentRightPt,
         spaceBeforePt: op.layout.spaceBeforePt,
         spaceAfterPt: op.layout.spaceAfterPt,
         headingLevel: op.layout.headingLevel,
@@ -488,6 +490,30 @@ export class IntactDocxSession {
       };
       this.changes.push(record);
       this.cachedDoc = null;
+      return { changed: true, change: record };
+    }
+
+    if (op.type === 'updatePageSetup') {
+      const partPath = 'word/document.xml';
+      const curXml = this.getCurrentXml(partPath);
+      if (!curXml) throw new Error('Missing word/document.xml');
+      const res = patchPageSetup(curXml, op.pageSetup);
+      if (!res.changed) return { changed: false };
+      this.pushUndoSnapshot();
+      this.xmlOverrides.set(partPath, res.xml);
+      this.cachedDoc = null;
+      const next = this.getDocument().pageSetup;
+      const cm = (pt: number) => `${Math.round((pt / 28.3465) * 100) / 100}cm`;
+      const record: ChangeRecord = {
+        id: `chg-${this.changeSeq++}`,
+        targetId: 'document:pageSetup',
+        targetLabel: '页面设置',
+        kind: op.type,
+        before: '原页面设置',
+        after: `${Math.round(next.widthPt)}×${Math.round(next.heightPt)}pt (${next.orientation === 'landscape' ? '横向' : '纵向'}) · 边距 上${cm(next.marginTopPt)} 下${cm(next.marginBottomPt)} 左${cm(next.marginLeftPt)} 右${cm(next.marginRightPt)}`,
+        timestamp: new Date().toISOString(),
+      };
+      this.changes.push(record);
       return { changed: true, change: record };
     }
 

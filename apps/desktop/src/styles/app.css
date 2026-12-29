@@ -940,7 +940,7 @@ body,
   min-width: 0;
   overflow-y: auto;
   overflow-x: auto;
-  padding: 28px 32px 84px;
+  padding: 0 32px 84px;
   background: var(--bg-app);
   position: relative;
   will-change: scroll-position;
@@ -948,7 +948,241 @@ body,
 }
 
 .paper-wrapper {
+  margin: 20px auto 0;
+}
+
+/* ---------- Interactive Horizontal Page Ruler ---------- */
+.page-ruler-shell {
+  position: sticky;
+  top: 0;
+  z-index: 22;
+  margin: 0 -32px 0;
+  padding: 0 32px;
+  min-width: calc(100% + 64px);
+  width: fit-content;
+  background: rgba(243, 244, 246, 0.94);
+  backdrop-filter: blur(8px);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.page-ruler-track {
   margin: 0 auto;
+  height: 26px;
+  position: relative;
+  user-select: none;
+  box-shadow: inset 0 -1px 0 rgba(15, 23, 42, 0.05);
+}
+
+.ruler-margin-band {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  background: #e5e7eb;
+}
+
+.ruler-margin-band.left {
+  left: 0;
+  border-right: 1px solid #cbd5e1;
+}
+
+.ruler-margin-band.right {
+  border-left: 1px solid #cbd5e1;
+}
+
+.ruler-body-band {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  background: #ffffff;
+}
+
+.ruler-ticks {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.ruler-tick {
+  position: absolute;
+  bottom: 0;
+  width: 1px;
+  background: #94a3b8;
+  transform: translateX(-0.5px);
+}
+
+.ruler-tick.major {
+  height: 6px;
+  background: #64748b;
+}
+
+.ruler-tick.half {
+  height: 6px;
+  background: #94a3b8;
+}
+
+.ruler-tick.quarter {
+  height: 3.5px;
+  background: #cbd5e1;
+}
+
+.ruler-tick.margin {
+  background: #9ca3af;
+}
+
+.ruler-label {
+  position: absolute;
+  top: 3px;
+  transform: translateX(-50%);
+  font-size: 9.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: #475569;
+  line-height: 1;
+}
+
+.ruler-label.margin {
+  color: #6b7280;
+}
+
+.ruler-margin-handle {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 6px;
+  cursor: col-resize;
+  z-index: 4;
+  transition: background 100ms ease;
+}
+
+.ruler-margin-handle:hover,
+.ruler-margin-handle.dragging {
+  background: rgba(37, 99, 235, 0.28);
+}
+
+.ruler-indent-handle {
+  position: absolute;
+  width: 11px;
+  height: 9px;
+  transform: translateX(-50%);
+  cursor: ew-resize;
+  z-index: 6;
+}
+
+.ruler-indent-handle.first-line {
+  top: 2px;
+  background: var(--accent);
+  clip-path: polygon(0 0, 100% 0, 100% 45%, 50% 100%, 0 45%);
+}
+
+.ruler-indent-handle.left-indent,
+.ruler-indent-handle.right-indent {
+  bottom: 1px;
+  background: #475569;
+  clip-path: polygon(50% 0, 100% 55%, 100% 100%, 0 100%, 0 55%);
+}
+
+.ruler-indent-handle:hover,
+.ruler-indent-handle.dragging {
+  background: var(--accent-hover);
+  filter: drop-shadow(0 1px 2px rgba(37, 99, 235, 0.35));
+}
+
+.ruler-guide-line {
+  position: absolute;
+  top: 26px;
+  height: 100vh;
+  width: 0;
+  border-left: 1px dashed var(--accent);
+  pointer-events: none;
+  z-index: 60;
+}
+
+.ruler-drag-tooltip {
+  position: absolute;
+  top: 30px;
+  transform: translateX(-50%);
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: #111827;
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  pointer-events: none;
+  box-shadow: var(--shadow-popover);
+  z-index: 65;
+}
+
+.layout-popover {
+  padding: 10px;
+}
+
+.layout-preset-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.layout-preset-item {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+
+.layout-preset-item:hover {
+  background: var(--bg-hover);
+}
+
+.layout-preset-item.selected {
+  background: var(--accent-soft);
+  border-color: rgba(37, 99, 235, 0.28);
+}
+
+.layout-preset-item strong {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.layout-preset-item span {
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.margin-input-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.margin-field {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.margin-field input {
+  width: 100%;
+  height: 26px;
+  padding: 0 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: 5px;
+  font-size: 12px;
+  outline: none;
+}
+
+.margin-field input:focus {
+  border-color: var(--accent);
 }
 
 .paper-stack {
@@ -2027,6 +2261,7 @@ body,
 /* ---------- Clean Print / Export PDF Styling ---------- */
 @media print {
   .page-measure,
+  .page-ruler-shell,
   .toolbar,
   .tab-strip,
   .format-bar,

@@ -393,6 +393,7 @@ export function parseParagraphElement(
     align: pProps.align ?? styleDef?.align,
     indentFirstLinePt: pProps.indentFirstLinePt ?? styleDef?.indentFirstLinePt,
     indentLeftPt: pProps.indentLeftPt ?? styleDef?.indentLeftPt,
+    indentRightPt: pProps.indentRightPt ?? styleDef?.indentRightPt,
     spaceBeforePt: pProps.spaceBeforePt ?? styleDef?.spaceBeforePt,
     spaceAfterPt: pProps.spaceAfterPt ?? styleDef?.spaceAfterPt ?? ctx.docDefaults.spaceAfterPt,
     lineHeight: pProps.lineHeight ?? styleDef?.lineHeight ?? ctx.docDefaults.lineHeight ?? 1.45,

@@ -1,4 +1,5 @@
-import type { RunFormat } from '../types.js';
+import type { PageSetup, RunFormat } from '../types.js';
+import { parsePageSetup } from './styles.js';
 import {
   applyXmlPatches,
   buildTextTag,
@@ -454,6 +455,7 @@ export interface ParagraphLayoutPatch {
   lineHeight?: number;
   indentFirstLinePt?: number;
   indentLeftPt?: number;
+  indentRightPt?: number;
   spaceBeforePt?: number;
   spaceAfterPt?: number;
   headingLevel?: 0 | 1 | 2 | 3 | 4;
@@ -616,20 +618,34 @@ export function patchParagraphLayout(
     }
   }
 
-  if (layout.indentFirstLinePt !== undefined || layout.indentLeftPt !== undefined) {
+  if (
+    layout.indentFirstLinePt !== undefined ||
+    layout.indentLeftPt !== undefined ||
+    layout.indentRightPt !== undefined
+  ) {
     const existingInd = findChild(root, 'w:ind');
     const attrs: Record<string, string> = existingInd ? { ...existingInd.attrs } : {};
     if (layout.indentFirstLinePt !== undefined) {
       delete attrs['w:firstLineChars'];
+      delete attrs['w:hanging'];
+      delete attrs['w:hangingChars'];
       const twips = Math.max(0, Math.round(layout.indentFirstLinePt * 20));
       if (twips > 0) attrs['w:firstLine'] = String(twips);
       else delete attrs['w:firstLine'];
     }
     if (layout.indentLeftPt !== undefined) {
       delete attrs['w:leftChars'];
+      delete attrs['w:start'];
       const twips = Math.max(0, Math.round(layout.indentLeftPt * 20));
       if (twips > 0) attrs['w:left'] = String(twips);
       else delete attrs['w:left'];
+    }
+    if (layout.indentRightPt !== undefined) {
+      delete attrs['w:rightChars'];
+      delete attrs['w:end'];
+      const twips = Math.max(0, Math.round(layout.indentRightPt * 20));
+      if (twips > 0) attrs['w:right'] = String(twips);
+      else delete attrs['w:right'];
     }
     const entries = Object.entries(attrs);
     const rep =
@@ -1727,4 +1743,187 @@ export function patchRemoveCommentAnchors(xml: string, commentId: string): { xml
   const nextXml = applyXmlPatches(xml, patches);
   assertValidXml(nextXml);
   return { xml: nextXml };
+}
+
+const SECTPR_AFTER_PGSZ = new Set([
+  'w:pgMar',
+  'w:paperSrc',
+  'w:pgBorders',
+  'w:lnNumType',
+  'w:pgNumType',
+  'w:cols',
+  'w:formProt',
+  'w:vAlign',
+  'w:noEndnote',
+  'w:titlePg',
+  'w:textDirection',
+  'w:bidi',
+  'w:rtlGutter',
+  'w:docGrid',
+]);
+
+const SECTPR_AFTER_PGMAR = new Set([
+  'w:paperSrc',
+  'w:pgBorders',
+  'w:lnNumType',
+  'w:pgNumType',
+  'w:cols',
+  'w:formProt',
+  'w:vAlign',
+  'w:noEndnote',
+  'w:titlePg',
+  'w:textDirection',
+  'w:bidi',
+  'w:rtlGutter',
+  'w:docGrid',
+]);
+
+function serializeXmlAttrs(attrs: Record<string, string>): string {
+  return Object.entries(attrs)
+    .map(([k, v]) => `${k}="${escapeXmlAttr(v)}"`)
+    .join(' ');
+}
+
+/**
+ * Surgically updates document page size, orientation (<w:pgSz>), and margins
+ * (<w:pgMar>) inside the body's <w:sectPr>, preserving headers/footers,
+ * columns, docGrid, page borders, and header/footer/gutter distances verbatim.
+ */
+export function patchPageSetup(
+  xml: string,
+  patch: Partial<PageSetup>,
+): { xml: string; changed: boolean } {
+  const parsedDoc = parseXml(xml);
+  if (!parsedDoc.root) return { xml, changed: false };
+  const bodyEl = findChild(parsedDoc.root, 'w:body');
+  if (!bodyEl) return { xml, changed: false };
+
+  const existingSectPr = findChild(bodyEl, 'w:sectPr');
+  const rawSectPr = existingSectPr
+    ? xml.slice(existingSectPr.start, existingSectPr.end)
+    : '<w:sectPr></w:sectPr>';
+  const parsedSect = parseXml(rawSectPr);
+  if (!parsedSect.root) return { xml, changed: false };
+  const sectRoot = parsedSect.root;
+
+  const cur = parsePageSetup(sectRoot);
+  let widthPt = patch.widthPt !== undefined ? Math.max(144, patch.widthPt) : cur.widthPt;
+  let heightPt = patch.heightPt !== undefined ? Math.max(144, patch.heightPt) : cur.heightPt;
+  if (patch.orientation === 'landscape' && widthPt < heightPt) {
+    [widthPt, heightPt] = [heightPt, widthPt];
+  } else if (patch.orientation === 'portrait' && widthPt > heightPt) {
+    [widthPt, heightPt] = [heightPt, widthPt];
+  }
+  const isLandscape = patch.orientation ? patch.orientation === 'landscape' : widthPt > heightPt;
+
+  const touchSize =
+    patch.widthPt !== undefined || patch.heightPt !== undefined || patch.orientation !== undefined;
+  const touchMargins =
+    patch.marginTopPt !== undefined ||
+    patch.marginRightPt !== undefined ||
+    patch.marginBottomPt !== undefined ||
+    patch.marginLeftPt !== undefined;
+  if (!touchSize && !touchMargins) return { xml, changed: false };
+
+  let nextTop = patch.marginTopPt !== undefined ? Math.max(0, patch.marginTopPt) : cur.marginTopPt;
+  let nextBottom = patch.marginBottomPt !== undefined ? Math.max(0, patch.marginBottomPt) : cur.marginBottomPt;
+  let nextLeft = patch.marginLeftPt !== undefined ? Math.max(0, patch.marginLeftPt) : cur.marginLeftPt;
+  let nextRight = patch.marginRightPt !== undefined ? Math.max(0, patch.marginRightPt) : cur.marginRightPt;
+
+  // Keep printable body at least 72pt x 72pt even when switching to smaller paper (e.g. A5).
+  let marginsClamped = false;
+  if (nextLeft + nextRight > widthPt - 72 && nextLeft + nextRight > 0) {
+    const scale = Math.max(0, widthPt - 72) / (nextLeft + nextRight);
+    nextLeft = Math.round(nextLeft * scale * 10) / 10;
+    nextRight = Math.round(nextRight * scale * 10) / 10;
+    marginsClamped = true;
+  }
+  if (nextTop + nextBottom > heightPt - 72 && nextTop + nextBottom > 0) {
+    const scale = Math.max(0, heightPt - 72) / (nextTop + nextBottom);
+    nextTop = Math.round(nextTop * scale * 10) / 10;
+    nextBottom = Math.round(nextBottom * scale * 10) / 10;
+    marginsClamped = true;
+  }
+
+  const sectPatches: XmlPatch[] = [];
+  const existingPgSz = findChild(sectRoot, 'w:pgSz');
+  const existingPgMar = findChild(sectRoot, 'w:pgMar');
+
+  let pgSzXml: string | null = null;
+  if (touchSize) {
+    const attrs: Record<string, string> = existingPgSz ? { ...existingPgSz.attrs } : {};
+    if (patch.widthPt !== undefined || patch.heightPt !== undefined) {
+      delete attrs['w:code'];
+    }
+    attrs['w:w'] = String(Math.round(widthPt * 20));
+    attrs['w:h'] = String(Math.round(heightPt * 20));
+    if (isLandscape) attrs['w:orient'] = 'landscape';
+    else delete attrs['w:orient'];
+    pgSzXml = `<w:pgSz ${serializeXmlAttrs(attrs)}/>`;
+  }
+
+  let pgMarXml: string | null = null;
+  if (touchMargins || marginsClamped) {
+    const attrs: Record<string, string> = existingPgMar
+      ? { ...existingPgMar.attrs }
+      : {
+          'w:top': String(Math.round(cur.marginTopPt * 20)),
+          'w:right': String(Math.round(cur.marginRightPt * 20)),
+          'w:bottom': String(Math.round(cur.marginBottomPt * 20)),
+          'w:left': String(Math.round(cur.marginLeftPt * 20)),
+          'w:header': '851',
+          'w:footer': '992',
+          'w:gutter': '0',
+        };
+    if (patch.marginTopPt !== undefined || marginsClamped) attrs['w:top'] = String(Math.round(nextTop * 20));
+    if (patch.marginRightPt !== undefined || marginsClamped) attrs['w:right'] = String(Math.round(nextRight * 20));
+    if (patch.marginBottomPt !== undefined || marginsClamped) attrs['w:bottom'] = String(Math.round(nextBottom * 20));
+    if (patch.marginLeftPt !== undefined || marginsClamped) attrs['w:left'] = String(Math.round(nextLeft * 20));
+    pgMarXml = `<w:pgMar ${serializeXmlAttrs(attrs)}/>`;
+  }
+
+  let updatedSectPr: string;
+  if (sectRoot.selfClosing) {
+    updatedSectPr = `<w:sectPr>${pgSzXml ?? ''}${pgMarXml ?? ''}</w:sectPr>`;
+  } else if (pgSzXml && !existingPgSz && pgMarXml && !existingPgMar) {
+    // Insert both in strict OOXML order (<w:pgSz> immediately followed by <w:pgMar>) in one patch.
+    const anchor = sectRoot.children.find((c) => SECTPR_AFTER_PGSZ.has(c.name));
+    const pos = anchor ? anchor.start : sectRoot.closeTagStart;
+    sectPatches.push({ start: pos, end: pos, replacement: `${pgSzXml}${pgMarXml}` });
+    updatedSectPr = applyXmlPatches(rawSectPr, sectPatches);
+  } else {
+    if (pgSzXml) {
+      if (existingPgSz) {
+        sectPatches.push({ start: existingPgSz.start, end: existingPgSz.end, replacement: pgSzXml });
+      } else {
+        const anchor = sectRoot.children.find((c) => SECTPR_AFTER_PGSZ.has(c.name));
+        const pos = anchor ? anchor.start : sectRoot.closeTagStart;
+        sectPatches.push({ start: pos, end: pos, replacement: pgSzXml });
+      }
+    }
+    if (pgMarXml) {
+      if (existingPgMar) {
+        sectPatches.push({ start: existingPgMar.start, end: existingPgMar.end, replacement: pgMarXml });
+      } else if (existingPgSz) {
+        sectPatches.push({ start: existingPgSz.end, end: existingPgSz.end, replacement: pgMarXml });
+      } else {
+        const anchor = sectRoot.children.find((c) => SECTPR_AFTER_PGMAR.has(c.name));
+        const pos = anchor ? anchor.start : sectRoot.closeTagStart;
+        sectPatches.push({ start: pos, end: pos, replacement: pgMarXml });
+      }
+    }
+    updatedSectPr = applyXmlPatches(rawSectPr, sectPatches);
+  }
+
+  const nextXml = existingSectPr
+    ? applyXmlPatches(xml, [{ start: existingSectPr.start, end: existingSectPr.end, replacement: updatedSectPr }])
+    : bodyEl.selfClosing
+      ? applyXmlPatches(xml, [
+          { start: bodyEl.start, end: bodyEl.end, replacement: `<${bodyEl.name}${bodyEl.rawAttrs}>${updatedSectPr}</${bodyEl.name}>` },
+        ])
+      : applyXmlPatches(xml, [{ start: bodyEl.closeTagStart, end: bodyEl.closeTagStart, replacement: updatedSectPr }]);
+
+  if (nextXml === xml) return { xml, changed: false };
+  assertValidXml(nextXml);
+  return { xml: nextXml, changed: true };
 }

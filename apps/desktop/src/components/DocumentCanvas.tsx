@@ -3,10 +3,12 @@ import { CopyPlus, Lock, MessageSquare, Trash2 } from 'lucide-react';
 import type {
   DocxDocumentModel,
   EditOperation,
+  PageSetup,
   ParagraphBlock,
   TableBlock,
 } from '@intact-office/core';
 import type { ParagraphDraft } from '../../electron/recovery.js';
+import { PageRuler } from './PageRuler';
 import {
   COLUMN_GAP,
   measurePages,
@@ -38,12 +40,14 @@ interface DocumentCanvasProps {
   document: DocxDocumentModel;
   zoom: number;
   pageView: boolean;
+  showRuler: boolean;
   onPageCount: (count: number) => void;
   trackChanges: boolean;
   author: string;
   searchQuery: string;
   caseSensitive: boolean;
   activeHighlightId: string | null;
+  activeSelection: ActiveSelectionContext | null;
   activeTargetId: string | null;
   pendingCursor: { targetId: string; offset: number } | null;
   onConsumePendingCursor: () => void;
@@ -776,12 +780,14 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
   document,
   zoom,
   pageView,
+  showRuler,
   onPageCount,
   trackChanges,
   author,
   searchQuery,
   caseSensitive,
   activeHighlightId,
+  activeSelection,
   activeTargetId,
   pendingCursor,
   onConsumePendingCursor,
@@ -1171,8 +1177,47 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
     });
   };
 
+  const handleRulerPageSetup = useCallback(
+    (patch: Partial<PageSetup>) => {
+      const commit = localCommitRef.current;
+      const run = () => void onEdit({ type: 'updatePageSetup', pageSetup: patch });
+      if (commit) void commit().then(run);
+      else run();
+    },
+    [onEdit],
+  );
+
+  const handleRulerParagraphIndent = useCallback(
+    (patch: { indentFirstLinePt?: number; indentLeftPt?: number; indentRightPt?: number }) => {
+      const targetId = activeSelection?.paragraph.id;
+      if (!targetId) return;
+      const commit = localCommitRef.current;
+      const run = () =>
+        void onEdit({
+          type: 'formatParagraphLayout',
+          targetId,
+          layout: patch,
+        });
+      if (commit) void commit().then(run);
+      else run();
+    },
+    [activeSelection?.paragraph.id, onEdit],
+  );
+
   return (
     <main ref={viewportRef} className="canvas-viewport" onClick={() => handleDeactivate()}>
+      {showRuler && (
+        <PageRuler
+          pageSetup={document.pageSetup}
+          zoom={zoom}
+          activeParagraph={activeSelection?.paragraph ?? null}
+          showIndentHandles={Boolean(
+            activeSelection && !activeSelection.inTableCell && !activeSelection.isHeaderFooter,
+          )}
+          onUpdatePageSetup={handleRulerPageSetup}
+          onUpdateParagraphIndent={handleRulerParagraphIndent}
+        />
+      )}
       {pageView && (
         <div ref={measureRef} className="page-measure paged-layout" inert aria-hidden="true"
           style={{ '--body-height': `${bodyHeight}px` } as React.CSSProperties}>

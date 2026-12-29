@@ -69,6 +69,7 @@ export interface ParagraphBlock {
   align?: 'left' | 'center' | 'right' | 'justify';
   indentFirstLinePt?: number;
   indentLeftPt?: number;
+  indentRightPt?: number;
   spaceBeforePt?: number;
   spaceAfterPt?: number;
   lineHeight?: number;
@@ -167,6 +168,7 @@ export interface StyleDefinition {
   align?: 'left' | 'center' | 'right' | 'justify';
   indentFirstLinePt?: number;
   indentLeftPt?: number;
+  indentRightPt?: number;
   spaceBeforePt?: number;
   spaceAfterPt?: number;
   lineHeight?: number;
@@ -265,11 +267,16 @@ export type EditOperation =
         lineHeight?: number;
         indentFirstLinePt?: number;
         indentLeftPt?: number;
+        indentRightPt?: number;
         spaceBeforePt?: number;
         spaceAfterPt?: number;
         headingLevel?: 0 | 1 | 2 | 3 | 4;
         listType?: 'none' | 'bullet' | 'decimal';
       };
+    }
+  | {
+      type: 'updatePageSetup';
+      pageSetup: Partial<PageSetup>;
     }
   | {
       type: 'insertParagraphAfter';
