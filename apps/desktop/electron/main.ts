@@ -314,7 +314,7 @@ function openDocxFromPath(filePath: string): WorkspaceStatePayload {
   }
 
   const bytes = new Uint8Array(fs.readFileSync(filePath));
-  const author = os.userInfo().username || 'IntactOffice';
+  const author = os.userInfo().username || 'Zrod';
   const session = IntactDocxSession.fromBuffer(bytes, {
     fileName: path.basename(filePath),
     installedFonts,
@@ -326,9 +326,9 @@ function openDocxFromPath(filePath: string): WorkspaceStatePayload {
 
 function openSampleDocx(): WorkspaceStatePayload {
   const bytes = createSampleDocx();
-  const author = os.userInfo().username || 'IntactOffice';
+  const author = os.userInfo().username || 'Zrod';
   const session = IntactDocxSession.fromBuffer(bytes, {
-    fileName: 'IntactOffice-示例评审报告.docx',
+    fileName: 'Zrod-示例评审报告.docx',
     installedFonts,
     author,
   });
@@ -337,7 +337,7 @@ function openSampleDocx(): WorkspaceStatePayload {
 
 function createNewFromTemplate(template: DocxTemplateKind): WorkspaceStatePayload {
   const bytes = createNewDocx(template);
-  const author = os.userInfo().username || 'IntactOffice';
+  const author = os.userInfo().username || 'Zrod';
   const nameMap: Record<DocxTemplateKind, string> = {
     blank: `未命名文档-${tabSeq}.docx`,
     thesis: `学术论文模板-${tabSeq}.docx`,
@@ -476,7 +476,7 @@ function createWindow(startup = false): void {
     height: 900,
     minWidth: 1000,
     minHeight: 640,
-    title: 'IntactOffice',
+    title: 'Zrod',
     titleBarStyle: 'hiddenInset',
     trafficLightPosition: { x: 16, y: 15 },
     backgroundColor: '#F3F4F6',
@@ -576,13 +576,13 @@ function buildAppMenu(): void {
     {
       label: app.name,
       submenu: [
-        { role: 'about', label: '关于 IntactOffice' },
+        { role: 'about', label: '关于 Zrod' },
         { type: 'separator' },
-        { role: 'hide', label: '隐藏 IntactOffice' },
+        { role: 'hide', label: '隐藏 Zrod' },
         { role: 'hideOthers', label: '隐藏其他' },
         { role: 'unhide', label: '全部显示' },
         { type: 'separator' },
-        { role: 'quit', label: '退出 IntactOffice' },
+        { role: 'quit', label: '退出 Zrod' },
       ],
     },
     {
@@ -651,7 +651,7 @@ function registerIpcHandlers(): void {
   ipcMain.handle('doc:get-recent', () => loadRecentFiles());
   ipcMain.handle('doc:get-workspace', () => getWorkspacePayload());
   ipcMain.handle('doc:get-system-info', () => ({
-    username: os.userInfo().username || 'IntactOffice',
+    username: os.userInfo().username || 'Zrod',
     hasOnlyOffice,
     installedFontCount: installedFonts.length,
     installedFonts: [...installedFonts].sort((a, b) => a.localeCompare(b)),

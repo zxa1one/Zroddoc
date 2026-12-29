@@ -2,8 +2,8 @@
   "name": "@intact-office/desktop",
   "version": "1.0.0",
   "private": true,
-  "description": "IntactOffice Desktop — 60/120 FPS lossless Word (.docx / .docm) editor for macOS.",
-  "author": "IntactOffice Contributors",
+  "description": "Zrod — 60/120 FPS lossless Word (.docx / .docm) editor for macOS.",
+  "author": "Zrod Contributors",
   "license": "MIT",
   "main": "dist-electron/main.cjs",
   "scripts": {
@@ -34,9 +34,9 @@
     "vite": "^6.1.0"
   },
   "build": {
-    "appId": "org.intactoffice.desktop",
+    "appId": "org.zrod.desktop",
     "npmRebuild": false,
-    "productName": "IntactOffice",
+    "productName": "Zrod",
     "directories": {
       "buildResources": "build",
       "output": "release"
@@ -47,7 +47,7 @@
       "package.json"
     ],
     "dmg": {
-      "title": "IntactOffice ${version}",
+      "title": "Zrod ${version}",
       "window": {
         "width": 540,
         "height": 380

@@ -116,7 +116,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             {isSample && <span className="badge-sample">模板/示例</span>}
           </div>
         ) : (
-          <div className="doc-title-pill">IntactOffice</div>
+          <div className="doc-title-pill">Zrod</div>
         )}
       </div>
 

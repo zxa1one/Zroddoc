@@ -34,7 +34,7 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
           <span>开源 MIT · Surgical OOXML Word 专精版</span>
         </div>
 
-        <h1 className="welcome-title">IntactOffice</h1>
+        <h1 className="welcome-title">Zrod</h1>
         <p className="welcome-sub">
           在 Mac 上编辑 <code>.docx</code> 和 <code>.docm</code> 文档，保留原有样式、页眉页脚、公式与图表。保存时原样保留 VBA 宏，编辑器不会运行宏。
         </p>
