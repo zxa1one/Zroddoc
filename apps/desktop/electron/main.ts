@@ -2,6 +2,7 @@ import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, shell } from 'e
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { listSnapshots, openSnapshot, TabRecovery, type ParagraphDraft, type Snapshot } from './recovery.js';
 import {
   createNewDocx,
   createSampleDocx,
@@ -44,6 +45,7 @@ export interface WorkspaceStatePayload {
 interface OpenTab {
   tabId: string;
   session: IntactDocxSession;
+  recovery: TabRecovery;
   filePath: string | null;
   isSample: boolean;
   lastSaveReport: SaveVerificationReport | null;
@@ -62,7 +64,7 @@ const tabOrder: string[] = [];
 let activeTabId: string | null = null;
 let tabSeq = 1;
 let pendingOpenPath: string | null = null;
-let forceQuitConfirmed = false;
+let recoveryDialogOpen = false;
 
 const hasOnlyOffice = fs.existsSync('/Applications/ONLYOFFICE.app');
 
@@ -119,31 +121,65 @@ function getRecoveryDir(): string {
   return path.join(app.getPath('userData'), 'recovery');
 }
 
-function clearRecoverySnapshot(tabId: string): void {
-  try {
-    const p = path.join(getRecoveryDir(), `${tabId}.docx`);
-    if (fs.existsSync(p)) fs.unlinkSync(p);
-  } catch {
-    // Non-fatal
-  }
+function newRecovery(session: IntactDocxSession, source?: Snapshot) {
+  return new TabRecovery(getRecoveryDir(), session, (error) => {
+    console.error('Recovery file operation failed', error);
+    if (mainWindow) void dialog.showMessageBox(mainWindow, {
+      type: 'warning',
+      message: `「${session.getDocument().fileName}」的恢复副本更新失败`,
+      detail: '请手动保存文档，并检查本机存储空间和文件权限。',
+    });
+  }, source);
 }
 
-function writeRecoverySnapshots(): void {
+async function offerRecovery(startup: boolean) {
+  const win = mainWindow;
+  if (!win || recoveryDialogOpen) return;
+  recoveryDialogOpen = true;
   try {
-    const dir = getRecoveryDir();
-    for (const tab of openTabs.values()) {
-      if (!tab.session.isDirty()) {
-        clearRecoverySnapshot(tab.tabId);
-        continue;
-      }
-      fs.mkdirSync(dir, { recursive: true });
-      const { bytes, report } = tab.session.exportAndVerify();
-      if (report.validZip && report.xmlErrors.length === 0) {
-        fs.writeFileSync(path.join(dir, `${tab.tabId}.docx`), bytes);
+    const active = new Set(Array.from(openTabs.values(), tab => tab.recovery.path));
+    const pending = listSnapshots(getRecoveryDir()).filter(file => !active.has(file.path));
+    if (!pending.length && !startup) {
+      await dialog.showMessageBox(win, { message: '没有待恢复的文档' });
+    }
+    for (const snapshot of pending) {
+      if (win.isDestroyed()) break;
+      const time = snapshot.modified.toLocaleString('zh-CN', { hour12: false });
+      const { response } = await dialog.showMessageBox(win, {
+        type: 'question',
+        message: `发现未保存的文档「${snapshot.name}」`,
+        detail: `上次备份时间 ${time}。恢复后会打开独立副本，不会覆盖原文件。选择“稍后”可从“文件”菜单重新打开。`,
+        buttons: ['恢复副本', '稍后', '移到废纸篓'],
+        defaultId: 0,
+        cancelId: 1,
+      });
+      if (win.isDestroyed()) break;
+      if (response === 1) continue;
+      try {
+        if (response === 2) {
+          await shell.trashItem(snapshot.path);
+          continue;
+        }
+        const session = openSnapshot(snapshot, { installedFonts, author: os.userInfo().username });
+        const workspace = addTab(session, null, false, snapshot);
+        win.webContents.send('doc:external-opened', workspace);
+      } catch (err) {
+        console.error('Could not process recovery file', err);
+        const answer = await dialog.showMessageBox(win, {
+          type: 'warning',
+          message: `无法处理「${snapshot.name}」的恢复副本`,
+          detail: '已保留恢复文件。可以在访达中查看，或稍后重试。',
+          buttons: ['继续', '在访达中显示'],
+          cancelId: 0,
+        });
+        if (answer.response === 1) shell.showItemInFolder(snapshot.path);
       }
     }
-  } catch {
-    // Non-fatal background recovery snapshot
+  } catch (err) {
+    console.error('Cannot read recovery folder', err);
+    if (!win.isDestroyed()) dialog.showErrorBox('无法读取恢复目录', getRecoveryDir());
+  } finally {
+    recoveryDialogOpen = false;
   }
 }
 
@@ -188,7 +224,7 @@ function toSessionPayload(tab: OpenTab): SessionStatePayload {
     isSample: tab.isSample,
     document: tab.session.getDocument(),
     changes: tab.session.getChanges(),
-    isDirty: tab.session.isDirty(),
+    isDirty: tab.recovery.dirty,
     canUndo: tab.session.canUndo(),
     canRedo: tab.session.canRedo(),
     lastSaveReport: tab.lastSaveReport,
@@ -206,7 +242,7 @@ function getWorkspacePayload(): WorkspaceStatePayload {
       tabId: tab.tabId,
       fileName: tab.session.getDocument().fileName,
       filePath: tab.filePath,
-      isDirty: tab.session.isDirty(),
+      isDirty: tab.recovery.dirty,
       isSample: tab.isSample,
     });
   }
@@ -222,11 +258,14 @@ function addTab(
   session: IntactDocxSession,
   filePath: string | null,
   isSample: boolean,
+  source?: Snapshot,
 ): WorkspaceStatePayload {
+  getActiveTab()?.recovery.commitDraft();
   const tabId = `tab-${tabSeq++}`;
   openTabs.set(tabId, {
     tabId,
     session,
+    recovery: newRecovery(session, source),
     filePath,
     isSample,
     lastSaveReport: null,
@@ -241,6 +280,7 @@ function openDocxFromPath(filePath: string): WorkspaceStatePayload {
   // Reuse existing tab if this file is already open
   for (const tab of openTabs.values()) {
     if (tab.filePath === filePath) {
+      if (activeTabId !== tab.tabId) getActiveTab()?.recovery.commitDraft();
       activeTabId = tab.tabId;
       return getWorkspacePayload();
     }
@@ -295,12 +335,15 @@ function saveTabToPath(
   tab: OpenTab,
   destPath: string,
 ): { workspace: WorkspaceStatePayload; report: SaveVerificationReport } {
+  if (path.resolve(destPath) === tab.recovery.path) {
+    throw new Error('请选择恢复副本以外的保存位置');
+  }
+  tab.recovery.commitDraft();
   const { bytes, report } = tab.session.exportAndVerify();
   if (!report.validZip || !report.untouchedSha256Verified || report.xmlErrors.length > 0) {
     throw new Error(`无损校验未通过，已中止写入以保护原文件：\n${report.xmlErrors.join('\n')}`);
   }
   atomicWriteFile(destPath, bytes);
-  clearRecoverySnapshot(tab.tabId);
   tab.lastSaveReport = report;
   tab.lastSavedPath = destPath;
   tab.filePath = destPath;
@@ -313,6 +356,8 @@ function saveTabToPath(
     installedFonts,
     author,
   });
+  tab.recovery.clear();
+  tab.recovery = newRecovery(tab.session);
   return { workspace: getWorkspacePayload(), report };
 }
 
@@ -321,18 +366,20 @@ async function saveTabAs(
 ): Promise<{ workspace: WorkspaceStatePayload; report: SaveVerificationReport } | null> {
   if (!mainWindow) return null;
   const doc = tab.session.getDocument();
-  const baseName = doc.fileName.replace(/\.docx$/i, '');
+  const ext = tab.recovery.recovered && (doc.compatibility.hasMacros || /\.docm$/i.test(doc.fileName))
+    ? 'docm' : 'docx';
+  const baseName = doc.fileName.replace(tab.recovery.recovered ? /\.doc[xm]$/i : /\.docx$/i, '');
   const defaultPath = tab.filePath
     ? path.join(path.dirname(tab.filePath), `${baseName}-已无损修改.docx`)
-    : path.join(app.getPath('desktop'), `${baseName}.docx`);
+    : path.join(app.getPath('desktop'), `${baseName}.${ext}`);
 
   const res = await dialog.showSaveDialog(mainWindow, {
     title: '另存为无损 Word 文档',
     defaultPath,
-    filters: [{ name: 'Word 文档', extensions: ['docx'] }],
+    filters: [{ name: 'Word 文档', extensions: [ext] }],
   });
   if (res.canceled || !res.filePath) return null;
-  const finalPath = res.filePath.toLowerCase().endsWith('.docx') ? res.filePath : `${res.filePath}.docx`;
+  const finalPath = res.filePath.toLowerCase().endsWith(`.${ext}`) ? res.filePath : `${res.filePath}.${ext}`;
   return saveTabToPath(tab, finalPath);
 }
 
@@ -349,7 +396,7 @@ async function confirmAndCloseTab(tabId: string): Promise<WorkspaceStatePayload>
   const tab = openTabs.get(tabId);
   if (!tab) return getWorkspacePayload();
 
-  if (tab.session.isDirty() && mainWindow) {
+  if (tab.recovery.dirty && mainWindow) {
     const fileName = tab.session.getDocument().fileName;
     const choice = await dialog.showMessageBox(mainWindow, {
       type: 'warning',
@@ -368,7 +415,7 @@ async function confirmAndCloseTab(tabId: string): Promise<WorkspaceStatePayload>
     }
   }
 
-  clearRecoverySnapshot(tabId);
+  tab.recovery.clear();
   openTabs.delete(tabId);
   const idx = tabOrder.indexOf(tabId);
   if (idx !== -1) tabOrder.splice(idx, 1);
@@ -379,7 +426,9 @@ async function confirmAndCloseTab(tabId: string): Promise<WorkspaceStatePayload>
   return getWorkspacePayload();
 }
 
-function createWindow(): void {
+function createWindow(startup = false): void {
+  let forceQuitConfirmed = false;
+  let confirmingClose = false;
   mainWindow = new BrowserWindow({
     width: 1400,
     height: 900,
@@ -416,13 +465,37 @@ function createWindow(): void {
     }
   });
 
+  const win = mainWindow;
+  win.webContents.on('render-process-gone', async (_event, details) => {
+    if (details.reason === 'clean-exit' || forceQuitConfirmed || win.isDestroyed()) return;
+    // The main process still owns the tabs. Restore the active input before remounting React.
+    for (const { recovery } of openTabs.values()) {
+      try {
+        recovery.commitDraft();
+      } catch (err) {
+        console.error('Could not commit the interrupted paragraph', err);
+      }
+      recovery.flush();
+    }
+    await dialog.showMessageBox(win, {
+      type: 'warning',
+      message: '编辑窗口意外中断',
+      detail: '重新加载后会重新显示已打开的文档。请检查最近的修改并保存。',
+      buttons: ['重新加载'],
+    });
+    if (!win.isDestroyed()) win.reload();
+  });
+  if (startup) mainWindow.webContents.once('did-finish-load', () => void offerRecovery(true));
+
   // Unsaved-changes guard on window close
   mainWindow.on('close', (e) => {
     if (forceQuitConfirmed) return;
-    const dirtyTabs = Array.from(openTabs.values()).filter((t) => t.session.isDirty());
+    const dirtyTabs = Array.from(openTabs.values()).filter((t) => t.recovery.dirty);
     if (dirtyTabs.length === 0) return;
 
     e.preventDefault();
+    if (confirmingClose) return;
+    confirmingClose = true;
     const names = dirtyTabs.map((t) => `· ${t.session.getDocument().fileName}`).join('\n');
     void dialog
       .showMessageBox(mainWindow!, {
@@ -435,14 +508,19 @@ function createWindow(): void {
       })
       .then((res) => {
         if (res.response === 1) {
-          for (const t of dirtyTabs) clearRecoverySnapshot(t.tabId);
+          for (const t of dirtyTabs) t.recovery.clear();
           forceQuitConfirmed = true;
           mainWindow?.close();
         }
-      });
+      }).finally(() => { confirmingClose = false; });
   });
 
   mainWindow.on('closed', () => {
+    // macOS can stay alive without windows. Do not recreate discarded snapshots.
+    for (const tab of openTabs.values()) tab.recovery.flush();
+    openTabs.clear();
+    tabOrder.length = 0;
+    activeTabId = null;
     mainWindow = null;
   });
 }
@@ -473,6 +551,7 @@ function buildAppMenu(): void {
         { label: '新建项目汇报模板', click: () => sendCmd('new-report') },
         { type: 'separator' },
         { label: '打开 .docx 文件…', accelerator: 'CmdOrCtrl+O', click: () => sendCmd('open') },
+        { label: '恢复未保存的文档…', click: () => void offerRecovery(false) },
         { label: '打开内置示例文档', click: () => sendCmd('open-sample') },
         { type: 'separator' },
         { label: '无损保存', accelerator: 'CmdOrCtrl+S', click: () => sendCmd('save') },
@@ -562,7 +641,10 @@ function registerIpcHandlers(): void {
   );
 
   ipcMain.handle('doc:switch-tab', (_evt, tabId: string) => {
-    if (openTabs.has(tabId)) activeTabId = tabId;
+    if (openTabs.has(tabId) && activeTabId !== tabId) {
+      getActiveTab()?.recovery.commitDraft();
+      activeTabId = tabId;
+    }
     return getWorkspacePayload();
   });
 
@@ -572,22 +654,36 @@ function registerIpcHandlers(): void {
     return await confirmAndCloseTab(id);
   });
 
+  ipcMain.on('doc:recovery-draft', (event, tabId: string, draft: ParagraphDraft | null) => {
+    if (event.sender !== mainWindow?.webContents || tabId !== activeTabId) return;
+    if (draft && draft.type !== 'editParagraphText') return;
+    openTabs.get(tabId)?.recovery.setDraft(draft);
+  });
+
   ipcMain.handle('doc:apply-edit', (_evt, op: EditOperation) => {
     const tab = getActiveTab();
     if (!tab) throw new Error('当前没有打开的文档');
     const result = tab.session.applyEdit(op);
+    if (op.type === 'editParagraphText') tab.recovery.setDraft(null);
+    else if (result.changed) tab.recovery.changed();
     return { ...result, workspace: getWorkspacePayload() };
   });
 
   ipcMain.handle('doc:undo', () => {
     const tab = getActiveTab();
-    if (tab) tab.session.undo();
+    if (tab) {
+      tab.recovery.commitDraft();
+      if (tab.session.undo()) tab.recovery.changed();
+    }
     return getWorkspacePayload();
   });
 
   ipcMain.handle('doc:redo', () => {
     const tab = getActiveTab();
-    if (tab) tab.session.redo();
+    if (tab) {
+      tab.recovery.commitDraft();
+      if (tab.session.redo()) tab.recovery.changed();
+    }
     return getWorkspacePayload();
   });
 
@@ -595,7 +691,7 @@ function registerIpcHandlers(): void {
     const tab = getActiveTab();
     if (tab) {
       tab.session.resetAllChanges();
-      clearRecoverySnapshot(tab.tabId);
+      tab.recovery.setDraft(null);
     }
     return getWorkspacePayload();
   });
@@ -642,6 +738,7 @@ function registerIpcHandlers(): void {
       heightPx: size.height || 240,
       alt: path.basename(imgPath),
     });
+    if (res.changed) tab.recovery.changed();
     return { ...res, workspace: getWorkspacePayload() };
   });
 
@@ -718,19 +815,24 @@ app.on('open-file', (event, filePath) => {
   }
 });
 
-app.whenReady().then(() => {
-  buildAppMenu();
-  registerIpcHandlers();
-  createWindow();
-
-  // Periodic background crash-recovery snapshots every 30s
-  const recoveryInterval = setInterval(writeRecoverySnapshots, 30_000);
-  app.on('will-quit', () => clearInterval(recoveryInterval));
-
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+// A second instance must never offer to discard a running instance's snapshots.
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (!mainWindow && app.isReady()) createWindow();
+    mainWindow?.show();
   });
-});
+  app.whenReady().then(() => {
+    buildAppMenu();
+    registerIpcHandlers();
+    createWindow(true);
+
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0) createWindow();
+    });
+  });
+}
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit();

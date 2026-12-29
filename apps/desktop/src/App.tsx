@@ -570,6 +570,7 @@ export default function App() {
             )}
 
             <DocumentCanvas
+              key={session.tabId}
               document={session.document}
               zoom={zoom}
               pageView={pageView}
@@ -582,6 +583,7 @@ export default function App() {
               pendingCursor={pendingCursor}
               onConsumePendingCursor={() => setPendingCursor(null)}
               onActiveChange={setActiveSelection}
+              onRecoveryDraft={(draft) => window.intactApi.setRecoveryDraft?.(session.tabId, draft)}
               onRegisterCommitDraft={registerCommitDraft}
               onZoomWheel={setZoom}
               onOpenExternalUrl={(url) => void window.intactApi.openExternalUrl(url)}

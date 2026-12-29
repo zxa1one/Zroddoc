@@ -8,6 +8,7 @@ import type {
   RunFormat,
   TableBlock,
 } from '@intact-office/core';
+import type { ParagraphDraft } from '../../electron/recovery.js';
 import type { ActiveSelectionContext } from './FormatBar';
 
 interface DocumentCanvasProps {
@@ -23,6 +24,7 @@ interface DocumentCanvasProps {
   pendingCursor: { targetId: string; offset: number } | null;
   onConsumePendingCursor: () => void;
   onActiveChange: (ctx: ActiveSelectionContext | null) => void;
+  onRecoveryDraft: (draft: ParagraphDraft | null) => void;
   onRegisterCommitDraft: (fn: (() => Promise<void>) | null) => void;
   onZoomWheel: (nextZoom: number) => void;
   onOpenExternalUrl: (url: string) => void;
@@ -123,6 +125,7 @@ interface EditableParagraphProps {
   onMoveFocus: (dir: 'prev' | 'next', fromId: string) => void;
   onTableTab: (tableId: string, rowIndex: number, colIndex: number, shift: boolean) => void;
   onSelectionRangeChange: (range: { start: number; end: number } | undefined) => void;
+  onRecoveryDraft: (draft: ParagraphDraft | null) => void;
   onRegisterCommitDraft: (fn: (() => Promise<void>) | null) => void;
   onOpenExternalUrl: (url: string) => void;
   onEdit: (op: EditOperation) => Promise<{ focusTargetId?: string; focusOffset?: number } | void>;
@@ -152,6 +155,7 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
   onMoveFocus,
   onTableTab,
   onSelectionRangeChange,
+  onRecoveryDraft,
   onRegisterCommitDraft,
   onOpenExternalUrl,
   onEdit,
@@ -340,7 +344,14 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
               paddingLeft: 0,
             }}
             value={draft}
-            onChange={(e) => setDraft(e.target.value)}
+            onChange={(e) => {
+              const newText = e.currentTarget.value;
+              draftRef.current = newText;
+              setDraft(newText);
+              onRecoveryDraft(newText === p.plainText ? null : {
+                type: 'editParagraphText', targetId: p.id, newText, trackChanges, author,
+              });
+            }}
             onSelect={syncSelection}
             onKeyUp={syncSelection}
             onMouseUp={syncSelection}
@@ -356,6 +367,8 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
               const ta = textareaRef.current;
               if (e.key === 'Escape') {
                 e.preventDefault();
+                draftRef.current = p.plainText;
+                onRecoveryDraft(null);
                 setDraft(p.plainText);
                 onDeactivate();
                 return;
@@ -584,6 +597,7 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
   pendingCursor,
   onConsumePendingCursor,
   onActiveChange,
+  onRecoveryDraft,
   onRegisterCommitDraft,
   onZoomWheel,
   onOpenExternalUrl,
@@ -822,6 +836,7 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
                             onMoveFocus={handleMoveFocus}
                             onTableTab={handleTableTab}
                             onSelectionRangeChange={handleSelectionRangeChange}
+                            onRecoveryDraft={onRecoveryDraft}
                             onRegisterCommitDraft={onRegisterCommitDraft}
                             onOpenExternalUrl={onOpenExternalUrl}
                             onEdit={onEdit}
@@ -929,6 +944,7 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
                       onMoveFocus={handleMoveFocus}
                       onTableTab={handleTableTab}
                       onSelectionRangeChange={handleSelectionRangeChange}
+                      onRecoveryDraft={onRecoveryDraft}
                       onRegisterCommitDraft={onRegisterCommitDraft}
                       onOpenExternalUrl={onOpenExternalUrl}
                       onEdit={onEdit}
@@ -960,6 +976,7 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
                     onMoveFocus={handleMoveFocus}
                     onTableTab={handleTableTab}
                     onSelectionRangeChange={handleSelectionRangeChange}
+                    onRecoveryDraft={onRecoveryDraft}
                     onRegisterCommitDraft={onRegisterCommitDraft}
                     onOpenExternalUrl={onOpenExternalUrl}
                     onEdit={onEdit}
@@ -1009,6 +1026,7 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
                       onMoveFocus={handleMoveFocus}
                       onTableTab={handleTableTab}
                       onSelectionRangeChange={handleSelectionRangeChange}
+                      onRecoveryDraft={onRecoveryDraft}
                       onRegisterCommitDraft={onRegisterCommitDraft}
                       onOpenExternalUrl={onOpenExternalUrl}
                       onEdit={onEdit}

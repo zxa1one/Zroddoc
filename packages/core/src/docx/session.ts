@@ -1023,7 +1023,19 @@ export class IntactDocxSession {
    * verification audit (re-opens the output ZIP, validates XML well-formedness,
    * and verifies SHA-256 identity of every single untouched ZIP entry).
    */
-  exportAndVerify(): { bytes: Uint8Array; report: SaveVerificationReport } {
+  exportAndVerify(draft?: Extract<EditOperation, { type: 'editParagraphText' }>): {
+    bytes: Uint8Array;
+    report: SaveVerificationReport;
+  } {
+    // Preview a still-focused paragraph without committing it or touching undo/redo.
+    if (draft) {
+      const preview = new IntactDocxSession(this.archive, { fileName: this.fileName, author: this.defaultAuthor });
+      preview.xmlOverrides = cloneMap(this.xmlOverrides);
+      preview.binaryAdditions = new Map(this.binaryAdditions);
+      preview.applyEdit(draft);
+      return preview.exportAndVerify();
+    }
+
     const outputBytes = writeSurgicalZip(this.archive, this.xmlOverrides, this.binaryAdditions);
     const modifiedEntries = [
       ...Array.from(this.xmlOverrides.keys()),

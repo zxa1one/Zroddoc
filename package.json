@@ -11,7 +11,7 @@
   "scripts": {
     "dev": "npm --workspace=@intact-office/core run build && npm --workspace=@intact-office/desktop run dev",
     "build": "npm --workspace=@intact-office/core run build && npm --workspace=@intact-office/desktop run build",
-    "test": "npm --workspace=@intact-office/core run test",
+    "test": "npm --workspace=@intact-office/core run build && vitest run packages/core/test apps/desktop/test",
     "typecheck": "npm --workspace=@intact-office/core run typecheck && npm --workspace=@intact-office/desktop run typecheck",
     "package:mac": "npm run build && npm --workspace=@intact-office/desktop run package:mac"
   },

@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import type { DocxTemplateKind, EditOperation, SaveVerificationReport } from '@intact-office/core';
+import type { ParagraphDraft } from './recovery.js';
 import type { WorkspaceStatePayload } from './main.js';
 
 export interface RecentFileItem {
@@ -23,6 +24,7 @@ export interface IntactDesktopApi {
   newFromTemplate(template: DocxTemplateKind): Promise<WorkspaceStatePayload>;
   switchTab(tabId: string): Promise<WorkspaceStatePayload>;
   closeTab(tabId?: string): Promise<WorkspaceStatePayload>;
+  setRecoveryDraft(tabId: string, draft: ParagraphDraft | null): void;
   applyEdit(
     op: EditOperation,
   ): Promise<{
@@ -59,6 +61,7 @@ const api: IntactDesktopApi = {
   newFromTemplate: (template) => ipcRenderer.invoke('doc:new-template', template),
   switchTab: (tabId) => ipcRenderer.invoke('doc:switch-tab', tabId),
   closeTab: (tabId) => ipcRenderer.invoke('doc:close-tab', tabId),
+  setRecoveryDraft: (tabId, draft) => ipcRenderer.send('doc:recovery-draft', tabId, draft),
   applyEdit: (op) => ipcRenderer.invoke('doc:apply-edit', op),
   undo: () => ipcRenderer.invoke('doc:undo'),
   redo: () => ipcRenderer.invoke('doc:redo'),
