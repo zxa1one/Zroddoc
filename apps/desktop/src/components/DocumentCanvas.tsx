@@ -337,6 +337,18 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
 
   const pStyle = paragraphStyleToCss(p);
   const hasComment = Boolean(p.commentIds && p.commentIds.length > 0);
+  const [imgDrag, setImgDrag] = useState<{
+    relId: string;
+    corner: 'nw' | 'ne' | 'sw' | 'se' | 'e';
+    startClientX: number;
+    startClientY: number;
+    startW: number;
+    startH: number;
+    curW: number;
+    curH: number;
+    scale: number;
+  } | null>(null);
+  const imgDragRef = useRef<typeof imgDrag>(null);
 
   const renderImageSegment = (
     seg: Extract<ParagraphBlock['segments'][number], { kind: 'image' }>,
@@ -345,9 +357,14 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
     const asset = seg.mediaPath ? media[seg.mediaPath] : undefined;
     const imgKey = `${p.id}::${seg.relId}`;
     const isImgSelected = selectedImageKey === imgKey;
-    const curW = seg.widthPx ?? 320;
-    const curH = seg.heightPx ?? Math.round(curW * 0.6);
-    const ratio = curW > 0 ? curH / curW : 0.6;
+    const baseW = seg.widthPx ?? 320;
+    const baseH = seg.heightPx ?? Math.round(baseW * 0.6);
+    const ratio = baseW > 0 ? baseH / baseW : 0.6;
+    const activeDrag = imgDrag?.relId === seg.relId ? imgDrag : null;
+    const curW = activeDrag ? activeDrag.curW : baseW;
+    const curH = activeDrag ? activeDrag.curH : baseH;
+    const wrapMode = seg.wrapMode ?? 'inline';
+    const wrapClass = wrapMode !== 'inline' ? `wrap-${wrapMode}` : '';
 
     if (!asset) {
       return (
@@ -358,10 +375,82 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
       );
     }
 
+    const startImgResize =
+      (corner: 'nw' | 'ne' | 'sw' | 'se' | 'e') => (e: React.PointerEvent<HTMLSpanElement>) => {
+        e.preventDefault();
+        e.stopPropagation();
+        try {
+          e.currentTarget.setPointerCapture(e.pointerId);
+        } catch {
+          // Ignore synthetic PointerEvents without active browser pointer ID.
+        }
+        const imgEl = e.currentTarget.parentElement?.querySelector('img');
+        const renderedW = imgEl?.getBoundingClientRect().width ?? baseW;
+        const scale = baseW > 0 && renderedW > 0 ? renderedW / baseW : 1;
+        const next = {
+          relId: seg.relId,
+          corner,
+          startClientX: e.clientX,
+          startClientY: e.clientY,
+          startW: baseW,
+          startH: baseH,
+          curW: baseW,
+          curH: baseH,
+          scale,
+        };
+        imgDragRef.current = next;
+        setImgDrag(next);
+      };
+
+    const moveImgResize = (e: React.PointerEvent<HTMLSpanElement>) => {
+      const cur = imgDragRef.current;
+      if (!cur || cur.relId !== seg.relId) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const dx = (e.clientX - cur.startClientX) / cur.scale;
+      const dy = (e.clientY - cur.startClientY) / cur.scale;
+      const signX = cur.corner === 'nw' || cur.corner === 'sw' ? -1 : 1;
+      const signY = cur.corner === 'nw' || cur.corner === 'ne' ? -1 : 1;
+      const nextW = Math.max(40, Math.min(640, Math.round(cur.startW + signX * dx)));
+      const nextH =
+        e.shiftKey && cur.corner !== 'e'
+          ? Math.max(24, Math.min(800, Math.round(cur.startH + signY * dy)))
+          : Math.max(16, Math.round(nextW * (cur.startH / Math.max(1, cur.startW))));
+      if (nextW !== cur.curW || nextH !== cur.curH) {
+        const next = { ...cur, curW: nextW, curH: nextH };
+        imgDragRef.current = next;
+        setImgDrag(next);
+      }
+    };
+
+    const finishImgResize = (commit: boolean) => (e: React.PointerEvent<HTMLSpanElement>) => {
+      const finalDrag = imgDragRef.current;
+      if (!finalDrag || finalDrag.relId !== seg.relId) return;
+      e.stopPropagation();
+      imgDragRef.current = null;
+      setImgDrag(null);
+      if (
+        !commit ||
+        (Math.abs(finalDrag.curW - finalDrag.startW) < 2 &&
+          Math.abs(finalDrag.curH - finalDrag.startH) < 2)
+      ) {
+        return;
+      }
+      void onEdit({
+        type: 'resizeImage',
+        targetId: p.id,
+        relId: seg.relId,
+        widthPx: finalDrag.curW,
+        heightPx: finalDrag.curH,
+      });
+    };
+
     return (
       <span
         key={idx}
-        className={`doc-image-box ${isImgSelected ? 'selected' : ''}`}
+        className={`doc-image-box ${wrapClass} ${isImgSelected ? 'selected' : ''} ${activeDrag ? 'resizing' : ''}`}
+        data-image-rel-id={seg.relId}
+        data-image-wrap={wrapMode}
         onClick={(e) => {
           e.stopPropagation();
           onSelectImage(isImgSelected ? null : imgKey);
@@ -371,51 +460,88 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
           src={asset.dataUrl}
           alt={seg.alt ?? 'Embedded image'}
           className="doc-inline-image"
-          style={{ width: `${Math.min(curW, 640)}px` }}
+          style={{
+            width: `${Math.min(curW, 640)}px`,
+            height: activeDrag || seg.heightPx ? `${Math.min(curH, 800)}px` : undefined,
+          }}
         />
-        {isImgSelected && (
-          <span
-            className="image-mini-controls"
-            onClick={(e) => e.stopPropagation()}
-            onMouseDown={(e) => e.preventDefault()}
-          >
-            {[200, 320, 440, 560].map((w) => (
-              <button
-                key={w}
-                onClick={() =>
-                  void onEdit({
-                    type: 'resizeImage',
-                    targetId: p.id,
-                    relId: seg.relId,
-                    widthPx: w,
-                    heightPx: Math.max(16, Math.round(w * ratio)),
-                  })
-                }
-              >
-                {w}px
-              </button>
-            ))}
-            <button
-              onClick={() =>
-                void onEdit({
-                  type: 'formatParagraphLayout',
-                  targetId: p.id,
-                  layout: { align: 'center' },
-                })
-              }
-            >
-              居中
-            </button>
-            <button
-              className="danger"
-              onClick={() => {
-                onSelectImage(null);
-                void onEdit({ type: 'deleteImage', targetId: p.id, relId: seg.relId });
-              }}
-            >
-              删图
-            </button>
+        {activeDrag && (
+          <span className="image-resize-badge">
+            {activeDrag.curW} × {activeDrag.curH} px
           </span>
+        )}
+        {isImgSelected && (
+          <>
+            {(['nw', 'ne', 'sw', 'se', 'e'] as const).map((corner) => (
+              <span
+                key={corner}
+                className={`image-resize-handle handle-${corner}`}
+                data-image-resize-handle={`${seg.relId}:${corner}`}
+                title="拖动缩放图片（按住 Shift 自由宽高比）"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={(e) => e.stopPropagation()}
+                onPointerDown={startImgResize(corner)}
+                onPointerMove={moveImgResize}
+                onPointerUp={finishImgResize(true)}
+                onPointerCancel={finishImgResize(false)}
+              />
+            ))}
+            <span
+              className="image-mini-controls"
+              onClick={(e) => e.stopPropagation()}
+              onMouseDown={(e) => e.preventDefault()}
+            >
+              {(
+                [
+                  ['inline', '嵌入'],
+                  ['square-left', '左环绕'],
+                  ['square-right', '右环绕'],
+                  ['top-bottom', '上下居中'],
+                ] as const
+              ).map(([mode, label]) => (
+                <button
+                  key={mode}
+                  className={wrapMode === mode ? 'active' : ''}
+                  onClick={() =>
+                    void onEdit({
+                      type: 'setImageWrapMode',
+                      targetId: p.id,
+                      relId: seg.relId,
+                      wrapMode: mode,
+                    })
+                  }
+                >
+                  {label}
+                </button>
+              ))}
+              <span className="mini-ctrl-sep" />
+              {[200, 320, 440].map((w) => (
+                <button
+                  key={w}
+                  onClick={() =>
+                    void onEdit({
+                      type: 'resizeImage',
+                      targetId: p.id,
+                      relId: seg.relId,
+                      widthPx: w,
+                      heightPx: Math.max(16, Math.round(w * ratio)),
+                    })
+                  }
+                >
+                  {w}px
+                </button>
+              ))}
+              <button
+                className="danger"
+                onClick={() => {
+                  onSelectImage(null);
+                  void onEdit({ type: 'deleteImage', targetId: p.id, relId: seg.relId });
+                }}
+              >
+                删图
+              </button>
+            </span>
+          </>
         )}
       </span>
     );

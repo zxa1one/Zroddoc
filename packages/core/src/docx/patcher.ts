@@ -1,4 +1,4 @@
-import type { PageSetup, RunFormat } from '../types.js';
+import type { ImageWrapMode, PageSetup, RunFormat } from '../types.js';
 import { parsePageSetup } from './styles.js';
 import {
   applyXmlPatches,
@@ -2057,6 +2057,73 @@ export function patchResizeImage(
 
   if (patches.length === 0) return { xml, changed: false };
   const nextXml = applyXmlPatches(xml, patches);
+  assertValidXml(nextXml);
+  return { xml: nextXml, changed: true };
+}
+
+/**
+ * Surgically switches an embedded image between inline (<wp:inline>) and
+ * anchored text-wrapping modes (<wp:anchor> with wrapSquare / wrapTopAndBottom),
+ * keeping <wp:extent>, <wp:docPr>, and <a:graphic> verbatim.
+ */
+export function patchSetImageWrapMode(
+  xml: string,
+  pEl: XmlElement,
+  relId: string,
+  wrapMode: ImageWrapMode,
+): { xml: string; changed: boolean } {
+  const drawings = collectDescendants(pEl, (n) => n.name === 'w:drawing');
+  const patches: XmlPatch[] = [];
+
+  for (const d of drawings) {
+    const blip = collectDescendants(d, (n) => n.localName === 'blip')[0];
+    const id = blip ? getAttr(blip, 'embed') ?? getAttr(blip, 'link') : undefined;
+    if (id !== relId) continue;
+
+    const wrapper = d.children.find((c) => c.localName === 'inline' || c.localName === 'anchor');
+    if (!wrapper) continue;
+
+    const extent = wrapper.children.find((c) => c.localName === 'extent');
+    const effectExtent = wrapper.children.find((c) => c.localName === 'effectExtent');
+    const docPr = wrapper.children.find((c) => c.localName === 'docPr');
+    const cNv = wrapper.children.find((c) => c.localName === 'cNvGraphicFramePr');
+    const graphic = wrapper.children.find((c) => c.localName === 'graphic');
+    if (!extent || !docPr || !graphic) continue;
+
+    const extentXml = xml.slice(extent.start, extent.end);
+    const effectExtentXml = effectExtent
+      ? xml.slice(effectExtent.start, effectExtent.end)
+      : '<wp:effectExtent l="0" t="0" r="0" b="0"/>';
+    const docPrXml = xml.slice(docPr.start, docPr.end);
+    const cNvXml = cNv ? xml.slice(cNv.start, cNv.end) : '<wp:cNvGraphicFramePr/>';
+    const graphicXml = xml.slice(graphic.start, graphic.end);
+
+    let replacement: string;
+    if (wrapMode === 'inline') {
+      replacement =
+        `<wp:inline distT="0" distB="0" distL="0" distR="0">` +
+        `${extentXml}${effectExtentXml}${docPrXml}${cNvXml}${graphicXml}</wp:inline>`;
+    } else {
+      const align =
+        wrapMode === 'square-right' ? 'right' : wrapMode === 'top-bottom' ? 'center' : 'left';
+      const wrapEl =
+        wrapMode === 'top-bottom'
+          ? '<wp:wrapTopAndBottom/>'
+          : '<wp:wrapSquare wrapText="bothSides"/>';
+      replacement =
+        `<wp:anchor distT="0" distB="0" distL="114300" distR="114300" simplePos="0" relativeHeight="251658240" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1">` +
+        `<wp:simplePos x="0" y="0"/>` +
+        `<wp:positionH relativeFrom="column"><wp:align>${align}</wp:align></wp:positionH>` +
+        `<wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset></wp:positionV>` +
+        `${extentXml}${effectExtentXml}${wrapEl}${docPrXml}${cNvXml}${graphicXml}</wp:anchor>`;
+    }
+
+    patches.push({ start: wrapper.start, end: wrapper.end, replacement });
+  }
+
+  if (patches.length === 0) return { xml, changed: false };
+  const nextXml = applyXmlPatches(xml, patches);
+  if (nextXml === xml) return { xml, changed: false };
   assertValidXml(nextXml);
   return { xml: nextXml, changed: true };
 }

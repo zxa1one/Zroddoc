@@ -5,6 +5,7 @@ import type {
   DocxDocumentModel,
   FontAuditItem,
   HeaderFooterPart,
+  ImageWrapMode,
   MediaAsset,
   OutlineItem,
   ParagraphBlock,
@@ -207,6 +208,19 @@ function parseRunElement(
         const asset = ensureMediaAsset(ctx, mediaPath);
         if (asset) {
           ctx.protectedCounts.images++;
+          let wrapMode: ImageWrapMode = 'inline';
+          const anchor = collectDescendants(child, (n) => n.localName === 'anchor')[0];
+          if (anchor) {
+            const hasTopBottom = collectDescendants(anchor, (n) => n.localName === 'wrapTopAndBottom').length > 0;
+            if (hasTopBottom) {
+              wrapMode = 'top-bottom';
+            } else {
+              const posH = collectDescendants(anchor, (n) => n.localName === 'positionH')[0];
+              const alignEl = posH ? collectDescendants(posH, (n) => n.localName === 'align')[0] : undefined;
+              const alignVal = alignEl?.directText.trim().toLowerCase();
+              wrapMode = alignVal === 'right' ? 'square-right' : 'square-left';
+            }
+          }
           segments.push({
             kind: 'image',
             relId,
@@ -214,6 +228,7 @@ function parseRunElement(
             widthPx: emuToPx(extent ? getAttr(extent, 'cx') : undefined),
             heightPx: emuToPx(extent ? getAttr(extent, 'cy') : undefined),
             alt: docPr ? getAttr(docPr, 'descr') ?? getAttr(docPr, 'name') : undefined,
+            wrapMode,
           });
           continue;
         }

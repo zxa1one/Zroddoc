@@ -1351,14 +1351,95 @@ body,
   text-indent: 0;
 }
 
+.doc-image-box.wrap-square-left {
+  float: left;
+  margin: 4px 14px 8px 0;
+}
+
+.doc-image-box.wrap-square-right {
+  float: right;
+  margin: 4px 0 8px 14px;
+}
+
+.doc-image-box.wrap-top-bottom {
+  display: block;
+  width: fit-content;
+  margin: 8px auto;
+}
+
 .doc-image-box.selected {
   box-shadow: 0 0 0 2px var(--accent);
+}
+
+.doc-image-box.resizing {
+  user-select: none;
+}
+
+.image-resize-handle {
+  position: absolute;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #ffffff;
+  border: 2px solid var(--accent);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.25);
+  z-index: 45;
+}
+
+.image-resize-handle.handle-nw {
+  left: -5px;
+  top: -5px;
+  cursor: nwse-resize;
+}
+
+.image-resize-handle.handle-ne {
+  right: -5px;
+  top: -5px;
+  cursor: nesw-resize;
+}
+
+.image-resize-handle.handle-sw {
+  left: -5px;
+  bottom: -5px;
+  cursor: nesw-resize;
+}
+
+.image-resize-handle.handle-se {
+  right: -5px;
+  bottom: -5px;
+  cursor: nwse-resize;
+}
+
+.image-resize-handle.handle-e {
+  right: -5px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 6px;
+  height: 18px;
+  border-radius: 3px;
+  cursor: ew-resize;
+}
+
+.image-resize-badge {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: rgba(17, 24, 39, 0.88);
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 48;
 }
 
 .image-mini-controls {
   position: absolute;
   left: 0;
-  bottom: -32px;
+  bottom: -36px;
   display: inline-flex;
   align-items: center;
   gap: 3px;
@@ -1367,8 +1448,18 @@ body,
   background: #ffffff;
   border: 1px solid var(--border-strong);
   box-shadow: var(--shadow-popover);
-  z-index: 40;
+  z-index: 50;
   white-space: nowrap;
+}
+
+.doc-image-box.wrap-square-right .image-mini-controls {
+  left: auto;
+  right: 0;
+}
+
+.doc-image-box.wrap-top-bottom .image-mini-controls {
+  left: 50%;
+  transform: translateX(-50%);
 }
 
 .image-mini-controls button {
@@ -1384,6 +1475,19 @@ body,
 
 .image-mini-controls button:hover {
   background: var(--bg-hover);
+}
+
+.image-mini-controls button.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.image-mini-controls .mini-ctrl-sep {
+  width: 1px;
+  height: 14px;
+  background: var(--border-subtle);
+  margin: 0 2px;
 }
 
 .image-mini-controls button.danger {
@@ -2323,6 +2427,8 @@ body,
   .hf-tag,
   .page-number-badge,
   .comment-margin-badge,
+  .image-resize-handle,
+  .image-resize-badge,
   .image-mini-controls {
     display: none !important;
   }

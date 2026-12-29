@@ -47,6 +47,7 @@ import {
   patchResizeImage,
   patchResizeTableColumns,
   patchResolveAllTrackChanges,
+  patchSetImageWrapMode,
   patchSetTableCellShading,
   patchSetTableCellVerticalAlign,
   patchSplitParagraph,
@@ -937,6 +938,32 @@ export class IntactDocxSession {
         kind: op.type,
         before: '原图片尺寸',
         after: `调整图片至 ${Math.round(op.widthPx)}×${Math.round(op.heightPx)}px`,
+        timestamp: new Date().toISOString(),
+      };
+      this.changes.push(record);
+      this.cachedDoc = null;
+      return { changed: true, change: record };
+    }
+
+    if (op.type === 'setImageWrapMode') {
+      const target = resolveTargetElement(op.targetId, this.getCurrentXml);
+      const res = patchSetImageWrapMode(target.xml, target.element, op.relId, op.wrapMode);
+      if (!res.changed) return { changed: false };
+      this.pushUndoSnapshot();
+      this.xmlOverrides.set(target.partPath, res.xml);
+      const labels = {
+        inline: '嵌入行内',
+        'square-left': '左浮文字环绕',
+        'square-right': '右浮文字环绕',
+        'top-bottom': '上下型居中',
+      };
+      const record: ChangeRecord = {
+        id: `chg-${this.changeSeq++}`,
+        targetId: op.targetId,
+        targetLabel: `${this.formatTargetLabel(op.targetId)} 图片`,
+        kind: op.type,
+        before: '原环绕方式',
+        after: `图片布局 (${labels[op.wrapMode]})`,
         timestamp: new Date().toISOString(),
       };
       this.changes.push(record);

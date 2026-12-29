@@ -284,17 +284,19 @@ export function renderRichParagraphInto(
         frag.appendChild(chip);
       } else {
         const curW = seg.widthPx ?? 320;
+        const wrapClass = seg.wrapMode && seg.wrapMode !== 'inline' ? ` wrap-${seg.wrapMode}` : '';
         const box = doc.createElement('span');
-        box.className = 'doc-image-box';
+        box.className = `doc-image-box${wrapClass}`;
         box.setAttribute('contenteditable', 'false');
         box.setAttribute('data-rich-noneditable', 'true');
         box.setAttribute('data-image-rel-id', seg.relId);
-        box.title = '点击图片调整尺寸或删除';
+        box.title = '点击图片调整尺寸或文字环绕';
         const img = doc.createElement('img');
         img.src = asset.dataUrl;
         img.alt = seg.alt ?? 'Embedded image';
         img.className = 'doc-inline-image';
         img.style.width = `${Math.min(curW, 640)}px`;
+        if (seg.heightPx) img.style.height = `${Math.min(seg.heightPx, 900)}px`;
         box.appendChild(img);
         frag.appendChild(box);
       }

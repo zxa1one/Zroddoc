@@ -19,6 +19,8 @@ export interface TrackChangeMeta {
   date?: string;
 }
 
+export type ImageWrapMode = 'inline' | 'square-left' | 'square-right' | 'top-bottom';
+
 export type ParagraphSegment =
   | {
       kind: 'text';
@@ -34,6 +36,7 @@ export type ParagraphSegment =
       widthPx?: number;
       heightPx?: number;
       alt?: string;
+      wrapMode?: ImageWrapMode;
     }
   | {
       kind: 'protected';
@@ -361,6 +364,12 @@ export type EditOperation =
       relId: string;
       widthPx: number;
       heightPx: number;
+    }
+  | {
+      type: 'setImageWrapMode';
+      targetId: string;
+      relId: string;
+      wrapMode: ImageWrapMode;
     }
   | {
       type: 'deleteImage';
