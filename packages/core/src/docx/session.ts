@@ -34,9 +34,13 @@ import {
   patchDeleteTableColumn,
   patchDeleteTableRow,
   patchEnsureFooterReference,
+  patchEnsureParagraphBookmark,
   patchFooterPageNumbers,
+  patchInsertCaptionAfter,
+  patchInsertCrossReferenceInParagraph,
   patchInsertHyperlinkInParagraph,
   patchInsertImageAfter,
+  patchInsertOrUpdateToc,
   patchInsertPageBreakAfter,
   patchInsertParagraphAfter,
   patchInsertSectionBreakAfter,
@@ -47,6 +51,7 @@ import {
   patchPageSetup,
   patchParagraphFormat,
   patchParagraphLayout,
+  patchParagraphNumPr,
   patchParagraphText,
   patchPasteRichContent,
   patchRemoveCommentAnchors,
@@ -383,6 +388,68 @@ export class IntactDocxSession {
       : [{ start: parsed.root.closeTagStart, end: parsed.root.closeTagStart, replacement: absEl + numEl }];
     this.xmlOverrides.set(numPath, applyXmlPatches(numXml, patches));
     return desiredId;
+  }
+
+  /**
+   * Ensures a multi-level hierarchical heading numbering definition
+   * (1 / 1.1 / 1.1.1 / 1.1.1.1) exists in word/numbering.xml.
+   */
+  private ensureHeadingMultiLevelNumId(): string {
+    const numPath = 'word/numbering.xml';
+    let numXml = this.getCurrentXml(numPath);
+    if (!numXml) {
+      numXml =
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+        `<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"></w:numbering>`;
+      this.ensureContentTypeOverride(
+        '/word/numbering.xml',
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml',
+      );
+      this.ensureDocumentRelationship(
+        'http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering',
+        'numbering.xml',
+      );
+    }
+
+    const parsed = parseXml(numXml);
+    if (!parsed.root) throw new Error('Invalid word/numbering.xml');
+
+    const absId = 710;
+    const numId = 710;
+    const hasNum = findChildren(parsed.root, 'w:num').some((n) => getAttr(n, 'numId') === String(numId));
+    if (hasNum) return String(numId);
+
+    const lvls = [
+      { i: 0, text: '%1', ind: 0 },
+      { i: 1, text: '%1.%2', ind: 0 },
+      { i: 2, text: '%1.%2.%3', ind: 0 },
+      { i: 3, text: '%1.%2.%3.%4', ind: 0 },
+    ]
+      .map(
+        (l) =>
+          `<w:lvl w:ilvl="${l.i}"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="${l.text}"/><w:lvlJc w:val="left"/>` +
+          `<w:pPr><w:ind w:left="${l.ind}"/></w:pPr></w:lvl>`,
+      )
+      .join('');
+    const absXml = `<w:abstractNum w:abstractNumId="${absId}"><w:multiLevelType w:val="multilevel"/>${lvls}</w:abstractNum>`;
+    const numDefXml = `<w:num w:numId="${numId}"><w:abstractNumId w:val="${absId}"/></w:num>`;
+
+    const firstNum = findChildren(parsed.root, 'w:num')[0];
+    let nextXml: string;
+    if (parsed.root.selfClosing) {
+      nextXml = numXml.replace(/\/>$/, `>${absXml}${numDefXml}</w:numbering>`);
+    } else if (firstNum) {
+      nextXml = applyXmlPatches(numXml, [
+        { start: firstNum.start, end: firstNum.start, replacement: absXml },
+        { start: parsed.root.closeTagStart, end: parsed.root.closeTagStart, replacement: numDefXml },
+      ]);
+    } else {
+      nextXml = applyXmlPatches(numXml, [
+        { start: parsed.root.closeTagStart, end: parsed.root.closeTagStart, replacement: `${absXml}${numDefXml}` },
+      ]);
+    }
+    this.xmlOverrides.set(numPath, nextXml);
+    return String(numId);
   }
 
   private formatTargetLabel(targetId: string): string {
@@ -804,6 +871,190 @@ export class IntactDocxSession {
         after: op.enabled
           ? `启用 Word 原生页码 (${op.format ?? 'decimal'}${op.differentFirstPage ? ' · 首页不同' : ''})`
           : '移除页码',
+        timestamp: new Date().toISOString(),
+      };
+      this.changes.push(record);
+      this.cachedDoc = null;
+      return { changed: true, change: record };
+    }
+
+    if (op.type === 'insertOrUpdateToc') {
+      const partPath = 'word/document.xml';
+      const curXml = this.getCurrentXml(partPath);
+      if (!curXml) throw new Error('Missing word/document.xml');
+      const previous = this.snapshot();
+      const maxLevel = op.maxLevel ?? 3;
+      const docBefore = this.getDocument();
+
+      const headings = docBefore.blocks.filter(
+        (b): b is ParagraphBlock =>
+          b.type === 'paragraph' &&
+          b.outlineLevel !== undefined &&
+          b.outlineLevel < maxLevel &&
+          b.plainText.trim().length > 0,
+      );
+
+      let workXml = curXml;
+      const entries: Array<{ level: number; text: string; bookmarkName: string; pageLabel: string }> = [];
+      for (let i = 0; i < headings.length; i++) {
+        const h = headings[i];
+        const target = resolveTargetElement(h.id, (p) => (p === partPath ? workXml : this.getCurrentXml(p)));
+        const bmRes = patchEnsureParagraphBookmark(workXml, target.element, `_Toc_Intact_${i + 1}`);
+        workXml = bmRes.xml;
+        const label = h.listMarker ? `${h.listMarker} ${h.plainText.trim()}` : h.plainText.trim();
+        const pageNum = op.pageHints?.[h.id] ?? 1;
+        entries.push({
+          level: (h.outlineLevel ?? 0) + 1,
+          text: label,
+          bookmarkName: bmRes.bookmarkName,
+          pageLabel: String(pageNum),
+        });
+      }
+
+      let insertAfterEl;
+      if (op.targetId && !op.targetId.includes(':t:') && op.targetId.startsWith('body:p:')) {
+        insertAfterEl = resolveTargetElement(op.targetId, (p) =>
+          p === partPath ? workXml : this.getCurrentXml(p),
+        ).element;
+      }
+      const tocRes = patchInsertOrUpdateToc(workXml, entries, {
+        title: op.title?.trim() || '目  录',
+        maxLevel,
+        insertAfterEl,
+      });
+
+      this.pushUndoSnapshot(previous);
+      this.xmlOverrides.set(partPath, tocRes.xml);
+      const record: ChangeRecord = {
+        id: `chg-${this.changeSeq++}`,
+        targetId: 'document:toc',
+        targetLabel: '自动目录 (TOC)',
+        kind: op.type,
+        before: tocRes.updatedExisting ? '旧目录' : '',
+        after: `${tocRes.updatedExisting ? '更新' : '生成'}目录（共 ${entries.length} 条标题）`,
+        timestamp: new Date().toISOString(),
+      };
+      this.changes.push(record);
+      this.cachedDoc = null;
+      return { changed: true, change: record };
+    }
+
+    if (op.type === 'applyHeadingNumbering') {
+      const partPath = 'word/document.xml';
+      const curXml = this.getCurrentXml(partPath);
+      if (!curXml) throw new Error('Missing word/document.xml');
+      const previous = this.snapshot();
+      const docBefore = this.getDocument();
+      const headings = docBefore.blocks.filter(
+        (b): b is ParagraphBlock =>
+          b.type === 'paragraph' && b.outlineLevel !== undefined && b.outlineLevel <= 3,
+      );
+      if (headings.length === 0) return { changed: false };
+
+      const numId = op.enabled ? this.ensureHeadingMultiLevelNumId() : null;
+      let workXml = curXml;
+      let anyChanged = false;
+      for (const h of headings) {
+        const target = resolveTargetElement(h.id, (p) => (p === partPath ? workXml : this.getCurrentXml(p)));
+        const res = patchParagraphNumPr(
+          workXml,
+          target.element,
+          op.enabled && numId ? { numId, ilvl: h.outlineLevel! } : null,
+        );
+        if (res.changed) {
+          workXml = res.xml;
+          anyChanged = true;
+        }
+      }
+      if (!anyChanged) {
+        this.restore(previous);
+        return { changed: false };
+      }
+
+      this.pushUndoSnapshot(previous);
+      this.xmlOverrides.set(partPath, workXml);
+      const record: ChangeRecord = {
+        id: `chg-${this.changeSeq++}`,
+        targetId: 'document:headingNumbering',
+        targetLabel: '多级标题自动编号',
+        kind: op.type,
+        before: op.enabled ? '无编号' : '多级编号',
+        after: op.enabled ? `已启用 1 / 1.1 / 1.1.1 编号（${headings.length} 条标题）` : '已取消标题编号',
+        timestamp: new Date().toISOString(),
+      };
+      this.changes.push(record);
+      this.cachedDoc = null;
+      return { changed: true, change: record };
+    }
+
+    if (op.type === 'insertCaption') {
+      const target = resolveTargetElement(op.targetId, this.getCurrentXml);
+      if (target.partPath !== 'word/document.xml' || op.targetId.includes(':t:')) {
+        throw new Error('请在正文段落后插入图/表题注');
+      }
+      const docBefore = this.getDocument();
+      const existingCount = docBefore.references.filter((r) => r.kind === op.kind).length;
+      const res = patchInsertCaptionAfter(
+        target.xml,
+        target.element,
+        op.kind,
+        existingCount + 1,
+        op.title,
+      );
+      this.pushUndoSnapshot();
+      this.xmlOverrides.set(target.partPath, res.xml);
+      const record: ChangeRecord = {
+        id: `chg-${this.changeSeq++}`,
+        targetId: op.targetId,
+        targetLabel: '图/表题注',
+        kind: op.type,
+        before: '',
+        after: `插入题注：${res.captionLabel}`,
+        timestamp: new Date().toISOString(),
+      };
+      this.changes.push(record);
+      this.cachedDoc = null;
+      return { changed: true, change: record };
+    }
+
+    if (op.type === 'insertCrossReference') {
+      const partPath = 'word/document.xml';
+      const curXml = this.getCurrentXml(partPath);
+      if (!curXml) throw new Error('Missing word/document.xml');
+      const docBefore = this.getDocument();
+      const refMeta = docBefore.references.find((r) => r.id === op.refTargetId);
+      const displayText = op.displayText?.trim() || refMeta?.label || '交叉引用';
+
+      const previous = this.snapshot();
+      const refTarget = resolveTargetElement(op.refTargetId, this.getCurrentXml);
+      const bmRes = patchEnsureParagraphBookmark(
+        refTarget.xml,
+        refTarget.element,
+        `_Ref_Intact_${this.changeSeq}`,
+      );
+      const workXml = bmRes.xml;
+      const insertTarget = resolveTargetElement(op.targetId, (p) =>
+        p === partPath ? workXml : this.getCurrentXml(p),
+      );
+      const refRes = patchInsertCrossReferenceInParagraph(
+        insertTarget.xml,
+        insertTarget.element,
+        bmRes.bookmarkName,
+        displayText,
+      );
+
+      this.pushUndoSnapshot(previous);
+      this.xmlOverrides.set(insertTarget.partPath, refRes.xml);
+      if (insertTarget.partPath !== partPath) {
+        this.xmlOverrides.set(partPath, workXml);
+      }
+      const record: ChangeRecord = {
+        id: `chg-${this.changeSeq++}`,
+        targetId: op.targetId,
+        targetLabel: this.formatTargetLabel(op.targetId),
+        kind: op.type,
+        before: '',
+        after: `插入交叉引用：${displayText}`,
         timestamp: new Date().toISOString(),
       };
       this.changes.push(record);

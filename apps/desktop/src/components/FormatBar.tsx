@@ -8,6 +8,7 @@ import {
   AArrowDown,
   AArrowUp,
   Bold,
+  BookMarked,
   CheckCheck,
   ChevronDown,
   Columns2,
@@ -54,6 +55,7 @@ import type {
   PageNumberFormat,
   PageSetup,
   ParagraphBlock,
+  ReferenceTargetItem,
   SectionLayoutInfo,
 } from '@intact-office/core';
 import { cmToPt, ptToCm } from './PageRuler';
@@ -78,6 +80,9 @@ interface FormatBarProps {
   pageSetup: PageSetup;
   sections?: SectionLayoutInfo[];
   activeSectionIndex?: number;
+  hasToc?: boolean;
+  references?: ReferenceTargetItem[];
+  headingPageHints?: Record<string, number>;
   showRuler: boolean;
   formatPainter: FormatPainterPayload | null;
   installedFonts: string[];
@@ -329,6 +334,9 @@ export const FormatBar: React.FC<FormatBarProps> = ({
   pageSetup,
   sections = [],
   activeSectionIndex = 0,
+  hasToc = false,
+  references = [],
+  headingPageHints,
   showRuler,
   formatPainter,
   installedFonts,
@@ -345,7 +353,7 @@ export const FormatBar: React.FC<FormatBarProps> = ({
   onExportPdf,
   onFormatOp,
 }) => {
-  const [ribbonTab, setRibbonTab] = useState<'home' | 'insert' | 'layout' | 'review'>('home');
+  const [ribbonTab, setRibbonTab] = useState<'home' | 'insert' | 'layout' | 'references' | 'review'>('home');
   const [openMenu, setOpenMenu] = useState<
     | 'font'
     | 'color'
@@ -359,8 +367,12 @@ export const FormatBar: React.FC<FormatBarProps> = ({
     | 'columns'
     | 'sectionBreak'
     | 'pageNumbers'
+    | 'caption'
+    | 'crossRef'
     | null
   >(null);
+  const [captionKind, setCaptionKind] = useState<'figure' | 'table'>('figure');
+  const [captionTitle, setCaptionTitle] = useState('');
   const [applyToAllSections, setApplyToAllSections] = useState(false);
   const [pnFormat, setPnFormat] = useState<PageNumberFormat>(pageSetup.pageNumberFormat ?? 'decimal');
   const [pnStart, setPnStart] = useState(String(pageSetup.pageNumberStart ?? 1));
@@ -568,6 +580,15 @@ export const FormatBar: React.FC<FormatBarProps> = ({
           }}
         >
           布局
+        </button>
+        <button
+          className={`ribbon-tab ${ribbonTab === 'references' ? 'active' : ''}`}
+          onClick={() => {
+            setRibbonTab('references');
+            setOpenMenu(null);
+          }}
+        >
+          引用
         </button>
         <button
           className={`ribbon-tab ${ribbonTab === 'review' ? 'active' : ''}`}
@@ -1900,6 +1921,156 @@ export const FormatBar: React.FC<FormatBarProps> = ({
               </option>
             ))}
           </select>
+        </div>
+      )}
+
+      {ribbonTab === 'references' && (
+        <div className="format-bar-scroll">
+          <button
+            className={`fmt-btn text-btn ${hasToc ? 'active' : ''}`}
+            onMouseDown={keepFocus}
+            onClick={() =>
+              void onFormatOp({
+                type: 'insertOrUpdateToc',
+                targetId: p && !active?.inTableCell && !active?.isHeaderFooter ? p.id : undefined,
+                title: '目  录',
+                maxLevel: 3,
+                pageHints: headingPageHints,
+              })
+            }
+            title="按文档标题 1–3 一键生成或原地更新 Word 原生自动目录（支持点击跳转）"
+          >
+            <BookMarked size={14} />
+            <span>{hasToc ? '更新目录' : '插入目录'}</span>
+          </button>
+
+          <div className="fmt-divider" />
+
+          <button
+            className="fmt-btn text-btn"
+            onMouseDown={keepFocus}
+            onClick={() => void onFormatOp({ type: 'applyHeadingNumbering', enabled: true })}
+            title="为所有标题 1–4 一键应用 1 / 1.1 / 1.1.1 多级联动编号"
+          >
+            <ListOrdered size={14} />
+            <span>多级标题编号</span>
+          </button>
+          <button
+            className="fmt-btn text-btn"
+            onMouseDown={keepFocus}
+            onClick={() => void onFormatOp({ type: 'applyHeadingNumbering', enabled: false })}
+            title="取消标题自动编号"
+          >
+            <span>取消编号</span>
+          </button>
+
+          <div className="fmt-divider" />
+
+          {/* Insert Figure / Table Caption */}
+          <div className="fmt-popover-anchor">
+            <button
+              className={`fmt-btn text-btn ${openMenu === 'caption' ? 'active' : ''}`}
+              disabled={disabled || active?.inTableCell || active?.isHeaderFooter}
+              onMouseDown={keepFocus}
+              onClick={() => setOpenMenu((m) => (m === 'caption' ? null : 'caption'))}
+              title="在当前段落下方插入带自动序号的图/表题注（Word SEQ 域）"
+            >
+              <FileText size={13} />
+              <span>插入题注</span>
+              <ChevronDown size={11} />
+            </button>
+            {openMenu === 'caption' && (
+              <div className="fmt-color-popover layout-popover" style={{ minWidth: 250 }}>
+                <div className="fmt-popover-title">插入图 / 表题注</div>
+                <div style={{ display: 'flex', gap: 6, marginBottom: 8 }}>
+                  <button
+                    className={`small-btn ${captionKind === 'figure' ? 'active' : ''}`}
+                    style={{ flex: 1, justifyContent: 'center' }}
+                    onClick={() => setCaptionKind('figure')}
+                  >
+                    图 (Figure)
+                  </button>
+                  <button
+                    className={`small-btn ${captionKind === 'table' ? 'active' : ''}`}
+                    style={{ flex: 1, justifyContent: 'center' }}
+                    onClick={() => setCaptionKind('table')}
+                  >
+                    表 (Table)
+                  </button>
+                </div>
+                <input
+                  className="font-search-input"
+                  value={captionTitle}
+                  onChange={(e) => setCaptionTitle(e.target.value)}
+                  placeholder="输入题注说明，如：系统架构图"
+                  style={{ marginBottom: 8 }}
+                />
+                <button
+                  className="small-btn"
+                  style={{
+                    width: '100%',
+                    justifyContent: 'center',
+                    background: '#2563eb',
+                    color: '#fff',
+                    borderColor: '#2563eb',
+                  }}
+                  onClick={() => {
+                    if (!p) return;
+                    void onFormatOp({
+                      type: 'insertCaption',
+                      targetId: p.id,
+                      kind: captionKind,
+                      title: captionTitle.trim() || (captionKind === 'figure' ? '示意图' : '数据表'),
+                    });
+                    setCaptionTitle('');
+                    setOpenMenu(null);
+                  }}
+                >
+                  插入{captionKind === 'figure' ? '图' : '表'}题注
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* Insert Cross-Reference */}
+          <div className="fmt-popover-anchor">
+            <button
+              className={`fmt-btn text-btn ${openMenu === 'crossRef' ? 'active' : ''}`}
+              disabled={disabled || active?.isHeaderFooter || references.length === 0}
+              onMouseDown={keepFocus}
+              onClick={() => setOpenMenu((m) => (m === 'crossRef' ? null : 'crossRef'))}
+              title="向当前段落插入可点击跳转的 Word 交叉引用（REF 域）"
+            >
+              <Link2 size={13} />
+              <span>交叉引用</span>
+              <ChevronDown size={11} />
+            </button>
+            {openMenu === 'crossRef' && (
+              <div className="fmt-color-popover layout-popover" style={{ minWidth: 270, maxHeight: 300, overflowY: 'auto' }} onMouseDown={keepFocus}>
+                <div className="fmt-popover-title">选择要引用的标题 / 图 / 表</div>
+                <div className="layout-preset-list">
+                  {references.map((ref) => (
+                    <button
+                      key={ref.id}
+                      className="layout-preset-item"
+                      onClick={() => {
+                        if (!p) return;
+                        void onFormatOp({
+                          type: 'insertCrossReference',
+                          targetId: p.id,
+                          refTargetId: ref.id,
+                        });
+                        setOpenMenu(null);
+                      }}
+                    >
+                      <strong>{ref.label}</strong>
+                      <span>{ref.kind === 'heading' ? '章节标题' : ref.kind === 'figure' ? '图题注' : '表题注'}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
         </div>
       )}
 

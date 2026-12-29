@@ -80,6 +80,7 @@ export default function App() {
   const [trackChanges, setTrackChanges] = useState(false);
   const [printing, setPrinting] = useState(false);
   const [pageCount, setPageCount] = useState(1);
+  const [headingPageHints, setHeadingPageHints] = useState<Record<string, number>>({});
   const [pageView, setPageView] = useState(true);
   const [showRuler, setShowRuler] = useState(true);
   const [readingMode, setReadingMode] = useState(false);
@@ -810,6 +811,18 @@ export default function App() {
     }
   }, []);
 
+  const handleJumpToBookmark = useCallback(
+    (bookmarkName: string) => {
+      if (!session) return;
+      const targetP = session.document.blocks.find(
+        (b): b is ParagraphBlock =>
+          b.type === 'paragraph' && Boolean(b.bookmarks?.includes(bookmarkName)),
+      );
+      if (targetP) handleJumpToBlock(targetP.id);
+    },
+    [handleJumpToBlock, session],
+  );
+
   const handleDrop = useCallback(
     (e: React.DragEvent) => {
       e.preventDefault();
@@ -900,6 +913,9 @@ export default function App() {
           pageSetup={activeSectionPageSetup ?? session.document.pageSetup}
           sections={session.document.sections}
           activeSectionIndex={activeSectionIndex}
+          hasToc={session.document.hasToc}
+          references={session.document.references}
+          headingPageHints={headingPageHints}
           showRuler={showRuler}
           formatPainter={formatPainter}
           installedFonts={installedFonts}
@@ -953,6 +969,8 @@ export default function App() {
 
             <DocumentCanvas
               onPageCount={setPageCount}
+              onHeadingPageHints={setHeadingPageHints}
+              onJumpToBookmark={handleJumpToBookmark}
               key={session.tabId}
               historyVersion={historyVersion}
               document={session.document}

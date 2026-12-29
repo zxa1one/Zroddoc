@@ -11,6 +11,7 @@ import type {
   ParagraphBlock,
   ParagraphSegment,
   ProtectedFeatureItem,
+  ReferenceTargetItem,
   RunFormat,
   SectionLayoutInfo,
   TableBlock,
@@ -278,16 +279,29 @@ function resolveListMarker(
   ctx: ParseContext,
 ): string | undefined {
   if (!numId || numId === '0') return undefined;
-  const level = ilvl ?? '0';
+  const levelStr = ilvl ?? '0';
+  const levelNum = Math.max(0, Number.parseInt(levelStr, 10) || 0);
   const absId = ctx.numbering.numToAbstract.get(numId);
-  const lvlDef = absId ? ctx.numbering.abstractLevels.get(absId)?.get(level) : undefined;
+  const lvlDef = absId ? ctx.numbering.abstractLevels.get(absId)?.get(levelStr) : undefined;
   if (!lvlDef) return '•';
   if (lvlDef.numFmt === 'bullet') {
-    return level === '0' ? '•' : level === '1' ? '◦' : '▪';
+    return levelStr === '0' ? '•' : levelStr === '1' ? '◦' : '▪';
   }
-  const counterKey = `${numId}:${level}`;
+  const counterKey = `${numId}:${levelNum}`;
   const next = (ctx.listCounters.get(counterKey) ?? 0) + 1;
   ctx.listCounters.set(counterKey, next);
+  // Reset deeper sub-levels when a higher level advances (standard Word multi-level numbering)
+  for (let deeper = levelNum + 1; deeper <= 8; deeper++) {
+    ctx.listCounters.delete(`${numId}:${deeper}`);
+  }
+  const template = lvlDef.lvlText?.trim();
+  if (template && /%\d/.test(template)) {
+    return template.replace(/%(\d+)/g, (_, digit) => {
+      const refLvl = Math.max(0, Number.parseInt(digit, 10) - 1);
+      const val = ctx.listCounters.get(`${numId}:${refLvl}`) ?? (refLvl === levelNum ? next : 1);
+      return String(val);
+    });
+  }
   return `${next}.`;
 }
 
@@ -314,6 +328,7 @@ export function parseParagraphElement(
   const sectionType = sectionTypeEl ? getAttr(sectionTypeEl, 'val')?.toLowerCase() : undefined;
   const sectionBreakNextPage = Boolean(pSectPr && sectionType !== 'continuous');
   const commentIds: string[] = [];
+  const bookmarks: string[] = [];
   let fieldState: { phase: 'instr' | 'result'; instr: string; emitted: boolean } | null = null;
 
   const detectPageFieldKind = (instr: string): 'page' | 'numpages' | null => {
@@ -334,6 +349,13 @@ export function parseParagraphElement(
         if (cid) {
           if (!commentIds.includes(cid)) commentIds.push(cid);
           if (!ctx.commentTargets.has(cid)) ctx.commentTargets.set(cid, id);
+        }
+        continue;
+      }
+      if (child.name === 'w:bookmarkStart') {
+        const bmName = getAttr(child, 'name');
+        if (bmName && bmName !== '_GoBack' && !bookmarks.includes(bmName)) {
+          bookmarks.push(bmName);
         }
         continue;
       }
@@ -396,7 +418,12 @@ export function parseParagraphElement(
         if (res.hasProtected) hasProtected = true;
       } else if (child.name === 'w:hyperlink') {
         const relId = getAttr(child, 'id');
-        const href = relId ? rels.byId.get(relId)?.target : undefined;
+        const anchor = getAttr(child, 'anchor');
+        const href = relId
+          ? rels.byId.get(relId)?.target
+          : anchor
+            ? `#${anchor}`
+            : undefined;
         walkInline(child, trackChange, href ?? '#');
       } else if (child.name === 'w:ins') {
         ctx.protectedCounts.trackChanges++;
@@ -484,6 +511,7 @@ export function parseParagraphElement(
     sectionBreakNextPage: sectionBreakNextPage || undefined,
     hasProtectedNodes: hasProtected,
     commentIds: commentIds.length > 0 ? commentIds : undefined,
+    bookmarks: bookmarks.length > 0 ? bookmarks : undefined,
     segments,
     plainText,
     defaultFormat,
@@ -772,6 +800,8 @@ export function parseDocxArchive(
 
   const blocks: DocBlock[] = [];
   const outline: OutlineItem[] = [];
+  const references: ReferenceTargetItem[] = [];
+  let hasToc = false;
   const sections: SectionLayoutInfo[] = [];
   let sectionStartBlock = 0;
   let pCounter = 0;
@@ -783,11 +813,33 @@ export function parseDocxArchive(
         const pid = `body:p:${pCounter++}`;
         const pBlock = parseParagraphElement(child, pid, 'word/document.xml', mainRels, ctx);
         blocks.push(pBlock);
-        if (pBlock.outlineLevel !== undefined && pBlock.plainText.trim()) {
+        const trimmed = pBlock.plainText.trim();
+        if (pBlock.outlineLevel !== undefined && trimmed) {
+          const numberedText = pBlock.listMarker ? `${pBlock.listMarker} ${trimmed}` : trimmed;
           outline.push({
             id: pBlock.id,
             level: pBlock.outlineLevel + 1,
-            text: pBlock.plainText.trim(),
+            text: numberedText,
+          });
+          references.push({
+            id: pBlock.id,
+            kind: 'heading',
+            label: numberedText,
+            bookmarkName: pBlock.bookmarks?.[0],
+          });
+        } else if (trimmed && /^(图|Figure)\s*\d+/i.test(trimmed)) {
+          references.push({
+            id: pBlock.id,
+            kind: 'figure',
+            label: trimmed,
+            bookmarkName: pBlock.bookmarks?.[0],
+          });
+        } else if (trimmed && /^(表|Table)\s*\d+/i.test(trimmed)) {
+          references.push({
+            id: pBlock.id,
+            kind: 'table',
+            label: trimmed,
+            bookmarkName: pBlock.bookmarks?.[0],
           });
         }
         const pPrEl = findChild(child, 'w:pPr');
@@ -806,6 +858,11 @@ export function parseDocxArchive(
         blocks.push(parseTableElement(child, tid, 'word/document.xml', mainRels, ctx));
       } else if (child.name === 'w:sdt') {
         ctx.protectedCounts.contentControls++;
+        const sdtPr = findChild(child, 'w:sdtPr');
+        const gallery = sdtPr ? collectDescendants(sdtPr, (n) => n.name === 'w:docPartGallery')[0] : undefined;
+        if (gallery && /table of contents/i.test(getAttr(gallery, 'val') ?? '')) {
+          hasToc = true;
+        }
         const sdtContent = findChild(child, 'w:sdtContent');
         if (sdtContent) walkBodyChildren(sdtContent);
       }
@@ -999,6 +1056,8 @@ export function parseDocxArchive(
     footers,
     blocks,
     outline,
+    references,
+    hasToc,
     comments,
     footnotes,
     media: ctx.media,

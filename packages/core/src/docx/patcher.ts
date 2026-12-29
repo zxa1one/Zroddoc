@@ -3088,3 +3088,224 @@ export function patchDeleteMultiParagraphRange(
     deletedParagraphs,
   };
 }
+
+function findNextBookmarkId(xml: string): number {
+  let maxId = 0;
+  const re = /<w:bookmarkStart\b[^>]*\bw:id\s*=\s*["'](\d+)["']/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(xml))) {
+    const id = Number.parseInt(m[1], 10);
+    if (Number.isFinite(id) && id > maxId) maxId = id;
+  }
+  return maxId + 1;
+}
+
+/**
+ * Ensures `pEl` has a Word bookmark (<w:bookmarkStart>/<w:bookmarkEnd>). Reuses
+ * any existing non-_GoBack bookmark so repeated TOC updates remain idempotent.
+ */
+export function patchEnsureParagraphBookmark(
+  xml: string,
+  pEl: XmlElement,
+  preferredName: string,
+): { xml: string; bookmarkName: string } {
+  const existing = collectDescendants(pEl, (n) => n.name === 'w:bookmarkStart').find((bm) => {
+    const name = getAttr(bm, 'name');
+    return Boolean(name && name !== '_GoBack');
+  });
+  if (existing) {
+    return { xml, bookmarkName: getAttr(existing, 'name')! };
+  }
+  const bmId = findNextBookmarkId(xml);
+  const safeName = preferredName.replace(/[^A-Za-z0-9_]/g, '_').slice(0, 38) || `_Ref_${bmId}`;
+  const startTag = `<w:bookmarkStart w:id="${bmId}" w:name="${escapeXmlAttr(safeName)}"/>`;
+  const endTag = `<w:bookmarkEnd w:id="${bmId}"/>`;
+  if (pEl.selfClosing) {
+    const nextXml = applyXmlPatches(xml, [
+      { start: pEl.start, end: pEl.end, replacement: `<${pEl.name}${pEl.rawAttrs}>${startTag}${endTag}</${pEl.name}>` },
+    ]);
+    assertValidXml(nextXml);
+    return { xml: nextXml, bookmarkName: safeName };
+  }
+  const pPr = findChild(pEl, 'w:pPr');
+  const startPos = pPr ? pPr.end : pEl.openTagEnd;
+  const nextXml = applyXmlPatches(xml, [
+    { start: startPos, end: startPos, replacement: startTag },
+    { start: pEl.closeTagStart, end: pEl.closeTagStart, replacement: endTag },
+  ]);
+  assertValidXml(nextXml);
+  return { xml: nextXml, bookmarkName: safeName };
+}
+
+/**
+ * Inserts or updates a genuine Word Table of Contents (<w:sdt> gallery="Table of Contents")
+ * containing clickable internal bookmark hyperlinks and standard TOC field instructions.
+ */
+export function patchInsertOrUpdateToc(
+  xml: string,
+  entries: Array<{ level: number; text: string; bookmarkName: string; pageLabel: string }>,
+  options: { title: string; maxLevel: number; insertAfterEl?: XmlElement },
+): { xml: string; updatedExisting: boolean } {
+  const parsed = parseXml(xml);
+  const bodyEl = parsed.root ? findChild(parsed.root, 'w:body') : undefined;
+  if (!bodyEl) throw new Error('Missing w:body');
+
+  const existingTocSdt = findChildren(bodyEl, 'w:sdt').find((sdt) => {
+    const sdtPr = findChild(sdt, 'w:sdtPr');
+    const gallery = sdtPr ? collectDescendants(sdtPr, (n) => n.name === 'w:docPartGallery')[0] : undefined;
+    return Boolean(gallery && /table of contents/i.test(getAttr(gallery, 'val') ?? ''));
+  });
+
+  const titleP =
+    `<w:p><w:pPr><w:jc w:val="center"/><w:spacing w:before="120" w:after="160"/></w:pPr>` +
+    `<w:r><w:rPr><w:b/><w:sz w:val="28"/><w:szCs w:val="28"/><w:color w:val="1E293B"/></w:rPr>` +
+    `${buildTextTag('w:t', options.title)}</w:r></w:p>`;
+
+  const entryPs = entries.map((entry, idx) => {
+    const indentTwips = Math.max(0, (entry.level - 1) * 320);
+    const boldTag = entry.level === 1 ? '<w:b/>' : '';
+    const fieldStart =
+      idx === 0
+        ? `<w:r><w:fldChar w:fldCharType="begin"/></w:r>` +
+          `<w:r><w:instrText xml:space="preserve"> TOC \\o "1-${options.maxLevel}" \\h \\z \\u </w:instrText></w:r>` +
+          `<w:r><w:fldChar w:fldCharType="separate"/></w:r>`
+        : '';
+    const fieldEnd = idx === entries.length - 1 ? `<w:r><w:fldChar w:fldCharType="end"/></w:r>` : '';
+    const linkRun =
+      `<w:hyperlink w:anchor="${escapeXmlAttr(entry.bookmarkName)}" w:history="1">` +
+      `<w:r><w:rPr>${boldTag}<w:sz w:val="21"/><w:szCs w:val="21"/><w:color w:val="1D4ED8"/></w:rPr>` +
+      `${buildTextTag('w:t', entry.text)}</w:r>` +
+      `<w:r><w:rPr><w:sz w:val="19"/><w:szCs w:val="19"/><w:color w:val="94A3B8"/></w:rPr>` +
+      `${buildTextTag('w:t', `  ······  ${entry.pageLabel}`)}</w:r>` +
+      `</w:hyperlink>`;
+    return `<w:p><w:pPr><w:ind w:left="${indentTwips}"/><w:spacing w:before="40" w:after="60"/></w:pPr>${fieldStart}${linkRun}${fieldEnd}</w:p>`;
+  });
+
+  const emptyHint =
+    entries.length === 0
+      ? `<w:p><w:r><w:rPr><w:color w:val="64748B"/><w:sz w:val="20"/></w:rPr><w:t>（当前文档暂无标题 1–${options.maxLevel}，请先为章节设置标题样式后更新目录）</w:t></w:r></w:p>`
+      : '';
+
+  const tocXml =
+    `<w:sdt><w:sdtPr><w:docPartObj><w:docPartGallery w:val="Table of Contents"/><w:docPartUnique/></w:docPartObj></w:sdtPr>` +
+    `<w:sdtContent>${titleP}${entryPs.join('')}${emptyHint}</w:sdtContent></w:sdt>`;
+
+  let nextXml: string;
+  if (existingTocSdt) {
+    nextXml = applyXmlPatches(xml, [{ start: existingTocSdt.start, end: existingTocSdt.end, replacement: tocXml }]);
+  } else if (options.insertAfterEl) {
+    nextXml = applyXmlPatches(xml, [{ start: options.insertAfterEl.end, end: options.insertAfterEl.end, replacement: tocXml }]);
+  } else {
+    const insertPos = bodyEl.openTagEnd;
+    nextXml = applyXmlPatches(xml, [{ start: insertPos, end: insertPos, replacement: tocXml }]);
+  }
+  assertValidXml(nextXml);
+  return { xml: nextXml, updatedExisting: Boolean(existingTocSdt) };
+}
+
+/**
+ * Inserts a Word native Figure / Table caption (<w:fldChar> SEQ Figure / Table)
+ * wrapped in a bookmark so cross-references can link directly to it.
+ */
+export function patchInsertCaptionAfter(
+  xml: string,
+  refEl: XmlElement,
+  kind: 'figure' | 'table',
+  seqNum: number,
+  title: string,
+): { xml: string; bookmarkName: string; captionLabel: string } {
+  const bmId = findNextBookmarkId(xml);
+  const prefix = kind === 'figure' ? '图' : '表';
+  const seqField = kind === 'figure' ? 'Figure' : 'Table';
+  const bmName = `_Ref_Caption_${seqField}_${bmId}`;
+  const cleanTitle = title.trim();
+  const captionLabel = cleanTitle ? `${prefix} ${seqNum} ${cleanTitle}` : `${prefix} ${seqNum}`;
+  const rPr = '<w:rPr><w:b/><w:sz w:val="20"/><w:szCs w:val="20"/><w:color w:val="334155"/></w:rPr>';
+  const titleRPr = '<w:rPr><w:sz w:val="20"/><w:szCs w:val="20"/><w:color w:val="334155"/></w:rPr>';
+
+  const captionXml =
+    `<w:p><w:pPr><w:jc w:val="center"/><w:spacing w:before="80" w:after="120"/></w:pPr>` +
+    `<w:bookmarkStart w:id="${bmId}" w:name="${bmName}"/>` +
+    `<w:r>${rPr}${buildTextTag('w:t', `${prefix} `)}</w:r>` +
+    `<w:r>${rPr}<w:fldChar w:fldCharType="begin"/></w:r>` +
+    `<w:r>${rPr}<w:instrText xml:space="preserve"> SEQ ${seqField} \\* ARABIC </w:instrText></w:r>` +
+    `<w:r>${rPr}<w:fldChar w:fldCharType="separate"/></w:r>` +
+    `<w:r>${rPr}<w:t>${seqNum}</w:t></w:r>` +
+    `<w:r>${rPr}<w:fldChar w:fldCharType="end"/></w:r>` +
+    (cleanTitle ? `<w:r>${titleRPr}${buildTextTag('w:t', ` ${cleanTitle}`)}</w:r>` : '') +
+    `<w:bookmarkEnd w:id="${bmId}"/></w:p>`;
+
+  const nextXml = applyXmlPatches(xml, [{ start: refEl.end, end: refEl.end, replacement: captionXml }]);
+  assertValidXml(nextXml);
+  return { xml: nextXml, bookmarkName: bmName, captionLabel };
+}
+
+/**
+ * Surgically inserts a clickable Word native cross-reference (<w:hyperlink w:anchor>
+ * + REF field) into `pEl`.
+ */
+export function patchInsertCrossReferenceInParagraph(
+  xml: string,
+  pEl: XmlElement,
+  bookmarkName: string,
+  displayText: string,
+): { xml: string } {
+  const rPr = '<w:rPr><w:color w:val="2563EB"/><w:u w:val="single"/></w:rPr>';
+  const refXml =
+    `<w:hyperlink w:anchor="${escapeXmlAttr(bookmarkName)}" w:history="1">` +
+    `<w:r>${rPr}<w:fldChar w:fldCharType="begin"/></w:r>` +
+    `<w:r>${rPr}<w:instrText xml:space="preserve"> REF ${escapeXmlText(bookmarkName)} \\h </w:instrText></w:r>` +
+    `<w:r>${rPr}<w:fldChar w:fldCharType="separate"/></w:r>` +
+    `<w:r>${rPr}${buildTextTag('w:t', displayText)}</w:r>` +
+    `<w:r>${rPr}<w:fldChar w:fldCharType="end"/></w:r>` +
+    `</w:hyperlink>`;
+
+  const nextXml = pEl.selfClosing
+    ? applyXmlPatches(xml, [
+        { start: pEl.start, end: pEl.end, replacement: `<${pEl.name}${pEl.rawAttrs}>${refXml}</${pEl.name}>` },
+      ])
+    : applyXmlPatches(xml, [{ start: pEl.closeTagStart, end: pEl.closeTagStart, replacement: refXml }]);
+  assertValidXml(nextXml);
+  return { xml: nextXml };
+}
+
+/**
+ * Sets or clears multi-level heading numbering (<w:numPr><w:ilvl/><w:numId/></w:numPr>)
+ * on a paragraph's <w:pPr> in valid OOXML order.
+ */
+export function patchParagraphNumPr(
+  xml: string,
+  pEl: XmlElement,
+  numPr: { numId: string; ilvl: number } | null,
+): { xml: string; changed: boolean } {
+  const pPr = findChild(pEl, 'w:pPr');
+  const existingNumPr = pPr ? findChild(pPr, 'w:numPr') : undefined;
+  const newTag = numPr
+    ? `<w:numPr><w:ilvl w:val="${Math.max(0, Math.min(8, numPr.ilvl))}"/><w:numId w:val="${escapeXmlAttr(numPr.numId)}"/></w:numPr>`
+    : '';
+
+  if (!numPr && !existingNumPr) return { xml, changed: false };
+  if (existingNumPr) {
+    const nextXml = applyXmlPatches(xml, [
+      { start: existingNumPr.start, end: existingNumPr.end, replacement: newTag },
+    ]);
+    assertValidXml(nextXml);
+    return { xml: nextXml, changed: nextXml !== xml };
+  }
+  if (pPr) {
+    const pStyle = findChild(pPr, 'w:pStyle');
+    const insertPos = pStyle ? pStyle.end : pPr.openTagEnd;
+    const nextXml = pPr.selfClosing
+      ? applyXmlPatches(xml, [{ start: pPr.start, end: pPr.end, replacement: `<w:pPr>${newTag}</w:pPr>` }])
+      : applyXmlPatches(xml, [{ start: insertPos, end: insertPos, replacement: newTag }]);
+    assertValidXml(nextXml);
+    return { xml: nextXml, changed: true };
+  }
+  const nextXml = pEl.selfClosing
+    ? applyXmlPatches(xml, [
+        { start: pEl.start, end: pEl.end, replacement: `<${pEl.name}${pEl.rawAttrs}><w:pPr>${newTag}</w:pPr></${pEl.name}>` },
+      ])
+    : applyXmlPatches(xml, [{ start: pEl.openTagEnd, end: pEl.openTagEnd, replacement: `<w:pPr>${newTag}</w:pPr>` }]);
+  assertValidXml(nextXml);
+  return { xml: nextXml, changed: true };
+}

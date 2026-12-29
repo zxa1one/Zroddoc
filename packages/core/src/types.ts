@@ -92,6 +92,7 @@ export interface ParagraphBlock {
   sectionBreakNextPage?: boolean;
   hasProtectedNodes?: boolean;
   commentIds?: string[];
+  bookmarks?: string[];
   segments: ParagraphSegment[];
   plainText: string;
   defaultFormat: RunFormat;
@@ -152,6 +153,13 @@ export interface HeaderFooterPart {
   kind: 'header' | 'footer';
   label: string;
   paragraphs: ParagraphBlock[];
+}
+
+export interface ReferenceTargetItem {
+  id: string;
+  kind: 'heading' | 'figure' | 'table';
+  label: string;
+  bookmarkName?: string;
 }
 
 export interface OutlineItem {
@@ -243,6 +251,8 @@ export interface DocxDocumentModel {
   footers: HeaderFooterPart[];
   blocks: DocBlock[];
   outline: OutlineItem[];
+  references: ReferenceTargetItem[];
+  hasToc: boolean;
   comments: DocxComment[];
   footnotes: Record<string, string>;
   media: Record<string, MediaAsset>;
@@ -414,6 +424,29 @@ export type EditOperation =
       startAt?: number;
       differentFirstPage?: boolean;
       sectionIndex?: number;
+    }
+  | {
+      type: 'insertOrUpdateToc';
+      targetId?: string;
+      title?: string;
+      maxLevel?: 2 | 3 | 4;
+      pageHints?: Record<string, number>;
+    }
+  | {
+      type: 'applyHeadingNumbering';
+      enabled: boolean;
+    }
+  | {
+      type: 'insertCaption';
+      targetId: string;
+      kind: 'figure' | 'table';
+      title: string;
+    }
+  | {
+      type: 'insertCrossReference';
+      targetId: string;
+      refTargetId: string;
+      displayText?: string;
     }
   | {
       type: 'insertParagraphAfter';

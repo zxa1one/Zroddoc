@@ -54,6 +54,7 @@ interface DocumentCanvasProps {
   formatPainterActive: boolean;
   onApplyFormatPainter: (targetId: string, range?: { start: number; end: number }) => Promise<void>;
   onPageCount: (count: number) => void;
+  onHeadingPageHints?: (hints: Record<string, number>) => void;
   trackChanges: boolean;
   author: string;
   searchQuery: string;
@@ -74,6 +75,7 @@ interface DocumentCanvasProps {
   onRegisterCommitDraft: (fn: (() => Promise<void>) | null) => void;
   onZoomWheel: (nextZoom: number) => void;
   onOpenExternalUrl: (url: string) => void;
+  onJumpToBookmark?: (bookmarkName: string) => void;
   onEdit: (op: EditOperation) => Promise<{ focusTargetId?: string; focusOffset?: number } | void>;
 }
 
@@ -135,6 +137,7 @@ interface EditableParagraphProps {
   onRecoveryDraft: (draft: ParagraphDraft | null) => void;
   onRegisterCommitDraft: (fn: (() => Promise<void>) | null) => void;
   onOpenExternalUrl: (url: string) => void;
+  onJumpToBookmark?: (bookmarkName: string) => void;
   onEdit: (op: EditOperation) => Promise<{ focusTargetId?: string; focusOffset?: number } | void>;
 }
 
@@ -175,6 +178,7 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
   onRecoveryDraft,
   onRegisterCommitDraft,
   onOpenExternalUrl,
+  onJumpToBookmark,
   onEdit,
 }) => {
   const editorRef = useRef<HTMLParagraphElement>(null);
@@ -938,18 +942,26 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
                     );
                   }
                   if (seg.hyperlink) {
+                    const isInternal = seg.hyperlink.startsWith('#');
                     return (
                       <span
                         key={idx}
                         style={{
                           ...css,
                           color: '#2563eb',
-                          textDecoration: 'underline',
+                          textDecoration: isInternal ? 'none' : 'underline',
                           cursor: 'pointer',
                         }}
-                        title={`⌘ + 点击打开链接：${seg.hyperlink}`}
+                        title={
+                          isInternal
+                            ? `点击跳转至文档位置：${seg.hyperlink.slice(1)}`
+                            : `⌘ + 点击打开链接：${seg.hyperlink}`
+                        }
                         onClick={(e) => {
-                          if (e.metaKey || e.ctrlKey) {
+                          if (isInternal && onJumpToBookmark) {
+                            e.stopPropagation();
+                            onJumpToBookmark(seg.hyperlink!.slice(1));
+                          } else if (e.metaKey || e.ctrlKey) {
                             e.stopPropagation();
                             onOpenExternalUrl(seg.hyperlink!);
                           }
@@ -1050,6 +1062,8 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
   formatPainterActive,
   onApplyFormatPainter,
   onPageCount,
+  onHeadingPageHints,
+  onJumpToBookmark,
   trackChanges,
   author,
   searchQuery,
@@ -1365,6 +1379,17 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
       const result = measureSectionPages(root, flows, sections, document.pageSetup);
       setPages(result);
       onPageCount(result.length);
+      if (onHeadingPageHints) {
+        const hints: Record<string, number> = {};
+        result.forEach((pg, idx) => {
+          for (const frag of pg.fragments) {
+            if (frag.block.type === 'paragraph' && frag.block.outlineLevel !== undefined && !(frag.block.id in hints)) {
+              hints[frag.block.id] = idx + 1;
+            }
+          }
+        });
+        onHeadingPageHints(hints);
+      }
     };
     const schedule = () => {
       cancelAnimationFrame(frame);
@@ -1471,6 +1496,7 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
         onRecoveryDraft={onRecoveryDraft}
         onRegisterCommitDraft={registerCommitDraft}
         onOpenExternalUrl={onOpenExternalUrl}
+        onJumpToBookmark={onJumpToBookmark}
         onEdit={onEdit}
         {...props}
         isEditing={effectiveEditing}
