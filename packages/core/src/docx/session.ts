@@ -35,6 +35,7 @@ import {
   patchInsertImageAfter,
   patchInsertPageBreakAfter,
   patchInsertParagraphAfter,
+  patchInsertSectionBreakAfter,
   patchInsertTableAfter,
   patchInsertTableColumn,
   patchMergeParagraphWithPrevious,
@@ -591,13 +592,14 @@ export class IntactDocxSession {
       this.cachedDoc = null;
       const next = this.getDocument().pageSetup;
       const cm = (pt: number) => `${Math.round((pt / 28.3465) * 100) / 100}cm`;
+      const colSummary = next.columnCount && next.columnCount > 1 ? ` · ${next.columnCount} 栏` : '';
       const record: ChangeRecord = {
         id: `chg-${this.changeSeq++}`,
         targetId: 'document:pageSetup',
         targetLabel: '页面设置',
         kind: op.type,
         before: '原页面设置',
-        after: `${Math.round(next.widthPt)}×${Math.round(next.heightPt)}pt (${next.orientation === 'landscape' ? '横向' : '纵向'}) · 边距 上${cm(next.marginTopPt)} 下${cm(next.marginBottomPt)} 左${cm(next.marginLeftPt)} 右${cm(next.marginRightPt)}`,
+        after: `${Math.round(next.widthPt)}×${Math.round(next.heightPt)}pt (${next.orientation === 'landscape' ? '横向' : '纵向'}${colSummary}) · 边距 上${cm(next.marginTopPt)} 下${cm(next.marginBottomPt)} 左${cm(next.marginLeftPt)} 右${cm(next.marginRightPt)}`,
         timestamp: new Date().toISOString(),
       };
       this.changes.push(record);
@@ -616,6 +618,28 @@ export class IntactDocxSession {
         kind: op.type,
         before: '',
         after: '插入分页符',
+        timestamp: new Date().toISOString(),
+      };
+      this.changes.push(record);
+      this.cachedDoc = null;
+      return { changed: true, change: record };
+    }
+
+    if (op.type === 'insertSectionBreakAfter') {
+      const target = resolveTargetElement(op.targetId, this.getCurrentXml);
+      if (target.partPath !== 'word/document.xml' || op.targetId.includes(':t:')) {
+        throw new Error('仅支持在正文段落后插入分节符，不能在表格单元格或页眉页脚内插入分节符');
+      }
+      const res = patchInsertSectionBreakAfter(target.xml, target.element, op.breakType);
+      this.pushUndoSnapshot();
+      this.xmlOverrides.set(target.partPath, res.xml);
+      const record: ChangeRecord = {
+        id: `chg-${this.changeSeq++}`,
+        targetId: op.targetId,
+        targetLabel: `${this.formatTargetLabel(op.targetId)} 后方`,
+        kind: op.type,
+        before: '',
+        after: op.breakType === 'nextPage' ? '插入分节符（下一页）' : '插入分节符（连续）',
         timestamp: new Date().toISOString(),
       };
       this.changes.push(record);

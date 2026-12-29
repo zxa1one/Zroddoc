@@ -25,6 +25,15 @@ export function pageGeometry(page: PageSetup) {
     bottom = Math.floor(bottom * scale);
   }
 
+  const bodyWidth = Math.max(MIN_BODY_PX, width - left - right);
+  const bodyHeight = Math.max(MIN_BODY_PX, height - top - bottom);
+  const columnCount = Math.max(1, Math.min(4, Math.round(page.columnCount ?? 1)));
+  const columnSpacePx = columnCount > 1 ? Math.max(8, Math.round((page.columnSpacePt ?? 21.25) * PX)) : 0;
+  const columnWidth =
+    columnCount > 1
+      ? Math.max(MIN_BODY_PX, Math.floor((bodyWidth - columnSpacePx * (columnCount - 1)) / columnCount))
+      : bodyWidth;
+
   return {
     width,
     height,
@@ -32,8 +41,11 @@ export function pageGeometry(page: PageSetup) {
     left,
     right,
     bottom,
-    bodyWidth: Math.max(MIN_BODY_PX, width - left - right),
-    bodyHeight: Math.max(MIN_BODY_PX, height - top - bottom),
+    bodyWidth,
+    bodyHeight,
+    columnCount,
+    columnSpacePx,
+    columnWidth,
   };
 }
 
@@ -45,10 +57,11 @@ export interface Fragment {
   first: boolean;
   top: number;
   height: number;
+  colIndex: number;
 }
 
 function piece(block: DocBlock): Fragment {
-  return { block, start: 0, first: true, top: 0, height: 0 };
+  return { block, start: 0, first: true, top: 0, height: 0, colIndex: 0 };
 }
 
 function editableText(seg: ParagraphSegment): string {
@@ -300,8 +313,14 @@ function splitParagraph(
 }
 
 // Chromium performs line breaking with the actual styles, fonts, images and table
-// widths. Each column in the offscreen flow maps to one vertically displayed page.
-export function measurePages(root: HTMLElement, flows: Fragment[][], width: number): Fragment[][] {
+// widths. Each column in the offscreen flow maps to (page, subColumn) on screen.
+export function measurePages(
+  root: HTMLElement,
+  flows: Fragment[][],
+  width: number,
+  columnsPerPage = 1,
+): Fragment[][] {
+  const colsPerPage = Math.max(1, Math.min(4, Math.round(columnsPerPage)));
   const pages: Fragment[][] = [];
   flows.forEach((flow, flowIndex) => {
     const container = root.children[flowIndex];
@@ -311,9 +330,10 @@ export function measurePages(root: HTMLElement, flows: Fragment[][], width: numb
     const base = pages.length;
     pages.push([]);
     const placeBox = (part: Fragment, col: number, box: { top: number; height: number }) => {
-      const page = base + col;
+      const page = base + Math.floor(col / colsPerPage);
+      const colIndex = col % colsPerPage;
       while (pages.length <= page) pages.push([]);
-      pages[page].push({ ...part, top: box.top, height: box.height });
+      pages[page].push({ ...part, top: box.top, height: box.height, colIndex });
     };
     flow.forEach((part, index) => {
       const el = container.children[index] as HTMLElement | undefined;

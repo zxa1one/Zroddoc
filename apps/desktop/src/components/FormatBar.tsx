@@ -11,6 +11,7 @@ import {
   CheckCheck,
   ChevronDown,
   Columns2,
+  Columns3,
   CopyPlus,
   Eraser,
   FileDown,
@@ -38,6 +39,7 @@ import {
   Search,
   SeparatorHorizontal,
   Split,
+  SplitSquareVertical,
   Strikethrough,
   Subscript,
   Superscript,
@@ -332,7 +334,18 @@ export const FormatBar: React.FC<FormatBarProps> = ({
 }) => {
   const [ribbonTab, setRibbonTab] = useState<'home' | 'insert' | 'layout' | 'review'>('home');
   const [openMenu, setOpenMenu] = useState<
-    'font' | 'color' | 'highlight' | 'table' | 'shading' | 'link' | 'tblPreset' | 'margins' | 'paperSize' | null
+    | 'font'
+    | 'color'
+    | 'highlight'
+    | 'table'
+    | 'shading'
+    | 'link'
+    | 'tblPreset'
+    | 'margins'
+    | 'paperSize'
+    | 'columns'
+    | 'sectionBreak'
+    | null
   >(null);
   const [fontSearch, setFontSearch] = useState('');
   const [hoverTable, setHoverTable] = useState<{ r: number; c: number }>({ r: 3, c: 3 });
@@ -1562,6 +1575,125 @@ export const FormatBar: React.FC<FormatBarProps> = ({
                       </button>
                     );
                   })}
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Columns Picker (1 / 2 / 3 columns + separator line) */}
+          <div className="fmt-popover-anchor">
+            <button
+              className={`fmt-btn text-btn ${openMenu === 'columns' || (pageSetup.columnCount ?? 1) > 1 ? 'active' : ''}`}
+              onMouseDown={keepFocus}
+              onClick={() => setOpenMenu((m) => (m === 'columns' ? null : 'columns'))}
+              title="设置分栏排版（无损写入 Word <w:cols>，精确分页与 PDF 导出同步生效）"
+            >
+              <Columns3 size={14} />
+              <span>
+                {(pageSetup.columnCount ?? 1) > 1 ? `分栏: ${pageSetup.columnCount} 栏` : '分栏'}
+              </span>
+              <ChevronDown size={11} />
+            </button>
+            {openMenu === 'columns' && (
+              <div className="fmt-color-popover layout-popover" style={{ minWidth: 210 }} onMouseDown={keepFocus}>
+                <div className="fmt-popover-title">分栏排版</div>
+                <div className="layout-preset-list">
+                  {(
+                    [
+                      { count: 1, label: '一栏（默认）', detail: '标准整页通栏排版', spacePt: 21.25 },
+                      { count: 2, label: '两栏', detail: '双栏期刊 / 论文常用（栏距 0.75cm）', spacePt: 21.25 },
+                      { count: 3, label: '三栏', detail: '三栏简报 / 折页（栏距 0.64cm）', spacePt: 18 },
+                    ] as const
+                  ).map((opt) => {
+                    const isCur = (pageSetup.columnCount ?? 1) === opt.count;
+                    return (
+                      <button
+                        key={opt.count}
+                        className={`layout-preset-item ${isCur ? 'selected' : ''}`}
+                        onClick={() => {
+                          void onFormatOp({
+                            type: 'updatePageSetup',
+                            pageSetup: {
+                              columnCount: opt.count,
+                              columnSpacePt: opt.spacePt,
+                              columnSeparator: opt.count > 1 ? pageSetup.columnSeparator : false,
+                            },
+                          });
+                          setOpenMenu(null);
+                        }}
+                      >
+                        <strong>{opt.label}</strong>
+                        <span>{opt.detail}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+                {(pageSetup.columnCount ?? 1) > 1 && (
+                  <button
+                    className={`small-btn ${pageSetup.columnSeparator ? 'active' : ''}`}
+                    style={{ width: '100%', marginTop: 6, justifyContent: 'center' }}
+                    onClick={() => {
+                      void onFormatOp({
+                        type: 'updatePageSetup',
+                        pageSetup: { columnSeparator: !pageSetup.columnSeparator },
+                      });
+                      setOpenMenu(null);
+                    }}
+                  >
+                    {pageSetup.columnSeparator ? '✓ 已开启栏间分隔线（点击关闭）' : '开启栏间垂直分隔线'}
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Section Break Picker */}
+          <div className="fmt-popover-anchor">
+            <button
+              className={`fmt-btn text-btn ${openMenu === 'sectionBreak' ? 'active' : ''}`}
+              disabled={disabled || active?.inTableCell || active?.isHeaderFooter}
+              onMouseDown={keepFocus}
+              onClick={() => setOpenMenu((m) => (m === 'sectionBreak' ? null : 'sectionBreak'))}
+              title="在当前段落后插入 Word 原生分节符"
+            >
+              <SplitSquareVertical size={14} />
+              <span>分节符</span>
+              <ChevronDown size={11} />
+            </button>
+            {openMenu === 'sectionBreak' && (
+              <div className="fmt-color-popover layout-popover" style={{ minWidth: 215 }} onMouseDown={keepFocus}>
+                <div className="fmt-popover-title">插入 Word 分节符</div>
+                <div className="layout-preset-list">
+                  <button
+                    className="layout-preset-item"
+                    onClick={() => {
+                      if (!p) return;
+                      void onFormatOp({
+                        type: 'insertSectionBreakAfter',
+                        targetId: p.id,
+                        breakType: 'nextPage',
+                      });
+                      setOpenMenu(null);
+                    }}
+                  >
+                    <strong>下一页分节符</strong>
+                    <span>插入分节并从下一页顶部开始新节</span>
+                  </button>
+                  <button
+                    className="layout-preset-item"
+                    onClick={() => {
+                      if (!p) return;
+                      void onFormatOp({
+                        type: 'insertSectionBreakAfter',
+                        targetId: p.id,
+                        breakType: 'continuous',
+                      });
+                      setOpenMenu(null);
+                    }}
+                  >
+                    <strong>连续分节符</strong>
+                    <span>在当前页原位开启新节（不换页）</span>
+                  </button>
                 </div>
               </div>
             )}

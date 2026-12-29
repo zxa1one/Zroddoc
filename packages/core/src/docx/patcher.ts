@@ -1033,6 +1033,34 @@ export function patchInsertPageBreakAfter(xml: string, refEl: XmlElement): { xml
   return { xml: nextXml };
 }
 
+/**
+ * Inserts a genuine Word section break (<w:p><w:pPr><w:sectPr>...) after `refEl`,
+ * cloning the body's current page geometry so Windows Word preserves section layout.
+ */
+export function patchInsertSectionBreakAfter(
+  xml: string,
+  refEl: XmlElement,
+  breakType: 'nextPage' | 'continuous',
+): { xml: string } {
+  const parsedDoc = parseXml(xml);
+  const bodyEl = parsedDoc.root ? findChild(parsedDoc.root, 'w:body') : undefined;
+  const bodySect = bodyEl ? findChild(bodyEl, 'w:sectPr') : undefined;
+  const pgSz = bodySect ? findChild(bodySect, 'w:pgSz') : undefined;
+  const pgMar = bodySect ? findChild(bodySect, 'w:pgMar') : undefined;
+  const cols = bodySect ? findChild(bodySect, 'w:cols') : undefined;
+
+  const pgSzXml = pgSz ? xml.slice(pgSz.start, pgSz.end) : '<w:pgSz w:w="11906" w:h="16838"/>';
+  const pgMarXml = pgMar
+    ? xml.slice(pgMar.start, pgMar.end)
+    : '<w:pgMar w:top="1440" w:right="1800" w:bottom="1440" w:left="1800" w:header="851" w:footer="992" w:gutter="0"/>';
+  const colsXml = cols ? xml.slice(cols.start, cols.end) : '';
+
+  const secXml = `<w:p><w:pPr><w:sectPr><w:type w:val="${breakType}"/>${pgSzXml}${pgMarXml}${colsXml}</w:sectPr></w:pPr></w:p>`;
+  const nextXml = applyXmlPatches(xml, [{ start: refEl.end, end: refEl.end, replacement: secXml }]);
+  assertValidXml(nextXml);
+  return { xml: nextXml };
+}
+
 export function patchInsertTableAfter(
   xml: string,
   refEl: XmlElement,
@@ -2296,7 +2324,11 @@ export function patchPageSetup(
     patch.marginRightPt !== undefined ||
     patch.marginBottomPt !== undefined ||
     patch.marginLeftPt !== undefined;
-  if (!touchSize && !touchMargins) return { xml, changed: false };
+  const touchCols =
+    patch.columnCount !== undefined ||
+    patch.columnSpacePt !== undefined ||
+    patch.columnSeparator !== undefined;
+  if (!touchSize && !touchMargins && !touchCols) return { xml, changed: false };
 
   let nextTop = patch.marginTopPt !== undefined ? Math.max(0, patch.marginTopPt) : cur.marginTopPt;
   let nextBottom = patch.marginBottomPt !== undefined ? Math.max(0, patch.marginBottomPt) : cur.marginBottomPt;
@@ -2321,6 +2353,7 @@ export function patchPageSetup(
   const sectPatches: XmlPatch[] = [];
   const existingPgSz = findChild(sectRoot, 'w:pgSz');
   const existingPgMar = findChild(sectRoot, 'w:pgMar');
+  const existingCols = findChild(sectRoot, 'w:cols');
 
   let pgSzXml: string | null = null;
   if (touchSize) {
@@ -2355,35 +2388,68 @@ export function patchPageSetup(
     pgMarXml = `<w:pgMar ${serializeXmlAttrs(attrs)}/>`;
   }
 
+  let colsXml: string | null = null;
+  if (touchCols) {
+    const nextCount = Math.max(1, Math.min(4, Math.round(patch.columnCount ?? cur.columnCount ?? 1)));
+    const nextSpacePt = Math.max(0, patch.columnSpacePt ?? cur.columnSpacePt ?? 21.25);
+    const nextSep = patch.columnSeparator !== undefined ? patch.columnSeparator : Boolean(cur.columnSeparator);
+    const attrs: Record<string, string> = {
+      'w:space': String(Math.round(nextSpacePt * 20)),
+    };
+    if (nextCount > 1) {
+      attrs['w:num'] = String(nextCount);
+      if (nextSep) attrs['w:sep'] = '1';
+    }
+    colsXml = `<w:cols ${serializeXmlAttrs(attrs)}/>`;
+  }
+
+  const SECTPR_AFTER_COLS = new Set([
+    'w:formProt',
+    'w:vAlign',
+    'w:noEndnote',
+    'w:titlePg',
+    'w:textDirection',
+    'w:bidi',
+    'w:rtlGutter',
+    'w:docGrid',
+  ]);
+
   let updatedSectPr: string;
   if (sectRoot.selfClosing) {
-    updatedSectPr = `<w:sectPr>${pgSzXml ?? ''}${pgMarXml ?? ''}</w:sectPr>`;
-  } else if (pgSzXml && !existingPgSz && pgMarXml && !existingPgMar) {
-    // Insert both in strict OOXML order (<w:pgSz> immediately followed by <w:pgMar>) in one patch.
-    const anchor = sectRoot.children.find((c) => SECTPR_AFTER_PGSZ.has(c.name));
-    const pos = anchor ? anchor.start : sectRoot.closeTagStart;
-    sectPatches.push({ start: pos, end: pos, replacement: `${pgSzXml}${pgMarXml}` });
-    updatedSectPr = applyXmlPatches(rawSectPr, sectPatches);
+    updatedSectPr = `<w:sectPr>${pgSzXml ?? ''}${pgMarXml ?? ''}${colsXml ?? ''}</w:sectPr>`;
   } else {
+    const insertAtPos = new Map<number, string>();
+    const addInsertion = (pos: number, chunk: string) => {
+      insertAtPos.set(pos, (insertAtPos.get(pos) ?? '') + chunk);
+    };
     if (pgSzXml) {
       if (existingPgSz) {
         sectPatches.push({ start: existingPgSz.start, end: existingPgSz.end, replacement: pgSzXml });
       } else {
         const anchor = sectRoot.children.find((c) => SECTPR_AFTER_PGSZ.has(c.name));
-        const pos = anchor ? anchor.start : sectRoot.closeTagStart;
-        sectPatches.push({ start: pos, end: pos, replacement: pgSzXml });
+        addInsertion(anchor ? anchor.start : sectRoot.closeTagStart, pgSzXml);
       }
     }
     if (pgMarXml) {
       if (existingPgMar) {
         sectPatches.push({ start: existingPgMar.start, end: existingPgMar.end, replacement: pgMarXml });
       } else if (existingPgSz) {
-        sectPatches.push({ start: existingPgSz.end, end: existingPgSz.end, replacement: pgMarXml });
+        addInsertion(existingPgSz.end, pgMarXml);
       } else {
         const anchor = sectRoot.children.find((c) => SECTPR_AFTER_PGMAR.has(c.name));
-        const pos = anchor ? anchor.start : sectRoot.closeTagStart;
-        sectPatches.push({ start: pos, end: pos, replacement: pgMarXml });
+        addInsertion(anchor ? anchor.start : sectRoot.closeTagStart, pgMarXml);
       }
+    }
+    if (colsXml) {
+      if (existingCols) {
+        sectPatches.push({ start: existingCols.start, end: existingCols.end, replacement: colsXml });
+      } else {
+        const anchor = sectRoot.children.find((c) => SECTPR_AFTER_COLS.has(c.name));
+        addInsertion(anchor ? anchor.start : sectRoot.closeTagStart, colsXml);
+      }
+    }
+    for (const [pos, chunk] of insertAtPos.entries()) {
+      sectPatches.push({ start: pos, end: pos, replacement: chunk });
     }
     updatedSectPr = applyXmlPatches(rawSectPr, sectPatches);
   }

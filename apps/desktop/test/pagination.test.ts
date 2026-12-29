@@ -77,7 +77,24 @@ describe('pagination geometry and flow splitting', () => {
       left: 120,
       bodyWidth: 554,
       bodyHeight: 931,
+      columnCount: 1,
+      columnSpacePx: 0,
+      columnWidth: 554,
     });
+
+    const twoCol = pageGeometry({ ...a4, columnCount: 2, columnSpacePt: 21.25 });
+    expect(twoCol.columnCount).toBe(2);
+    expect(twoCol.columnSpacePx).toBe(28);
+    expect(twoCol.columnWidth).toBe(263);
+
+    const threeCol = pageGeometry({ ...a4, columnCount: 3, columnSpacePt: 18 });
+    expect(threeCol.columnCount).toBe(3);
+    expect(threeCol.columnSpacePx).toBe(24);
+    expect(threeCol.columnWidth).toBe(168);
+
+    const clampedCols = pageGeometry({ ...a4, columnCount: 9 });
+    expect(clampedCols.columnCount).toBe(4);
+    expect(clampedCols.columnWidth).toBeGreaterThanOrEqual(72);
 
     const malformed: PageSetup = {
       widthPt: 595.3,

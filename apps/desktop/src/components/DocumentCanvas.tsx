@@ -827,12 +827,23 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
               <span>受保护微软节点已行内锁定，所见即所得修改绝不破坏原公式/图片/域代码</span>
             </div>
           )}
+          {p.hasSectionBreak && !omitId && (
+            <span className="section-break-badge" title="Word 原生分节符">
+              {p.sectionBreakNextPage ? '分节符（下一页）' : '分节符（连续）'}
+            </span>
+          )}
         </>
       ) : (
         <p className="doc-paragraph" style={pStyle}>
           {p.listMarker && <span className="list-marker">{p.listMarker} </span>}
           {p.segments.length === 0 ? (
-            <span className="empty-placeholder" style={{ opacity: 0.22, fontSize: 12 }}>（空段落，点击输入）</span>
+            p.hasSectionBreak && !omitId ? (
+              <span className="section-break-line" title="Word 原生分节符">
+                <span>{p.sectionBreakNextPage ? '分节符（下一页）' : '分节符（连续）'}</span>
+              </span>
+            ) : (
+              <span className="empty-placeholder" style={{ opacity: 0.22, fontSize: 12 }}>（空段落，点击输入）</span>
+            )
           ) : (
             p.segments.map((seg, idx) => {
               if (seg.kind === 'text') {
@@ -935,6 +946,11 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
             })
           )}
         </p>
+      )}
+      {!isEditing && p.hasSectionBreak && p.segments.length > 0 && !omitId && (
+        <span className="section-break-badge" title="Word 原生分节符">
+          {p.sectionBreakNextPage ? '分节符（下一页）' : '分节符（连续）'}
+        </span>
       )}
     </div>
   );
@@ -1060,6 +1076,9 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
       if (fromId && activeTargetIdRef.current && activeTargetIdRef.current !== fromId) {
         return;
       }
+      if (!fromId && activeTargetIdRef.current && localCommitRef.current) {
+        void localCommitRef.current();
+      }
       activeTargetIdRef.current = null;
       setClicked(null);
       setSelectedImageKey(null);
@@ -1133,7 +1152,19 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
   const visibleFooters = expandFooters ? document.footers : document.footers.slice(0, 1);
 
   const geometry = pageGeometry(document.pageSetup);
-  const { width, height, top, bottom, left, right, bodyWidth, bodyHeight } = geometry;
+  const {
+    width,
+    height,
+    top,
+    bottom,
+    left,
+    right,
+    bodyWidth,
+    bodyHeight,
+    columnCount,
+    columnSpacePx,
+    columnWidth,
+  } = geometry;
   const flows = useMemo(() => pageView ? pageFlows(document.blocks) : [], [pageView, document.blocks]);
   const originals = useMemo(() => new Map(document.blocks.map(b => [b.id, b])), [document.blocks]);
   const measureRef = useRef<HTMLDivElement>(null);
@@ -1145,7 +1176,7 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
     if (!root || !pageView) return;
     let frame = 0;
     const measure = () => {
-      const result = measurePages(root, flows, bodyWidth);
+      const result = measurePages(root, flows, columnWidth, columnCount);
       setPages(result);
       onPageCount(result.length);
     };
@@ -1162,10 +1193,10 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
       fonts.removeEventListener('loadingdone', schedule);
       root.removeEventListener('load', schedule, true);
     };
-  }, [flows, bodyWidth, bodyHeight, pageView, onPageCount]);
+  }, [flows, columnWidth, columnCount, bodyHeight, pageView, onPageCount]);
 
   const blockPages = pageView ? pages : [document.blocks.map(block =>
-    ({ block, start: 0, first: true, top: 0, height: 0 }))];
+    ({ block, start: 0, first: true, top: 0, height: 0, colIndex: 0 }))];
   // A continued paragraph still has just one editor and one undo/recovery target.
   // Activate it on the clicked sheet using the offset in the original paragraph.
   const cursor = pendingCursor?.targetId === activeTargetId ? pendingCursor.offset
@@ -1226,7 +1257,7 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
     const activeResize = !measuring && colResize?.tableId === tbl.id ? colResize : null;
     const columns = activeResize ? activeResize.currentWidthsPt : baseColumns;
     const totalWidth = columns.reduce((a, b) => a + b, 0) || 1;
-    const bodyWidthPt = Math.max(144, bodyWidth / PT_TO_PX);
+    const bodyWidthPt = Math.max(72, columnWidth / PT_TO_PX);
 
     const startColResize = (boundaryIdx: number) => (e: React.PointerEvent<HTMLSpanElement>) => {
       e.preventDefault();
@@ -1237,7 +1268,7 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
         // Ignore synthetic PointerEvents without active browser pointer ID.
       }
       const tableEl = e.currentTarget.closest('table');
-      const tableWidthPx = Math.max(100, (tableEl?.getBoundingClientRect().width ?? bodyWidth * zoom));
+      const tableWidthPx = Math.max(72, (tableEl?.getBoundingClientRect().width ?? columnWidth * zoom));
       // Normalize pure-ratio fallback widths (e.g. [1,1,1]) to actual page-body points.
       const baseSum = baseColumns.reduce((a, b) => a + b, 0) || 1;
       const startWidthsPt =
@@ -1512,7 +1543,7 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
         <div ref={measureRef} className="page-measure paged-layout" inert aria-hidden="true"
           style={{ '--body-height': `${bodyHeight}px` } as React.CSSProperties}>
           {flows.map((flow, i) => (
-            <div key={i} className="page-flow" style={{ width: bodyWidth, height: bodyHeight, columnGap: COLUMN_GAP }}>
+            <div key={i} className="page-flow" style={{ width: columnWidth, height: bodyHeight, columnGap: COLUMN_GAP }}>
               {flow.map(part => renderBlock(part, true))}
             </div>
           ))}
@@ -1580,12 +1611,48 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
               </div>
             )}
 
-            <div className="paper-body-content">
-              {pageBlocks.map(part => pageView ? (
-                <div key={part.block.id} className="page-fragment" data-block={part.block.id}>
-                  {renderBlock(part)}
-                </div>
-              ) : renderBlock(part))}
+            <div
+              className={`paper-body-content ${pageView && columnCount > 1 ? 'multi-column' : ''} ${document.pageSetup.columnSeparator ? 'with-col-sep' : ''}`}
+              style={
+                columnCount > 1
+                  ? pageView
+                    ? ({
+                        '--col-count': columnCount,
+                        '--col-gap': `${columnSpacePx}px`,
+                      } as React.CSSProperties)
+                    : {
+                        columnCount,
+                        columnGap: `${columnSpacePx}px`,
+                        columnRule: document.pageSetup.columnSeparator ? '1px solid #cbd5e1' : undefined,
+                      }
+                  : undefined
+              }
+            >
+              {pageView && columnCount > 1
+                ? Array.from({ length: columnCount }, (_, cIdx) => (
+                    <div key={cIdx} className="page-column-track" data-col-index={cIdx}>
+                      {pageBlocks
+                        .filter((part) => part.colIndex === cIdx)
+                        .map((part) => (
+                          <div
+                            key={`${cIdx}-${part.block.id}`}
+                            className="page-fragment"
+                            data-block={part.block.id}
+                          >
+                            {renderBlock(part)}
+                          </div>
+                        ))}
+                    </div>
+                  ))
+                : pageBlocks.map((part) =>
+                    pageView ? (
+                      <div key={part.block.id} className="page-fragment" data-block={part.block.id}>
+                        {renderBlock(part)}
+                      </div>
+                    ) : (
+                      renderBlock(part)
+                    ),
+                  )}
             </div>
 
             {pageFooters.length > 0 && (

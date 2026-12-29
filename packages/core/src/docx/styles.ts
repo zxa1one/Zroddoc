@@ -446,6 +446,28 @@ export function parsePageSetup(sectPr: XmlElement | undefined): PageSetup {
     if (left !== undefined) setup.marginLeftPt = Math.abs(left);
   }
 
+  const cols = findChild(sectPr, 'w:cols');
+  if (cols) {
+    const num = Number.parseInt(getAttr(cols, 'num') ?? '1', 10);
+    if (Number.isFinite(num) && num >= 2 && num <= 4) {
+      setup.columnCount = num;
+    }
+    const space = twipsToPt(getAttr(cols, 'space'));
+    if (space !== undefined && space >= 0) {
+      setup.columnSpacePt = space;
+    }
+    const sepVal = getAttr(cols, 'sep');
+    if (
+      sepVal !== undefined &&
+      sepVal !== '0' &&
+      sepVal.toLowerCase() !== 'false' &&
+      sepVal.toLowerCase() !== 'off' &&
+      sepVal.toLowerCase() !== 'none'
+    ) {
+      setup.columnSeparator = true;
+    }
+  }
+
   return setup;
 }
 

@@ -160,6 +160,9 @@ export interface PageSetup {
   marginBottomPt: number;
   marginLeftPt: number;
   orientation: 'portrait' | 'landscape';
+  columnCount?: number;
+  columnSpacePt?: number;
+  columnSeparator?: boolean;
 }
 
 export interface StyleDefinition {
@@ -360,6 +363,11 @@ export type EditOperation =
   | {
       type: 'insertPageBreakAfter';
       targetId: string;
+    }
+  | {
+      type: 'insertSectionBreakAfter';
+      targetId: string;
+      breakType: 'nextPage' | 'continuous';
     }
   | {
       type: 'insertTableAfter';
