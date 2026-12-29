@@ -1,0 +1,31 @@
+/* Private CSS family names keep preview fallback separate from system detection. */
+@font-face {
+  font-family: "Zroddoc Carlito";
+  src: url("/fonts/Carlito-Regular.ttf") format("truetype");
+}
+@font-face {
+  font-family: "Zroddoc Carlito";
+  src: url("/fonts/Carlito-Italic.ttf") format("truetype");
+  font-style: italic;
+}
+@font-face {
+  font-family: "Zroddoc Carlito";
+  src: url("/fonts/Carlito-Bold.ttf") format("truetype");
+  font-weight: 700;
+}
+@font-face {
+  font-family: "Zroddoc Carlito";
+  src: url("/fonts/Carlito-BoldItalic.ttf") format("truetype");
+  font-weight: 700;
+  font-style: italic;
+}
+@font-face {
+  font-family: "Zroddoc Source Han Serif";
+  src: url("/fonts/SourceHanSerifCN-VF.ttf") format("truetype");
+  font-weight: 200 900;
+}
+@font-face {
+  font-family: "Zroddoc Source Han Sans";
+  src: url("/fonts/SourceHanSansCN-VF.ttf") format("truetype");
+  font-weight: 250 900;
+}

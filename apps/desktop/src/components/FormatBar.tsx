@@ -60,7 +60,8 @@ import type {
 } from '@intact-office/core';
 import { cmToPt, ptToCm } from './PageRuler';
 import type { FormatPainterPayload } from './richPaste';
-import { getFormatAtSelection } from './richText';
+import { bundledPreview } from '../../fonts.js';
+import { buildFontStack, getFormatAtSelection } from './richText';
 
 export interface ActiveSelectionContext {
   paragraph: ParagraphBlock;
@@ -141,6 +142,7 @@ const WORD_FONT_GROUPS: FontGroup[] = [
   {
     group: 'Word 经典英文字体',
     fonts: [
+      { name: 'Carlito', display: 'Carlito' },
       { name: 'Calibri', display: 'Calibri (Word 经典默认)' },
       { name: 'Calibri Light', display: 'Calibri Light' },
       { name: 'Aptos', display: 'Aptos (Office 2024+ 默认)' },
@@ -455,7 +457,6 @@ export const FormatBar: React.FC<FormatBarProps> = ({
         if (/^(SF|LastResort|AppleSymbols|NotoSans[A-Z]{4,}|Keyboard)/i.test(clean)) return false;
         return true;
       })
-      .slice(0, 120)
       .map((name) => ({ name, display: name }));
 
     const groups = [...WORD_FONT_GROUPS];
@@ -679,6 +680,7 @@ export const FormatBar: React.FC<FormatBarProps> = ({
                         <div className="fmt-font-group-title">{g.group}</div>
                         {g.fonts.map((f) => {
                           const isInstalled = installedSet.has(f.name.toLowerCase());
+                          const preview = bundledPreview(f.name);
                           const isSelected = currentFont.toLowerCase() === f.name.toLowerCase();
                           return (
                             <button
@@ -689,11 +691,11 @@ export const FormatBar: React.FC<FormatBarProps> = ({
                                 setOpenMenu(null);
                               }}
                             >
-                              <span style={{ fontFamily: `"${f.name}", sans-serif` }}>
+                              <span style={{ fontFamily: buildFontStack({ fontFamily: f.name }) }}>
                                 {f.display ?? f.name}
                               </span>
                               <span className={`fmt-font-badge ${isInstalled ? 'ok' : ''}`}>
-                                {isInstalled ? '已装' : 'Win'}
+                                {isInstalled ? '已装' : preview === f.name ? '内置' : preview ? '替代预览' : '未安装'}
                               </span>
                             </button>
                           );

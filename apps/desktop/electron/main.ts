@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { listSnapshots, openSnapshot, TabRecovery, type ParagraphDraft, type Snapshot } from './recovery.js';
+import { listMacFonts, openInFontBook } from './fontManager.js';
 import { resolveCustomSaveTarget } from './saveTarget.js';
 import {
   createBlankDocx,
@@ -64,54 +65,19 @@ let recoveryDialogOpen = false;
 
 const hasOnlyOffice = fs.existsSync('/Applications/ONLYOFFICE.app');
 
-function collectInstalledMacFonts(): string[] {
-  const dirs = [
-    '/System/Library/Fonts',
-    '/System/Library/Fonts/Supplemental',
-    '/Library/Fonts',
-    path.join(os.homedir(), 'Library/Fonts'),
-  ];
-  const names = new Set<string>();
-  const fileMap: Array<[RegExp, string[]]> = [
-    [/arial/i, ['Arial']],
-    [/times\s*new\s*roman/i, ['Times New Roman']],
-    [/calibri/i, ['Calibri', 'Calibri Light']],
-    [/cambria/i, ['Cambria', 'Cambria Math']],
-    [/consolas/i, ['Consolas']],
-    [/simsun|nsimsun/i, ['SimSun', '宋体', 'NSimSun', '新宋体']],
-    [/simhei/i, ['SimHei', '黑体']],
-    [/msyh|yahei/i, ['Microsoft YaHei', '微软雅黑', 'Microsoft YaHei UI']],
-    [/deng/i, ['DengXian', '等线']],
-    [/kaiti|simkai/i, ['KaiTi', '楷体', '楷体_GB2312']],
-    [/fangsong|simfang/i, ['FangSong', '仿宋', '仿宋_GB2312']],
-    [/pingfang/i, ['PingFang SC', '苹方']],
-    [/songti/i, ['Songti SC']],
-    [/helvetica/i, ['Helvetica', 'Helvetica Neue']],
-    [/georgia/i, ['Georgia']],
-    [/verdana/i, ['Verdana']],
-    [/tahoma/i, ['Tahoma']],
-  ];
+let installedFonts: string[] | undefined;
+let fontScan: Promise<string[]> | undefined;
 
-  for (const dir of dirs) {
-    try {
-      if (!fs.existsSync(dir)) continue;
-      for (const entry of fs.readdirSync(dir)) {
-        const stem = entry.replace(/\.(ttf|otf|ttc|dfont)$/i, '');
-        names.add(stem);
-        for (const [re, mapped] of fileMap) {
-          if (re.test(entry)) {
-            for (const m of mapped) names.add(m);
-          }
-        }
-      }
-    } catch {
-      // Ignore inaccessible font folders
-    }
-  }
-  return Array.from(names);
+async function refreshFonts(): Promise<boolean> {
+  if (process.platform !== 'darwin') return false;
+  fontScan ??= listMacFonts().finally(() => { fontScan = undefined; });
+  const fonts = await fontScan;
+  const previous = installedFonts;
+  if (previous && previous.length === fonts.length && fonts.every((font, i) => previous[i] === font)) return false;
+  installedFonts = fonts;
+  for (const tab of openTabs.values()) tab.session.setInstalledFonts(fonts);
+  return true;
 }
-
-const installedFonts = collectInstalledMacFonts();
 
 function getRecoveryDir(): string {
   return path.join(app.getPath('userData'), 'recovery');
@@ -632,11 +598,25 @@ function buildAppMenu(): void {
 function registerIpcHandlers(): void {
   ipcMain.handle('doc:get-recent', () => loadRecentFiles());
   ipcMain.handle('doc:get-workspace', () => getWorkspacePayload());
+  ipcMain.handle('doc:import-fonts', async () => {
+    if (!mainWindow || process.platform !== 'darwin') return false;
+    const selection = await dialog.showOpenDialog(mainWindow, {
+      title: '导入有使用授权的字体',
+      buttonLabel: '用字体册安装',
+      properties: ['openFile', 'multiSelections'],
+      filters: [{ name: '字体', extensions: ['ttf', 'ttc', 'otf', 'otc'] }],
+    });
+    if (selection.canceled || !selection.filePaths.length) return false;
+    await openInFontBook(selection.filePaths);
+    return true;
+  });
+  ipcMain.handle('doc:refresh-fonts', async () => {
+    const changed = await refreshFonts();
+    return { installedFonts: installedFonts ?? [], workspace: changed ? getWorkspacePayload() : null };
+  });
   ipcMain.handle('doc:get-system-info', () => ({
     username: os.userInfo().username || 'Zroddoc',
     hasOnlyOffice,
-    installedFontCount: installedFonts.length,
-    installedFonts: [...installedFonts].sort((a, b) => a.localeCompare(b)),
   }));
 
   ipcMain.handle('doc:open-dialog', async () => {

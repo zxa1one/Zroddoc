@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import {
-  AlertTriangle,
+  Import,
+  RefreshCw,
   Check,
   CheckCheck,
   CheckCircle2,
@@ -23,8 +24,12 @@ import type {
   DocxDocumentModel,
   SaveVerificationReport,
 } from '@intact-office/core';
+import { bundledPreview } from '../../fonts.js';
 
 interface InspectorPanelProps {
+  onImportFonts: () => void;
+  onRefreshFonts: () => void;
+  fontsReady: boolean;
   document: DocxDocumentModel;
   changes: ChangeRecord[];
   activeParagraphId: string | null;
@@ -46,6 +51,9 @@ interface InspectorPanelProps {
 
 export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   document,
+  onImportFonts,
+  onRefreshFonts,
+  fontsReady,
   changes,
   activeParagraphId,
   author,
@@ -68,6 +76,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   const [replyingToId, setReplyingToId] = useState<string | null>(null);
   const [replyDraft, setReplyDraft] = useState('');
   const { compatibility, comments, revisions } = document;
+  const isBundled = (name: string) => bundledPreview(name) === name;
+  const substitutes = compatibility.fonts.filter(f => f.installedOnSystem === false && !isBundled(f.name));
 
   // Group top-level comments and their threaded replies
   const commentThreads = useMemo(() => {
@@ -185,59 +195,43 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               ))}
             </div>
 
-            <div className="card">
+            <div className="card font-manager">
               <h3 className="card-title">
-                <span>Windows 字体体检</span>
-                {compatibility.missingWindowsFonts.length > 0 ? (
-                  <span className="pill-warn">缺 {compatibility.missingWindowsFonts.length} 款</span>
-                ) : (
-                  <span className="pill-ok">齐全</span>
+                <span>文档字体</span>
+                {compatibility.fonts.length > 0 && fontsReady && (
+                  substitutes.length ? <span className="pill-neutral">{substitutes.length} 款替代预览</span>
+                    : <span className="pill-ok">可用</span>
                 )}
               </h3>
-
-              {compatibility.missingWindowsFonts.length > 0 && (
-                <div
-                  style={{
-                    fontSize: 11.5,
-                    background: '#fffbeb',
-                    border: '1px solid #fde68a',
-                    color: '#92400e',
-                    padding: '7px 8px',
-                    borderRadius: 7,
-                    marginBottom: 8,
-                    lineHeight: 1.5,
-                    display: 'flex',
-                    gap: 6,
-                  }}
-                >
-                  <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: 2 }} />
-                  <span>
-                    本机 Mac 未安装以下 Windows 字体，仅影响 Mac 预览外观；<strong>保存时会原封不动保留原字体定义</strong>，发回 Windows 绝不跑版。
-                  </span>
-                </div>
-              )}
-
-              {compatibility.fonts.length === 0 ? (
-                <div style={{ fontSize: 12, color: '#6b7280' }}>未检测到显式字体声明。</div>
+              {!compatibility.fonts.length ? (
+                <p>输入文字后，这里会显示实际使用的字体。</p>
+              ) : !fontsReady ? (
+                <p>本机字体尚未检测完成。</p>
               ) : (
-                compatibility.fonts.slice(0, 18).map((font) => (
-                  <div key={font.name} className="feature-row">
-                    <div>
-                      <div style={{ fontWeight: 500 }}>{font.name}</div>
-                      {font.isWindowsStandard && font.installedOnSystem === false && font.fallbackSuggestion && (
-                        <div style={{ fontSize: 10.5, color: '#9ca3af' }}>预览回退: {font.fallbackSuggestion}</div>
+                compatibility.fonts.map(font => {
+                  const preview = bundledPreview(font.name);
+                  return (
+                    <div key={font.name} className="feature-row">
+                      <span>{font.name}</span>
+                      {font.installedOnSystem ? <span className="pill-ok">已安装</span> : (
+                        <span className="pill-neutral">{isBundled(font.name) ? '内置' : preview ? preview + ' 预览' : '系统替代'}</span>
                       )}
                     </div>
-                    {font.installedOnSystem === true ? (
-                      <span className="pill-ok">已安装</span>
-                    ) : font.isWindowsStandard ? (
-                      <span className="pill-warn">Mac 缺失</span>
-                    ) : (
-                      <span className="pill-neutral">已保留</span>
-                    )}
-                  </div>
-                ))
+                  );
+                })
               )}
+              {substitutes.length > 0 && (
+                <p>替代字体只用于预览，换行和分页可能变化。保存时保留原字体名称。</p>
+              )}
+              <div className="font-actions">
+                <button onClick={onImportFonts}><Import size={14} />导入字体</button>
+                <button onClick={onRefreshFonts}><RefreshCw size={13} />重新检测</button>
+              </div>
+              <details>
+                <summary>内置字体与安装说明</summary>
+                <p>Calibri 使用 Carlito，宋体使用思源宋体，微软雅黑和黑体使用思源黑体。安装原版后优先使用原版。</p>
+                <p>可多选有授权的 TTF、TTC、OTF 或 OTC 文件，在字体册中确认安装。返回后自动检测。</p>
+              </details>
             </div>
           </>
         )}

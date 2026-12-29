@@ -1,14 +1,14 @@
+import { previewFamilies } from '../../fonts.js';
 import type React from 'react';
 import type { DocxDocumentModel, ParagraphBlock, RunFormat } from '@intact-office/core';
 
 export const PT_TO_PX = 96 / 72;
 
 export function buildFontStack(fmt: RunFormat): string {
-  const parts: string[] = [];
-  if (fmt.fontFamily) parts.push(`"${fmt.fontFamily}"`);
-  if (fmt.eastAsiaFont && fmt.eastAsiaFont !== fmt.fontFamily) {
-    parts.push(`"${fmt.eastAsiaFont}"`);
-  }
+  // Resolve each script separately so a CJK font cannot take the Latin slot
+  // when the document's Latin font is unavailable.
+  const names = [fmt.fontFamily, fmt.eastAsiaFont].flatMap(name => name ? previewFamilies(name) : []);
+  const parts = [...new Set(names)].map(name => JSON.stringify(name));
   const lower = `${fmt.fontFamily ?? ''} ${fmt.eastAsiaFont ?? ''}`.toLowerCase();
   if (lower.includes('宋体') || lower.includes('simsun') || lower.includes('仿宋') || lower.includes('fangsong')) {
     parts.push('"Songti SC"', '"STSong"', 'serif');

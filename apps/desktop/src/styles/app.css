@@ -3081,3 +3081,43 @@ body,
     min-height: auto !important;
   }
 }
+
+.font-manager p, .font-manager details {
+  color: var(--text-muted);
+  line-height: 1.6;
+  font-size: 11.5px;
+  margin: 8px 0 0;
+}
+
+.font-manager summary { cursor: pointer; }
+.font-manager .feature-row > :first-child { overflow-wrap: anywhere; }
+.font-manager .feature-row > :last-child { flex-shrink: 0; }
+
+.font-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.font-actions button {
+  flex: 1;
+  height: 30px;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 5px;
+  border-radius: 7px;
+  border: 1px solid var(--border-subtle);
+  background: white;
+  color: var(--text-secondary);
+  cursor: pointer;
+  font: 12px var(--font-ui);
+}
+
+.font-actions button:first-child {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: #d5e5fd;
+}
+
+.font-actions button:hover { border-color: var(--accent); }

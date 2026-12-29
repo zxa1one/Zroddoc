@@ -17,13 +17,17 @@ export interface NumberingInfo {
 }
 
 export const WINDOWS_STANDARD_FONTS: Record<string, { aliases: string[]; fallback: string }> = {
-  SimSun: { aliases: ['宋体', 'SimSun', 'NSimSun', '新宋体'], fallback: 'Songti SC' },
+  SimSun: { aliases: ['宋体', 'SimSun'], fallback: 'Songti SC' },
+  NSimSun: { aliases: ['新宋体', 'NSimSun'], fallback: 'Songti SC' },
   SimHei: { aliases: ['黑体', 'SimHei'], fallback: 'PingFang SC / Heiti SC' },
-  'Microsoft YaHei': { aliases: ['微软雅黑', 'Microsoft YaHei', 'Microsoft YaHei UI'], fallback: 'PingFang SC' },
+  'Microsoft YaHei': { aliases: ['微软雅黑', 'Microsoft YaHei'], fallback: 'PingFang SC' },
+  'Microsoft YaHei UI': { aliases: ['微软雅黑 UI', 'Microsoft YaHei UI'], fallback: 'PingFang SC' },
+  'Microsoft YaHei Light': { aliases: ['微软雅黑 Light', 'Microsoft YaHei Light'], fallback: 'PingFang SC' },
   DengXian: { aliases: ['等线', 'DengXian', '等线 Light'], fallback: 'PingFang SC' },
   KaiTi: { aliases: ['楷体', 'KaiTi', '楷体_GB2312', 'STKaiti'], fallback: 'Kaiti SC' },
   FangSong: { aliases: ['仿宋', 'FangSong', '仿宋_GB2312', 'STFangsong'], fallback: 'STFangsong / Songti SC' },
-  Calibri: { aliases: ['Calibri', 'Calibri Light'], fallback: 'Carlito / Helvetica Neue' },
+  Calibri: { aliases: ['Calibri'], fallback: 'Carlito / Helvetica Neue' },
+  'Calibri Light': { aliases: ['Calibri Light'], fallback: 'Carlito / Helvetica Neue' },
   Cambria: { aliases: ['Cambria', 'Cambria Math'], fallback: 'Georgia / Times New Roman' },
   Consolas: { aliases: ['Consolas'], fallback: 'SF Mono / Menlo' },
   'Times New Roman': { aliases: ['Times New Roman'], fallback: 'Times New Roman' },
@@ -239,11 +243,11 @@ export function mergeRunFormats(...formats: Array<RunFormat | undefined>): RunFo
 }
 
 export function parseStylesXml(xml: string | null): {
-  docDefaults: { runFormat: RunFormat; lineHeight?: number; spaceAfterPt?: number };
+  docDefaults: { paragraphStyleId?: string; runFormat: RunFormat; lineHeight?: number; spaceAfterPt?: number };
   styles: Map<string, StyleDefinition>;
 } {
   const styles = new Map<string, StyleDefinition>();
-  const docDefaults: { runFormat: RunFormat; lineHeight?: number; spaceAfterPt?: number } = {
+  const docDefaults: { paragraphStyleId?: string; runFormat: RunFormat; lineHeight?: number; spaceAfterPt?: number } = {
     runFormat: { fontSizePt: 11 },
   };
   if (!xml) return { docDefaults, styles };
@@ -274,6 +278,9 @@ export function parseStylesXml(xml: string | null): {
       rawType === 'paragraph' || rawType === 'character' || rawType === 'table' || rawType === 'numbering'
         ? rawType
         : 'other';
+    if (type === 'paragraph' && /^(1|true|on)$/i.test(getAttr(st, 'default') ?? '')) {
+      docDefaults.paragraphStyleId = id;
+    }
     const nameEl = findChild(st, 'w:name');
     const name = nameEl ? getAttr(nameEl, 'val') : undefined;
     const basedOnEl = findChild(st, 'w:basedOn');
@@ -518,18 +525,6 @@ export function formatPageNumberValue(num: number, fmt: PageNumberFormat = 'deci
     }
   }
   return fmt === 'lowerRoman' ? roman.toLowerCase() : roman;
-}
-
-export function parseFontTableNames(xml: string | null): string[] {
-  if (!xml) return [];
-  const parsed = parseXml(xml);
-  if (!parsed.root) return [];
-  const names: string[] = [];
-  for (const f of findChildren(parsed.root, 'w:font')) {
-    const name = getAttr(f, 'name');
-    if (name && !names.includes(name)) names.push(name);
-  }
-  return names;
 }
 
 export function matchWindowsStandardFont(

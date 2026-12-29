@@ -23,9 +23,9 @@ export interface IntactDesktopApi {
   getSystemInfo(): Promise<{
     username: string;
     hasOnlyOffice: boolean;
-    installedFontCount: number;
-    installedFonts: string[];
   }>;
+  importFonts(): Promise<boolean>;
+  refreshFonts(): Promise<{ installedFonts: string[]; workspace: WorkspaceStatePayload | null }>;
   openDialog(): Promise<WorkspaceStatePayload | null>;
   openPath(filePath: string): Promise<WorkspaceStatePayload>;
   newBlank(): Promise<WorkspaceStatePayload>;
@@ -67,6 +67,8 @@ export interface IntactDesktopApi {
 const api: IntactDesktopApi = {
   getRecentFiles: () => ipcRenderer.invoke('doc:get-recent'),
   getWorkspace: () => ipcRenderer.invoke('doc:get-workspace'),
+  importFonts: () => ipcRenderer.invoke('doc:import-fonts'),
+  refreshFonts: () => ipcRenderer.invoke('doc:refresh-fonts'),
   getSystemInfo: () => ipcRenderer.invoke('doc:get-system-info'),
   openDialog: () => ipcRenderer.invoke('doc:open-dialog'),
   openPath: (filePath) => ipcRenderer.invoke('doc:open-path', filePath),

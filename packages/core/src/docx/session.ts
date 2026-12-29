@@ -100,7 +100,7 @@ function sharedPrefix(a: ChangeRecord[], b: ChangeRecord[]): number {
 export class IntactDocxSession {
   private readonly archive: SurgicalZipArchive;
   private fileName: string;
-  private readonly installedFonts?: string[];
+  private installedFonts?: string[];
   private readonly defaultAuthor: string;
 
   private xmlOverrides = new Map<string, string>();
@@ -128,6 +128,12 @@ export class IntactDocxSession {
     // Validate document structure upfront
     session.getDocument();
     return session;
+  }
+
+  /** Refresh the preview audit without changing the document or its undo history. */
+  setInstalledFonts(fonts: string[]): void {
+    this.installedFonts = fonts;
+    this.cachedDoc = null;
   }
 
   getDocument(): DocxDocumentModel {

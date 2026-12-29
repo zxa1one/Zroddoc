@@ -102,9 +102,19 @@ CSC_IDENTITY_AUTO_DISCOVERY=false npm run package:dmg
 
 - 专注于现代 `.docx` / `.docm` 格式（不含旧版二进制 `.doc` 或密码加密文件）；
 - VBA 宏（`.docm`）、图表、SmartArt 与 OMML 数学公式采用**锁定原样无损保留**策略（数学公式支持高质量渲染预览，但不运行宏、不原地重绘图表）；
-- 若 Mac 本机未安装文档中的 Windows 字体，预览会回退至相近系统字体（屏幕断行可能与 Windows 存在 1–2 行微差），但保存绝不修改原字体定义。
+- Mac 缺少原字体时，预览优先使用内置替代字体，换行和分页可能不同。仅预览不会改写文档中的字体名称。
 
 ---
+
+## 文档字体
+
+在右侧「体检 → 文档字体」查看当前文字使用的字体。用「导入字体」选择有授权的 TTF、TTC、OTF 或 OTC 文件，在 macOS 字体册确认安装。返回应用后自动刷新，也可以点「重新检测」。
+
+以下字体随应用离线提供，仅在应用内加载。字体文件各自遵循 SIL Open Font License 1.1，许可证和版权声明随文件放在同一目录。
+
+- Calibri 使用 [Carlito](https://github.com/google/fonts/tree/main/ofl/carlito) 替代预览。[许可证](apps/desktop/public/fonts/Carlito-LICENSE.txt)
+- 宋体使用 [思源宋体 CN](https://github.com/adobe-fonts/source-han-serif/tree/release/Variable/TTF/Subset) 替代预览。[许可证](apps/desktop/public/fonts/SourceHanSerif-LICENSE.txt)
+- 微软雅黑、黑体使用 [思源黑体 CN](https://github.com/adobe-fonts/source-han-sans/tree/release/Variable/TTF/Subset) 替代预览。[许可证](apps/desktop/public/fonts/SourceHanSans-LICENSE.txt)
 
 ## License
 

@@ -38,7 +38,6 @@ import {
   matchWindowsStandardFont,
   mergeRunFormats,
   normalizeHexColor,
-  parseFontTableNames,
   parseNumberingXml,
   parsePageSetup,
   parseParagraphProperties,
@@ -145,9 +144,17 @@ function ensureMediaAsset(ctx: ParseContext, mediaPath: string): MediaAsset | un
   return asset;
 }
 
-function recordFontsFromFormat(ctx: ParseContext, fmt: RunFormat): void {
-  if (fmt.fontFamily) ctx.usedFonts.add(fmt.fontFamily);
-  if (fmt.eastAsiaFont) ctx.usedFonts.add(fmt.eastAsiaFont);
+// A Word font table is a catalog, not evidence that a font is used.
+// Count the effective script slots of rendered text, including inherited styles.
+const eastAsian = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Bopomofo}\u3000-\u303f\uff01-\uffef]/u;
+const otherScript = /[^\s\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Bopomofo}\u3000-\u303f\uff01-\uffef]/u;
+
+function recordTextFonts(ctx: ParseContext, fmt: RunFormat, text: string): void {
+  if (!text.trim()) return;
+  const latin = fmt.fontFamily ?? fmt.eastAsiaFont;
+  const cjk = fmt.eastAsiaFont ?? fmt.fontFamily;
+  if (latin && otherScript.test(text)) ctx.usedFonts.add(latin);
+  if (cjk && eastAsian.test(text)) ctx.usedFonts.add(cjk);
 }
 
 function parseRunElement(
@@ -159,9 +166,10 @@ function parseRunElement(
   trackChange?: { type: 'ins' | 'del'; id?: string; author?: string; date?: string },
   hyperlink?: string,
 ): { segments: ParagraphSegment[]; plainText: string; hasProtected: boolean } {
-  const rPr = parseRunProperties(findChild(runEl, 'w:rPr'));
-  const format = mergeRunFormats(baseFormat, rPr);
-  recordFontsFromFormat(ctx, format);
+  const rPr = findChild(runEl, 'w:rPr');
+  const style = rPr && findChild(rPr, 'w:rStyle');
+  const inherited = style && resolveStyleChain(getAttr(style, 'val'), ctx.styles);
+  const format = mergeRunFormats(baseFormat, inherited?.runFormat, parseRunProperties(rPr));
 
   const segments: ParagraphSegment[] = [];
   let plainText = '';
@@ -316,10 +324,9 @@ export function parseParagraphElement(
 ): ParagraphBlock {
   const pPrEl = findChild(pEl, 'w:pPr');
   const pProps = parseParagraphProperties(pPrEl);
-  const styleDef = resolveStyleChain(pProps.styleId, ctx.styles);
+  const styleDef = resolveStyleChain(pProps.styleId ?? ctx.docDefaults.paragraphStyleId, ctx.styles);
   const pPrRunFmt = parseRunProperties(pPrEl ? findChild(pPrEl, 'w:rPr') : undefined);
   const defaultFormat = mergeRunFormats(ctx.docDefaults.runFormat, styleDef?.runFormat, pPrRunFmt);
-  recordFontsFromFormat(ctx, defaultFormat);
 
   const segments: ParagraphSegment[] = [];
   let plainText = '';
@@ -520,6 +527,10 @@ export function parseParagraphElement(
   };
 
   walkInline(pEl);
+  for (const seg of segments) {
+    if (seg.kind === 'text' && seg.trackChange?.type !== 'del') recordTextFonts(ctx, seg.format, seg.text);
+    if (seg.kind === 'field') recordTextFonts(ctx, seg.format, seg.fallbackText);
+  }
 
   const outlineLevel = pProps.outlineLevel ?? styleDef?.outlineLevel;
   const listMarker = resolveListMarker(pProps.numId, pProps.ilvl, ctx);
@@ -790,9 +801,6 @@ export function parseDocxArchive(
   const mainRels = parseRelationshipsXml(
     getPartXml(archive, 'word/_rels/document.xml.rels', options.xmlOverrides),
   );
-  const fontTableNames = parseFontTableNames(
-    getPartXml(archive, 'word/fontTable.xml', options.xmlOverrides),
-  );
 
   const footnotes: Record<string, string> = {};
   const footnotesXml = getPartXml(archive, 'word/footnotes.xml', options.xmlOverrides);
@@ -818,7 +826,7 @@ export function parseDocxArchive(
     styles,
     numbering,
     listCounters: new Map(),
-    usedFonts: new Set(fontTableNames),
+    usedFonts: new Set<string>(),
     media: {},
     footnotes,
     commentTargets: new Map(),
@@ -956,9 +964,8 @@ export function parseDocxArchive(
   }
 
   // Build Windows compatibility audit
-  const installedSet = options.installedFonts
-    ? new Set(options.installedFonts.map((f) => f.toLowerCase()))
-    : null;
+  const fontKey = (name: string) => (matchWindowsStandardFont(name)?.canonical ?? name).toLowerCase();
+  const installedSet = options.installedFonts ? new Set(options.installedFonts.map(fontKey)) : null;
 
   const fonts: FontAuditItem[] = [];
   const missingWindowsFonts: string[] = [];
@@ -966,13 +973,11 @@ export function parseDocxArchive(
 
   for (const rawName of ctx.usedFonts) {
     const trimmed = rawName.trim();
-    if (!trimmed || seenFontKeys.has(trimmed.toLowerCase())) continue;
-    seenFontKeys.add(trimmed.toLowerCase());
+    const key = fontKey(trimmed);
+    if (!trimmed || seenFontKeys.has(key)) continue;
+    seenFontKeys.add(key);
     const winMatch = matchWindowsStandardFont(trimmed);
-    const installed = installedSet
-      ? installedSet.has(trimmed.toLowerCase()) ||
-        (winMatch ? installedSet.has(winMatch.canonical.toLowerCase()) : false)
-      : null;
+    const installed = installedSet ? installedSet.has(key) : null;
 
     if (winMatch && installed === false && !missingWindowsFonts.includes(trimmed)) {
       missingWindowsFonts.push(trimmed);
@@ -1052,10 +1057,7 @@ export function parseDocxArchive(
     protectedFeatures,
     hasTrackChanges: ctx.protectedCounts.trackChanges > 0,
     hasMacros,
-    summary:
-      missingWindowsFonts.length > 0
-        ? `原文件所有样式与微软组件已锁定保护；检测到 ${missingWindowsFonts.length} 款 Windows 字体在当前 Mac 未安装，预览时已回退显示，保存不会改动原文档字体定义。`
-        : '原文件样式、页眉页脚、公式与微软私有结构已全面锁定保护，保存后发给 Windows 微软 Word 零结构破坏。',
+    summary: '未编辑的样式、页眉页脚和公式等组件会原样保留。',
   };
 
   // Parse native Word comments (word/comments.xml + word/commentsExtended.xml for replies & resolved status)

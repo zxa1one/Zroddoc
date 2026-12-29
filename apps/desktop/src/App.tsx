@@ -132,11 +132,39 @@ export default function App() {
     }
   }, []);
 
+  const refreshFonts = useCallback(async (notify = false) => {
+    try {
+      const result = await window.intactApi.refreshFonts();
+      setInstalledFonts(result.installedFonts);
+      if (result.workspace) setWorkspace(result.workspace);
+      if (notify) showToast('已重新检测本机字体');
+    } catch {
+      showToast('无法读取本机字体，请稍后重新检测', true);
+    }
+  }, [showToast]);
+
+  const importFonts = useCallback(async () => {
+    try {
+      if (commitDraftRef.current) await commitDraftRef.current();
+      if (await window.intactApi.importFonts()) {
+        showToast('请在字体册中确认安装，返回后将自动检测');
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), true);
+    }
+  }, [showToast]);
+
+  useEffect(() => {
+    const scan = () => void refreshFonts();
+    scan();
+    window.addEventListener('focus', scan);
+    return () => window.removeEventListener('focus', scan);
+  }, [refreshFonts]);
+
   useEffect(() => {
     void refreshRecents();
     void window.intactApi.getSystemInfo().then((info) => {
       if (info?.username) setAuthor(info.username);
-      if (info?.installedFonts) setInstalledFonts(info.installedFonts);
     });
     void window.intactApi.getWorkspace().then((ws) => {
       if (ws) setWorkspace(ws);
@@ -1011,6 +1039,9 @@ export default function App() {
 
           {showRight && !readingMode && (
             <InspectorPanel
+              onImportFonts={() => void importFonts()}
+              onRefreshFonts={() => void refreshFonts(true)}
+              fontsReady={installedFonts.length > 0}
               document={session.document}
               changes={session.changes}
               activeParagraphId={syncedActiveSelection?.paragraph.id ?? null}
