@@ -144,6 +144,19 @@ export interface DocxComment {
   date?: string;
   text: string;
   targetParagraphId?: string;
+  paraId?: string;
+  parentId?: string;
+  resolved?: boolean;
+}
+
+export interface RevisionItem {
+  id: string;
+  type: 'ins' | 'del';
+  author?: string;
+  date?: string;
+  text: string;
+  targetParagraphId: string;
+  partPath: string;
 }
 
 export type DocBlock = ParagraphBlock | TableBlock;
@@ -254,6 +267,7 @@ export interface DocxDocumentModel {
   references: ReferenceTargetItem[];
   hasToc: boolean;
   comments: DocxComment[];
+  revisions: RevisionItem[];
   footnotes: Record<string, string>;
   media: Record<string, MediaAsset>;
   compatibility: CompatibilityReport;
@@ -591,6 +605,23 @@ export type EditOperation =
     }
   | {
       type: 'rejectAllTrackChanges';
+    }
+  | {
+      type: 'resolveSingleTrackChange';
+      revisionId: string;
+      partPath: string;
+      action: 'accept' | 'reject';
+    }
+  | {
+      type: 'replyToComment';
+      parentCommentId: string;
+      text: string;
+      author?: string;
+    }
+  | {
+      type: 'setCommentResolved';
+      commentId: string;
+      resolved: boolean;
     }
   | {
       type: 'replaceAll';

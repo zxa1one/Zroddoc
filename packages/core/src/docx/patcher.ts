@@ -3309,3 +3309,52 @@ export function patchParagraphNumPr(
   assertValidXml(nextXml);
   return { xml: nextXml, changed: true };
 }
+
+/**
+ * Surgically accepts or rejects a single tracked revision (<w:ins> or <w:del>)
+ * identified by `revisionId`, leaving every other revision untouched.
+ */
+export function patchResolveSingleTrackChange(
+  xml: string,
+  revisionId: string,
+  action: 'accept' | 'reject',
+): { xml: string; changed: boolean } {
+  const parsed = parseXml(xml);
+  if (!parsed.root) return { xml, changed: false };
+  const matches = collectDescendants(
+    parsed.root,
+    (n) => (n.name === 'w:ins' || n.name === 'w:del') && getAttr(n, 'id') === revisionId,
+  );
+  if (matches.length === 0) return { xml, changed: false };
+
+  // Filter out any nested match inside an already-matched outer revision
+  const topMatches = matches.filter(
+    (m) => !matches.some((other) => other !== m && other.start <= m.start && other.end >= m.end),
+  );
+
+  const patches: XmlPatch[] = [];
+  for (const el of topMatches) {
+    const inner = el.selfClosing ? '' : xml.slice(el.openTagEnd, el.closeTagStart);
+    if (el.name === 'w:ins') {
+      patches.push({
+        start: el.start,
+        end: el.end,
+        replacement: action === 'accept' ? inner : '',
+      });
+    } else {
+      // w:del
+      const restored = inner
+        .replace(/<w:delText(\s[^>]*)?>/g, '<w:t$1>')
+        .replace(/<\/w:delText>/g, '</w:t>');
+      patches.push({
+        start: el.start,
+        end: el.end,
+        replacement: action === 'accept' ? '' : restored,
+      });
+    }
+  }
+
+  const nextXml = applyXmlPatches(xml, patches);
+  assertValidXml(nextXml);
+  return { xml: nextXml, changed: nextXml !== xml };
+}

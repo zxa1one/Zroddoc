@@ -1,18 +1,25 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  Check,
+  CheckCheck,
   CheckCircle2,
   ExternalLink,
+  FileEdit,
   FolderSearch,
   GitCompare,
   MessageSquare,
+  Reply,
   RotateCcw,
   Send,
   ShieldCheck,
   Trash2,
+  X,
+  XCircle,
 } from 'lucide-react';
 import type {
   ChangeRecord,
+  DocxComment,
   DocxDocumentModel,
   SaveVerificationReport,
 } from '@intact-office/core';
@@ -27,7 +34,11 @@ interface InspectorPanelProps {
   hasOnlyOffice: boolean;
   onJumpToBlock: (blockId: string) => void;
   onAddComment: (targetId: string, text: string) => Promise<void>;
+  onReplyComment: (parentCommentId: string, text: string) => Promise<void>;
+  onToggleCommentResolved: (commentId: string, resolved: boolean) => Promise<void>;
   onDeleteComment: (commentId: string) => Promise<void>;
+  onResolveRevision: (revisionId: string, partPath: string, action: 'accept' | 'reject') => Promise<void>;
+  onResolveAllRevisions: (action: 'accept' | 'reject') => Promise<void>;
   onResetAll: () => void;
   onRevealInFinder: () => void;
   onOpenInOnlyOffice: () => void;
@@ -43,14 +54,37 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   hasOnlyOffice,
   onJumpToBlock,
   onAddComment,
+  onReplyComment,
+  onToggleCommentResolved,
   onDeleteComment,
+  onResolveRevision,
+  onResolveAllRevisions,
   onResetAll,
   onRevealInFinder,
   onOpenInOnlyOffice,
 }) => {
-  const [tab, setTab] = useState<'compat' | 'comments' | 'changes'>('compat');
+  const [tab, setTab] = useState<'compat' | 'comments' | 'revisions' | 'changes'>('compat');
   const [commentDraft, setCommentDraft] = useState('');
-  const { compatibility, comments } = document;
+  const [replyingToId, setReplyingToId] = useState<string | null>(null);
+  const [replyDraft, setReplyDraft] = useState('');
+  const { compatibility, comments, revisions } = document;
+
+  // Group top-level comments and their threaded replies
+  const commentThreads = useMemo(() => {
+    const byId = new Map(comments.map((c) => [c.id, c]));
+    const repliesByParent = new Map<string, DocxComment[]>();
+    const roots: DocxComment[] = [];
+    for (const c of comments) {
+      if (c.parentId && byId.has(c.parentId)) {
+        const list = repliesByParent.get(c.parentId) ?? [];
+        list.push(c);
+        repliesByParent.set(c.parentId, list);
+      } else {
+        roots.push(c);
+      }
+    }
+    return roots.map((root) => ({ root, replies: repliesByParent.get(root.id) ?? [] }));
+  }, [comments]);
 
   const submitComment = async () => {
     const clean = commentDraft.trim();
@@ -59,29 +93,48 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
     setCommentDraft('');
   };
 
+  const submitReply = async (parentId: string) => {
+    const clean = replyDraft.trim();
+    if (!clean) return;
+    await onReplyComment(parentId, clean);
+    setReplyDraft('');
+    setReplyingToId(null);
+  };
+
   return (
     <aside className="sidebar-right">
       <div className="inspector-tabs">
         <button
           className={`inspector-tab ${tab === 'compat' ? 'active' : ''}`}
           onClick={() => setTab('compat')}
+          title="无损保护组件与 Windows 字体体检"
         >
-          <ShieldCheck size={13} />
+          <ShieldCheck size={12} />
           <span>体检</span>
         </button>
         <button
           className={`inspector-tab ${tab === 'comments' ? 'active' : ''}`}
           onClick={() => setTab('comments')}
+          title="Word 原生批注与楼中楼回复"
         >
-          <MessageSquare size={13} />
-          <span>批注 ({comments.length})</span>
+          <MessageSquare size={12} />
+          <span>批注{comments.length > 0 ? `(${comments.length})` : ''}</span>
+        </button>
+        <button
+          className={`inspector-tab ${tab === 'revisions' ? 'active' : ''}`}
+          onClick={() => setTab('revisions')}
+          title="逐条接受或拒绝 Word 修订红线"
+        >
+          <FileEdit size={12} />
+          <span>审阅{revisions.length > 0 ? `(${revisions.length})` : ''}</span>
         </button>
         <button
           className={`inspector-tab ${tab === 'changes' ? 'active' : ''}`}
           onClick={() => setTab('changes')}
+          title="本次未保存改动的 XML 级 Diff"
         >
-          <GitCompare size={13} />
-          <span>Diff ({changes.length})</span>
+          <GitCompare size={12} />
+          <span>Diff{changes.length > 0 ? `(${changes.length})` : ''}</span>
         </button>
       </div>
 
@@ -234,39 +287,209 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               )}
             </div>
 
-            {comments.length === 0 ? (
+            {commentThreads.length === 0 ? (
               <div className="card" style={{ fontSize: 12, color: '#6b7280', lineHeight: 1.6 }}>
-                当前文档没有 Word 批注。收到别人发来的带批注文档时，所有批注会在这里完整展示，点击可定位原文。
+                当前文档没有 Word 批注。收到别人发来的带批注文档时，所有批注和楼中楼回复都会在这里完整展示。
               </div>
             ) : (
-              comments.map((c) => (
+              commentThreads.map(({ root: c, replies }) => (
                 <div
                   key={c.id}
-                  className="change-card"
+                  className={`change-card ${c.resolved ? 'comment-resolved' : ''}`}
                   onClick={() => {
                     if (c.targetParagraphId) onJumpToBlock(c.targetParagraphId);
                   }}
                 >
                   <div className="change-meta">
-                    <span>
-                      💬 {c.author} <span style={{ color: '#9ca3af', fontWeight: 400 }}>#{c.id}</span>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                      <span>💬 {c.author}</span>
+                      <span style={{ color: '#9ca3af', fontWeight: 400 }}>#{c.id}</span>
+                      {c.resolved && <span className="pill-ok">已解决</span>}
                     </span>
-                    <button
-                      className="small-btn"
-                      style={{ height: 22, padding: '0 5px', border: 'none' }}
-                      title="删除此批注"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        void onDeleteComment(c.id);
-                      }}
-                    >
-                      <Trash2 size={12} color="#9ca3af" />
-                    </button>
+                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+                      <button
+                        className="small-btn"
+                        style={{ height: 22, padding: '0 5px', border: 'none' }}
+                        title="回复此批注（写入 Word 楼中楼回复）"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setReplyingToId((cur) => (cur === c.id ? null : c.id));
+                          setReplyDraft('');
+                        }}
+                      >
+                        <Reply size={12} color="#2563eb" />
+                      </button>
+                      <button
+                        className="small-btn"
+                        style={{ height: 22, padding: '0 5px', border: 'none' }}
+                        title={c.resolved ? '重新打开此批注' : '标记为已解决'}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void onToggleCommentResolved(c.id, !c.resolved);
+                        }}
+                      >
+                        <CheckCircle2 size={12} color={c.resolved ? '#16a34a' : '#64748b'} />
+                      </button>
+                      <button
+                        className="small-btn"
+                        style={{ height: 22, padding: '0 5px', border: 'none' }}
+                        title="删除此批注"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void onDeleteComment(c.id);
+                        }}
+                      >
+                        <Trash2 size={12} color="#9ca3af" />
+                      </button>
+                    </div>
                   </div>
                   <div style={{ fontSize: 12.5, color: '#1f2937', lineHeight: 1.55 }}>{c.text}</div>
                   {c.date && (
                     <div style={{ fontSize: 10.5, color: '#9ca3af', marginTop: 4 }}>
                       {c.date.replace('T', ' ').replace('Z', '')}
+                    </div>
+                  )}
+
+                  {replies.length > 0 && (
+                    <div className="comment-replies">
+                      {replies.map((r) => (
+                        <div key={r.id} className="comment-reply-item">
+                          <div className="change-meta" style={{ marginBottom: 2 }}>
+                            <span style={{ fontSize: 11.5 }}>↳ {r.author}</span>
+                            <button
+                              className="small-btn"
+                              style={{ height: 18, padding: '0 4px', border: 'none' }}
+                              title="删除此回复"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void onDeleteComment(r.id);
+                              }}
+                            >
+                              <Trash2 size={11} color="#9ca3af" />
+                            </button>
+                          </div>
+                          <div style={{ fontSize: 12, color: '#334155', lineHeight: 1.5 }}>{r.text}</div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {replyingToId === c.id && (
+                    <div
+                      className="comment-reply-box"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <input
+                        className="font-search-input"
+                        placeholder={`以「${author}」身份回复…`}
+                        value={replyDraft}
+                        onChange={(e) => setReplyDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            void submitReply(c.id);
+                          } else if (e.key === 'Escape') {
+                            setReplyingToId(null);
+                          }
+                        }}
+                      />
+                      <button
+                        className="small-btn"
+                        disabled={!replyDraft.trim()}
+                        style={{
+                          background: replyDraft.trim() ? '#2563eb' : undefined,
+                          color: replyDraft.trim() ? '#ffffff' : undefined,
+                          borderColor: replyDraft.trim() ? '#2563eb' : undefined,
+                        }}
+                        onClick={() => void submitReply(c.id)}
+                      >
+                        回复
+                      </button>
+                    </div>
+                  )}
+                </div>
+              ))
+            )}
+          </>
+        )}
+
+        {tab === 'revisions' && (
+          <>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+              <span style={{ fontSize: 12, color: '#6b7280' }}>
+                {revisions.length > 0 ? `待审阅修订共 ${revisions.length} 条` : '当前无修订红线'}
+              </span>
+              {revisions.length > 0 && (
+                <div style={{ display: 'flex', gap: 4 }}>
+                  <button
+                    className="small-btn"
+                    title="接受全部修订"
+                    onClick={() => void onResolveAllRevisions('accept')}
+                  >
+                    <CheckCheck size={12} color="#059669" />
+                    <span>全接</span>
+                  </button>
+                  <button
+                    className="small-btn"
+                    title="拒绝全部修订"
+                    onClick={() => void onResolveAllRevisions('reject')}
+                  >
+                    <XCircle size={12} color="#dc2626" />
+                    <span>全拒</span>
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {revisions.length === 0 ? (
+              <div className="card" style={{ fontSize: 12, color: '#6b7280', lineHeight: 1.6 }}>
+                当前文档中没有待处理的 Word 修订标记。开启顶部「修订模式」进行改稿，或打开他人带红线修订的 `.docx` 后，可在此逐条定位并选择接受或拒绝。
+              </div>
+            ) : (
+              revisions.map((rev) => (
+                <div
+                  key={`${rev.partPath}-${rev.id}-${rev.type}`}
+                  className="change-card"
+                  onClick={() => onJumpToBlock(rev.targetParagraphId)}
+                >
+                  <div className="change-meta">
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                      <span className={rev.type === 'ins' ? 'pill-ok' : 'pill-warn'}>
+                        {rev.type === 'ins' ? '新增' : '删除'}
+                      </span>
+                      <span>{rev.author || '审阅者'}</span>
+                    </span>
+                    <div style={{ display: 'inline-flex', gap: 4 }}>
+                      <button
+                        className="small-btn rev-accept-btn"
+                        title="接受此条修订"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void onResolveRevision(rev.id, rev.partPath, 'accept');
+                        }}
+                      >
+                        <Check size={12} />
+                        <span>接受</span>
+                      </button>
+                      <button
+                        className="small-btn rev-reject-btn"
+                        title="拒绝此条修订"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void onResolveRevision(rev.id, rev.partPath, 'reject');
+                        }}
+                      >
+                        <X size={12} />
+                        <span>拒绝</span>
+                      </button>
+                    </div>
+                  </div>
+                  <div className={rev.type === 'ins' ? 'diff-after' : 'diff-before'}>
+                    {rev.text || '（格式或空白修订）'}
+                  </div>
+                  {rev.date && (
+                    <div style={{ fontSize: 10.5, color: '#9ca3af', marginTop: 4 }}>
+                      {rev.date.replace('T', ' ').replace('Z', '')}
                     </div>
                   )}
                 </div>

@@ -15,6 +15,7 @@ import {
   getAttr,
   parseXml,
   validateXmlWellFormed,
+  type XmlPatch,
 } from '../xml/surgicalXml.js';
 import {
   encodeUtf8,
@@ -58,6 +59,7 @@ import {
   patchResizeImage,
   patchResizeTableColumns,
   patchResolveAllTrackChanges,
+  patchResolveSingleTrackChange,
   patchSetImageWrapMode,
   patchSetTableCellShading,
   patchSetTableCellVerticalAlign,
@@ -295,14 +297,114 @@ export class IntactDocxSession {
     return newId;
   }
 
-  private appendWordComment(text: string, author: string): string {
+  private generateParaId(seed: number): string {
+    const val = ((seed * 2654435761) >>> 0) || 1;
+    return val.toString(16).toUpperCase().padStart(8, '0').slice(0, 8);
+  }
+
+  private ensureCommentParaId(commentId: string): { paraId: string; commentsXml: string } {
+    const commentsPath = 'word/comments.xml';
+    let commentsXml = this.getCurrentXml(commentsPath);
+    if (!commentsXml) throw new Error('word/comments.xml 不存在');
+    const parsed = parseXml(commentsXml);
+    if (!parsed.root) throw new Error('Invalid word/comments.xml');
+
+    const cEl = findChildren(parsed.root, 'w:comment').find((c) => getAttr(c, 'id') === commentId);
+    if (!cEl) throw new Error(`找不到批注 #${commentId}`);
+    const paras = findChildren(cEl, 'w:p');
+    const targetP = paras[paras.length - 1];
+    const existingParaId = targetP ? getAttr(targetP, 'paraId') : undefined;
+    if (existingParaId) return { paraId: existingParaId, commentsXml };
+
+    const paraId = this.generateParaId(Number.parseInt(commentId, 10) + this.changeSeq + 9100);
+    const patches: XmlPatch[] = [];
+    if (!parsed.root.attrs['xmlns:w14']) {
+      const insertNsPos = parsed.root.openTagEnd - (parsed.root.selfClosing ? 2 : 1);
+      patches.push({
+        start: insertNsPos,
+        end: insertNsPos,
+        replacement: ' xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"',
+      });
+    }
+    if (targetP) {
+      const pos = targetP.openTagEnd - (targetP.selfClosing ? 2 : 1);
+      patches.push({ start: pos, end: pos, replacement: ` w14:paraId="${paraId}"` });
+    } else {
+      patches.push({
+        start: cEl.closeTagStart,
+        end: cEl.closeTagStart,
+        replacement: `<w:p w14:paraId="${paraId}"/>`,
+      });
+    }
+    commentsXml = applyXmlPatches(commentsXml, patches);
+    this.xmlOverrides.set(commentsPath, commentsXml);
+    return { paraId, commentsXml };
+  }
+
+  private upsertCommentExtended(paraId: string, opts: { parentParaId?: string; done?: boolean }): void {
+    const exPath = 'word/commentsExtended.xml';
+    let exXml = this.getCurrentXml(exPath);
+    if (!exXml) {
+      exXml =
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+        `<w15:commentsEx xmlns:w15="http://schemas.microsoft.com/office/word/2012/wordml"></w15:commentsEx>`;
+      this.ensureContentTypeOverride(
+        '/word/commentsExtended.xml',
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.commentsExtended+xml',
+      );
+      this.ensureDocumentRelationship(
+        'http://schemas.microsoft.com/office/2011/relationships/commentsExtended',
+        'commentsExtended.xml',
+      );
+    }
+
+    const parsed = parseXml(exXml);
+    if (!parsed.root) throw new Error('Invalid word/commentsExtended.xml');
+    const existing = findChildren(parsed.root, 'w15:commentEx').find((e) => getAttr(e, 'paraId') === paraId);
+
+    const parentAttr =
+      opts.parentParaId !== undefined
+        ? opts.parentParaId
+        : existing
+          ? getAttr(existing, 'paraIdParent')
+          : undefined;
+    const doneVal =
+      opts.done !== undefined
+        ? opts.done
+          ? '1'
+          : '0'
+        : existing
+          ? (getAttr(existing, 'done') ?? '0')
+          : '0';
+
+    const tag =
+      `<w15:commentEx w15:paraId="${escapeXmlAttr(paraId)}"` +
+      (parentAttr ? ` w15:paraIdParent="${escapeXmlAttr(parentAttr)}"` : '') +
+      ` w15:done="${doneVal}"/>`;
+
+    let nextEx: string;
+    if (existing) {
+      nextEx = applyXmlPatches(exXml, [{ start: existing.start, end: existing.end, replacement: tag }]);
+    } else if (parsed.root.selfClosing) {
+      nextEx = exXml.replace(/\/>$/, `>${tag}</w15:commentsEx>`);
+    } else {
+      nextEx = applyXmlPatches(exXml, [
+        { start: parsed.root.closeTagStart, end: parsed.root.closeTagStart, replacement: tag },
+      ]);
+    }
+    this.xmlOverrides.set(exPath, nextEx);
+  }
+
+  private appendWordComment(text: string, author: string, parentParaId?: string): { commentId: string; paraId: string } {
     const commentsPath = 'word/comments.xml';
     let commentsXml = this.getCurrentXml(commentsPath);
     const dateIso = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
     let nextId = 1;
 
     if (!commentsXml) {
-      commentsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"></w:comments>`;
+      commentsXml =
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+        `<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"></w:comments>`;
       this.ensureContentTypeOverride(
         '/word/comments.xml',
         'application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml',
@@ -324,17 +426,33 @@ export class IntactDocxSession {
     const parsed = parseXml(commentsXml);
     if (!parsed.root) throw new Error('Invalid word/comments.xml');
     const commentId = String(nextId);
+    const paraId = this.generateParaId(nextId + this.changeSeq + 4200);
+    const patches: XmlPatch[] = [];
+    if (!parsed.root.attrs['xmlns:w14']) {
+      const nsPos = parsed.root.openTagEnd - (parsed.root.selfClosing ? 2 : 1);
+      patches.push({
+        start: nsPos,
+        end: nsPos,
+        replacement: ' xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"',
+      });
+    }
     const commentNode =
       `<w:comment w:id="${commentId}" w:author="${escapeXmlAttr(author)}" w:date="${escapeXmlAttr(dateIso)}">` +
-      `<w:p><w:r>${buildTextTag('w:t', text)}</w:r></w:p></w:comment>`;
+      `<w:p w14:paraId="${paraId}"><w:r>${buildTextTag('w:t', text)}</w:r></w:p></w:comment>`;
 
-    const nextCommentsXml = parsed.root.selfClosing
-      ? commentsXml.replace(/\/>$/, `>${commentNode}</w:comments>`)
-      : applyXmlPatches(commentsXml, [
-          { start: parsed.root.closeTagStart, end: parsed.root.closeTagStart, replacement: commentNode },
-        ]);
+    let nextCommentsXml: string;
+    if (parsed.root.selfClosing) {
+      const withNs = patches.length ? applyXmlPatches(commentsXml, patches) : commentsXml;
+      nextCommentsXml = withNs.replace(/\/>$/, `>${commentNode}</w:comments>`);
+    } else {
+      patches.push({ start: parsed.root.closeTagStart, end: parsed.root.closeTagStart, replacement: commentNode });
+      nextCommentsXml = applyXmlPatches(commentsXml, patches);
+    }
     this.xmlOverrides.set(commentsPath, nextCommentsXml);
-    return commentId;
+    if (parentParaId) {
+      this.upsertCommentExtended(paraId, { parentParaId, done: false });
+    }
+    return { commentId, paraId };
   }
 
   /**
@@ -1189,6 +1307,77 @@ export class IntactDocxSession {
       return { changed: true, change: record };
     }
 
+    if (op.type === 'resolveSingleTrackChange') {
+      const curXml = this.getCurrentXml(op.partPath);
+      if (!curXml) return { changed: false };
+      const res = patchResolveSingleTrackChange(curXml, op.revisionId, op.action);
+      if (!res.changed) return { changed: false };
+      this.pushUndoSnapshot();
+      this.xmlOverrides.set(op.partPath, res.xml);
+      const record: ChangeRecord = {
+        id: `chg-${this.changeSeq++}`,
+        targetId: 'document:revisions',
+        targetLabel: `修订 #${op.revisionId}`,
+        kind: op.type,
+        before: '待审阅修订',
+        after: op.action === 'accept' ? '已接受此条修订' : '已拒绝此条修订',
+        timestamp: new Date().toISOString(),
+      };
+      this.changes.push(record);
+      this.cachedDoc = null;
+      return { changed: true, change: record };
+    }
+
+    if (op.type === 'replyToComment') {
+      const cleanText = op.text.trim();
+      if (!cleanText) return { changed: false };
+      const previous = this.snapshot();
+      const { paraId: parentParaId } = this.ensureCommentParaId(op.parentCommentId);
+      const author = op.author?.trim() || this.defaultAuthor;
+      const { commentId: replyId } = this.appendWordComment(cleanText, author, parentParaId);
+
+      const docBefore = this.getDocument();
+      const parentComment = docBefore.comments.find((c) => c.id === op.parentCommentId);
+      if (parentComment?.targetParagraphId) {
+        const target = resolveTargetElement(parentComment.targetParagraphId, this.getCurrentXml);
+        const anchored = patchAttachCommentToParagraph(target.xml, target.element, replyId);
+        this.xmlOverrides.set(target.partPath, anchored.xml);
+      }
+
+      this.pushUndoSnapshot(previous);
+      const record: ChangeRecord = {
+        id: `chg-${this.changeSeq++}`,
+        targetId: parentComment?.targetParagraphId ?? 'document:comments',
+        targetLabel: `批注 #${op.parentCommentId} 回复`,
+        kind: op.type,
+        before: '',
+        after: `${author}: ${cleanText.slice(0, 60)}`,
+        timestamp: new Date().toISOString(),
+      };
+      this.changes.push(record);
+      this.cachedDoc = null;
+      return { changed: true, change: record };
+    }
+
+    if (op.type === 'setCommentResolved') {
+      const previous = this.snapshot();
+      const { paraId } = this.ensureCommentParaId(op.commentId);
+      this.upsertCommentExtended(paraId, { done: op.resolved });
+      this.pushUndoSnapshot(previous);
+      const record: ChangeRecord = {
+        id: `chg-${this.changeSeq++}`,
+        targetId: 'document:comments',
+        targetLabel: `批注 #${op.commentId}`,
+        kind: op.type,
+        before: op.resolved ? '未解决' : '已解决',
+        after: op.resolved ? '已标记解决' : '重新打开',
+        timestamp: new Date().toISOString(),
+      };
+      this.changes.push(record);
+      this.cachedDoc = null;
+      return { changed: true, change: record };
+    }
+
     if (op.type === 'acceptAllTrackChanges' || op.type === 'rejectAllTrackChanges') {
       const mode = op.type === 'acceptAllTrackChanges' ? 'accept' : 'reject';
       const candidateParts = this.archive.originalOrder.filter(
@@ -1591,7 +1780,7 @@ export class IntactDocxSession {
       const target = resolveTargetElement(op.targetId, this.getCurrentXml);
       this.pushUndoSnapshot();
       const author = op.author?.trim() || this.defaultAuthor;
-      const commentId = this.appendWordComment(commentText, author);
+      const { commentId } = this.appendWordComment(commentText, author);
       const res = patchAttachCommentToParagraph(target.xml, target.element, commentId);
       this.xmlOverrides.set(target.partPath, res.xml);
       const record: ChangeRecord = {

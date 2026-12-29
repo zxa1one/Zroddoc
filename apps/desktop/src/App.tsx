@@ -852,6 +852,40 @@ export default function App() {
     [handleFormatBarOp, showToast],
   );
 
+  const handleReplyComment = useCallback(
+    async (parentCommentId: string, text: string) => {
+      await handleFormatBarOp({ type: 'replyToComment', parentCommentId, text, author });
+      showToast('已写入 Word 楼中楼批注回复');
+    },
+    [author, handleFormatBarOp, showToast],
+  );
+
+  const handleToggleCommentResolved = useCallback(
+    async (commentId: string, resolved: boolean) => {
+      await handleFormatBarOp({ type: 'setCommentResolved', commentId, resolved });
+      showToast(resolved ? '已将批注标记为已解决' : '已重新打开批注');
+    },
+    [handleFormatBarOp, showToast],
+  );
+
+  const handleResolveRevision = useCallback(
+    async (revisionId: string, partPath: string, action: 'accept' | 'reject') => {
+      await handleFormatBarOp({ type: 'resolveSingleTrackChange', revisionId, partPath, action });
+      showToast(action === 'accept' ? '已接受该条修订' : '已拒绝该条修订');
+    },
+    [handleFormatBarOp, showToast],
+  );
+
+  const handleResolveAllRevisions = useCallback(
+    async (action: 'accept' | 'reject') => {
+      await handleFormatBarOp({
+        type: action === 'accept' ? 'acceptAllTrackChanges' : 'rejectAllTrackChanges',
+      });
+      showToast(action === 'accept' ? '已接受全部修订' : '已拒绝全部修订');
+    },
+    [handleFormatBarOp, showToast],
+  );
+
   return (
     <div
       className={`app-shell ${readingMode ? 'reading-mode' : ''}`}
@@ -1012,7 +1046,11 @@ export default function App() {
               hasOnlyOffice={session.hasOnlyOffice}
               onJumpToBlock={handleJumpToBlock}
               onAddComment={handleAddComment}
+              onReplyComment={handleReplyComment}
+              onToggleCommentResolved={handleToggleCommentResolved}
               onDeleteComment={handleDeleteComment}
+              onResolveRevision={handleResolveRevision}
+              onResolveAllRevisions={handleResolveAllRevisions}
               onResetAll={() => void handleResetAll()}
               onRevealInFinder={() => void window.intactApi.revealInFinder()}
               onOpenInOnlyOffice={() => void window.intactApi.openInOnlyOffice()}

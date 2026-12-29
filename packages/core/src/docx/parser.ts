@@ -12,6 +12,7 @@ import type {
   ParagraphSegment,
   ProtectedFeatureItem,
   ReferenceTargetItem,
+  RevisionItem,
   RunFormat,
   SectionLayoutInfo,
   TableBlock,
@@ -112,6 +113,7 @@ interface ParseContext {
   media: Record<string, MediaAsset>;
   footnotes: Record<string, string>;
   commentTargets: Map<string, string>;
+  revisions: RevisionItem[];
   protectedCounts: {
     equations: number;
     fields: number;
@@ -427,25 +429,59 @@ export function parseParagraphElement(
         walkInline(child, trackChange, href ?? '#');
       } else if (child.name === 'w:ins') {
         ctx.protectedCounts.trackChanges++;
+        const revId = getAttr(child, 'id');
+        const revAuthor = getAttr(child, 'author');
+        const revDate = getAttr(child, 'date');
+        if (revId) {
+          const revText = collectDescendants(child, (n) => n.name === 'w:t')
+            .map((t) => t.directText)
+            .join('');
+          ctx.revisions.push({
+            id: revId,
+            type: 'ins',
+            author: revAuthor,
+            date: revDate,
+            text: revText,
+            targetParagraphId: id,
+            partPath,
+          });
+        }
         walkInline(
           child,
           {
             type: 'ins',
-            id: getAttr(child, 'id'),
-            author: getAttr(child, 'author'),
-            date: getAttr(child, 'date'),
+            id: revId,
+            author: revAuthor,
+            date: revDate,
           },
           hyperlink,
         );
       } else if (child.name === 'w:del') {
         ctx.protectedCounts.trackChanges++;
+        const revId = getAttr(child, 'id');
+        const revAuthor = getAttr(child, 'author');
+        const revDate = getAttr(child, 'date');
+        if (revId) {
+          const revText = collectDescendants(child, (n) => n.name === 'w:delText' || n.name === 'w:t')
+            .map((t) => t.directText)
+            .join('');
+          ctx.revisions.push({
+            id: revId,
+            type: 'del',
+            author: revAuthor,
+            date: revDate,
+            text: revText,
+            targetParagraphId: id,
+            partPath,
+          });
+        }
         walkInline(
           child,
           {
             type: 'del',
-            id: getAttr(child, 'id'),
-            author: getAttr(child, 'author'),
-            date: getAttr(child, 'date'),
+            id: revId,
+            author: revAuthor,
+            date: revDate,
           },
           hyperlink,
         );
@@ -786,6 +822,7 @@ export function parseDocxArchive(
     media: {},
     footnotes,
     commentTargets: new Map(),
+    revisions: [],
     protectedCounts: {
       equations: 0,
       fields: 0,
@@ -1021,12 +1058,32 @@ export function parseDocxArchive(
         : '原文件样式、页眉页脚、公式与微软私有结构已全面锁定保护，保存后发给 Windows 微软 Word 零结构破坏。',
   };
 
-  // Parse native Word comments (word/comments.xml)
+  // Parse native Word comments (word/comments.xml + word/commentsExtended.xml for replies & resolved status)
   const comments: DocxComment[] = [];
   const commentsXml = getPartXml(archive, 'word/comments.xml', options.xmlOverrides);
+  const commentsExXml = getPartXml(archive, 'word/commentsExtended.xml', options.xmlOverrides);
+  const exByParaId = new Map<string, { parentParaId?: string; done: boolean }>();
+  if (commentsExXml) {
+    const parsedEx = parseXml(commentsExXml);
+    if (parsedEx.root) {
+      for (const ex of findChildren(parsedEx.root, 'w15:commentEx')) {
+        const paraId = getAttr(ex, 'paraId');
+        if (!paraId) continue;
+        const parentParaId = getAttr(ex, 'paraIdParent');
+        const doneRaw = getAttr(ex, 'done');
+        exByParaId.set(paraId, {
+          parentParaId,
+          done: doneRaw === '1' || doneRaw?.toLowerCase() === 'true',
+        });
+      }
+    }
+  }
+
   if (commentsXml) {
     const parsedComments = parseXml(commentsXml);
     if (parsedComments.root) {
+      const idByParaId = new Map<string, string>();
+      const rawList: Array<{ comment: DocxComment; paraId?: string }> = [];
       for (const cEl of findChildren(parsedComments.root, 'w:comment')) {
         const id = getAttr(cEl, 'id');
         if (!id) continue;
@@ -1036,13 +1093,31 @@ export function parseDocxArchive(
           .map((t) => t.directText)
           .join('')
           .trim();
-        comments.push({
-          id,
-          author,
-          date,
-          text,
-          targetParagraphId: ctx.commentTargets.get(id),
+        const cParas = findChildren(cEl, 'w:p');
+        const lastP = cParas[cParas.length - 1];
+        const paraId = lastP ? getAttr(lastP, 'paraId') : undefined;
+        if (paraId) idByParaId.set(paraId, id);
+        rawList.push({
+          paraId,
+          comment: {
+            id,
+            author,
+            date,
+            text,
+            targetParagraphId: ctx.commentTargets.get(id),
+            paraId,
+          },
         });
+      }
+      for (const item of rawList) {
+        if (item.paraId && exByParaId.has(item.paraId)) {
+          const ex = exByParaId.get(item.paraId)!;
+          if (ex.parentParaId && idByParaId.has(ex.parentParaId)) {
+            item.comment.parentId = idByParaId.get(ex.parentParaId);
+          }
+          if (ex.done) item.comment.resolved = true;
+        }
+        comments.push(item.comment);
       }
     }
   }
@@ -1059,6 +1134,7 @@ export function parseDocxArchive(
     references,
     hasToc,
     comments,
+    revisions: ctx.revisions,
     footnotes,
     media: ctx.media,
     compatibility,
