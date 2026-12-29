@@ -67,6 +67,7 @@ export interface ActiveSelectionContext {
 
 interface FormatBarProps {
   active: ActiveSelectionContext | null;
+  multiSelectionIds?: string[];
   pageSetup: PageSetup;
   showRuler: boolean;
   formatPainter: FormatPainterPayload | null;
@@ -315,6 +316,7 @@ function detectPaperSizeLabel(pageSetup: PageSetup): string {
 
 export const FormatBar: React.FC<FormatBarProps> = ({
   active,
+  multiSelectionIds = [],
   pageSetup,
   showRuler,
   formatPainter,
@@ -431,9 +433,10 @@ export const FormatBar: React.FC<FormatBarProps> = ({
   }, [fontSearch, installedFonts]);
 
   const p = active?.paragraph;
-  const disabled = !p;
+  const hasMulti = multiSelectionIds.length >= 2;
+  const disabled = !p && !hasMulti;
   const hasRange = Boolean(
-    active?.selectionRange && active.selectionRange.end > active.selectionRange.start,
+    !hasMulti && active?.selectionRange && active.selectionRange.end > active.selectionRange.start,
   );
 
   const firstTextFmt = p
@@ -452,6 +455,14 @@ export const FormatBar: React.FC<FormatBarProps> = ({
   const applyCharFmt = (
     format: Extract<EditOperation, { type: 'formatParagraph' }>['format'],
   ) => {
+    if (hasMulti) {
+      void onFormatOp({
+        type: 'formatMultiParagraphs',
+        targetIds: multiSelectionIds,
+        format,
+      });
+      return;
+    }
     if (!p) return;
     void onFormatOp({
       type: 'formatParagraph',
@@ -464,6 +475,14 @@ export const FormatBar: React.FC<FormatBarProps> = ({
   const applyLayout = (
     layout: Extract<EditOperation, { type: 'formatParagraphLayout' }>['layout'],
   ) => {
+    if (hasMulti) {
+      void onFormatOp({
+        type: 'formatMultiParagraphs',
+        targetIds: multiSelectionIds,
+        layout,
+      });
+      return;
+    }
     if (!p) return;
     void onFormatOp({
       type: 'formatParagraphLayout',
@@ -1833,6 +1852,10 @@ export const FormatBar: React.FC<FormatBarProps> = ({
         {formatPainter ? (
           <span className="painter-status">
             <strong>{formatPainter.mode === 'locked' ? '连续格式刷' : '格式刷就绪'}</strong> · 点击段落应用（Esc 取消）
+          </span>
+        ) : hasMulti ? (
+          <span className="painter-status" title="已跨段选中多段，可直接批量改格式、⌘C 复制、⌘X 剪切或按退格键删除">
+            跨段已选 <strong>{multiSelectionIds.length}</strong> 段
           </span>
         ) : p ? (
           hasRange ? (

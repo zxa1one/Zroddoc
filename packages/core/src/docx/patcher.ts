@@ -2702,3 +2702,184 @@ export function patchPasteRichContent(
     insertedSummary: summary,
   };
 }
+
+/**
+ * Splits a single standalone <w:p> XML string into its left and right paragraph XMLs
+ * using our battle-tested `patchSplitParagraph` (preserving all run styles, images,
+ * equations, hyperlinks, bookmarks, and comments).
+ */
+function splitStandaloneParagraphXml(
+  paraXml: string,
+  offset: number,
+): { leftXml: string; rightXml: string } {
+  const wrappedIn = `<w:body>${paraXml}</w:body>`;
+  const parsed = parseXml(wrappedIn);
+  const pEl = parsed.root?.children[0];
+  if (!pEl) throw new Error('Invalid paragraph XML');
+  const slots = collectEditableSlots(pEl, wrappedIn);
+  const clamped = Math.max(0, Math.min(slots.plainText.length, offset));
+  const res = patchSplitParagraph(wrappedIn, pEl, clamped);
+  const parsedOut = parseXml(res.xml);
+  if (!parsedOut.root || parsedOut.root.children.length < 2) {
+    throw new Error('Unexpected split result for standalone paragraph');
+  }
+  const leftEl = parsedOut.root.children[0];
+  const rightEl = parsedOut.root.children[1];
+  return {
+    leftXml: res.xml.slice(leftEl.start, leftEl.end),
+    rightXml: res.xml.slice(rightEl.start, rightEl.end),
+  };
+}
+
+function extractParagraphInnerContent(paraXml: string): string {
+  const parsed = parseXml(paraXml);
+  const el = parsed.root;
+  if (!el || el.selfClosing) return '';
+  const pPr = findChild(el, 'w:pPr');
+  const innerStart = pPr ? pPr.end : el.openTagEnd;
+  return paraXml.slice(innerStart, el.closeTagStart);
+}
+
+function appendContentToParagraph(paraXml: string, extraInnerXml: string): string {
+  if (!extraInnerXml) return paraXml;
+  const parsed = parseXml(paraXml);
+  const el = parsed.root;
+  if (!el) return paraXml;
+  if (el.selfClosing) {
+    return `<${el.name}${el.rawAttrs}>${extraInnerXml}</${el.name}>`;
+  }
+  return paraXml.slice(0, el.closeTagStart) + extraInnerXml + paraXml.slice(el.closeTagStart);
+}
+
+/**
+ * Surgically deletes (or replaces) a selection spanning from `(startEl, startOffset)`
+ * through `(endEl, endOffset)` across multiple body paragraphs in one atomic patch.
+ * Preserves all surviving run styles, images, equations, tables, and <w:sectPr> shells.
+ */
+export function patchDeleteMultiParagraphRange(
+  xml: string,
+  startEl: XmlElement,
+  startOffset: number,
+  endEl: XmlElement,
+  endOffset: number,
+  replacementText?: string,
+): { xml: string; focusOffset: number; deletedParagraphs: number } {
+  if (startEl.start === endEl.start) {
+    const s = Math.max(0, Math.min(startOffset, endOffset));
+    const e = Math.max(startOffset, endOffset);
+    const baseRPrXml = getParagraphDefaultRPrXml(startEl, xml);
+    const replXml = replacementText ? buildRichRunsXml([{ text: replacementText }], baseRPrXml) : '';
+    const nextXml = spliceRunsIntoParagraph(xml, startEl, s, e, replXml);
+    return {
+      xml: nextXml,
+      focusOffset: s + (replacementText?.length ?? 0),
+      deletedParagraphs: 0,
+    };
+  }
+
+  let firstEl = startEl;
+  let firstOff = startOffset;
+  let lastEl = endEl;
+  let lastOff = endOffset;
+  if (firstEl.start > lastEl.start) {
+    [firstEl, lastEl] = [lastEl, firstEl];
+    [firstOff, lastOff] = [lastOff, firstOff];
+  }
+
+  const parsedDoc = parseXml(xml);
+  const bodyEl = parsedDoc.root ? findChild(parsedDoc.root, 'w:body') : undefined;
+  if (!bodyEl) throw new Error('Missing w:body');
+
+  const firstIdx = bodyEl.children.findIndex((c) => c.start === firstEl.start);
+  const lastIdx = bodyEl.children.findIndex((c) => c.start === lastEl.start);
+  if (firstIdx === -1 || lastIdx === -1 || lastIdx <= firstIdx) {
+    throw new Error('仅支持在正文段落之间进行跨段删除');
+  }
+
+  const between = bodyEl.children.slice(firstIdx + 1, lastIdx);
+  const hasSectPr = (el: XmlElement) => {
+    const pPr = findChild(el, 'w:pPr');
+    return Boolean(pPr && findChild(pPr, 'w:sectPr'));
+  };
+
+  const firstHasSectPr = hasSectPr(firstEl);
+  const lastHasSectPr = hasSectPr(lastEl);
+  const hasBarrier =
+    firstHasSectPr || between.some((el) => el.name !== 'w:p' || hasSectPr(el));
+
+  const firstPXml = xml.slice(firstEl.start, firstEl.end);
+  const lastPXml = xml.slice(lastEl.start, lastEl.end);
+  const baseRPrXml = getParagraphDefaultRPrXml(firstEl, xml);
+  const replRunsXml = replacementText
+    ? buildRichRunsXml([{ text: replacementText }], baseRPrXml)
+    : '';
+
+  const { leftXml: rawLeftXml } = splitStandaloneParagraphXml(firstPXml, firstOff);
+  const { rightXml: rawRightXml } = splitStandaloneParagraphXml(lastPXml, lastOff);
+
+  const patches: XmlPatch[] = [];
+  let deletedParagraphs = 0;
+
+  if (!hasBarrier) {
+    const rightInner = extractParagraphInnerContent(rawRightXml);
+    const mergedFirstXml = appendContentToParagraph(rawLeftXml, replRunsXml + rightInner);
+    patches.push({ start: firstEl.start, end: firstEl.end, replacement: mergedFirstXml });
+
+    for (const mid of between) {
+      patches.push({ start: mid.start, end: mid.end, replacement: '' });
+      deletedParagraphs++;
+    }
+
+    if (lastHasSectPr) {
+      const lastPPr = findChild(lastEl, 'w:pPr')!;
+      patches.push({
+        start: lastEl.start,
+        end: lastEl.end,
+        replacement: `<w:p>${xml.slice(lastPPr.start, lastPPr.end)}</w:p>`,
+      });
+    } else {
+      patches.push({ start: lastEl.start, end: lastEl.end, replacement: '' });
+      deletedParagraphs++;
+    }
+  } else {
+    // Preserve any <w:sectPr> on firstEl and any <w:tbl> / <w:sectPr> barriers in between
+    let nextFirstXml = appendContentToParagraph(rawLeftXml, replRunsXml);
+    if (firstHasSectPr) {
+      const firstPPr = findChild(firstEl, 'w:pPr')!;
+      const leftInner = extractParagraphInnerContent(nextFirstXml);
+      nextFirstXml = `<w:p>${xml.slice(firstPPr.start, firstPPr.end)}${leftInner}</w:p>`;
+    }
+    patches.push({ start: firstEl.start, end: firstEl.end, replacement: nextFirstXml });
+
+    for (const mid of between) {
+      if (mid.name !== 'w:p') continue; // Never touch tables or other structural blocks
+      if (hasSectPr(mid)) {
+        const midPPr = findChild(mid, 'w:pPr')!;
+        patches.push({
+          start: mid.start,
+          end: mid.end,
+          replacement: `<w:p>${xml.slice(midPPr.start, midPPr.end)}</w:p>`,
+        });
+      } else {
+        patches.push({ start: mid.start, end: mid.end, replacement: '' });
+        deletedParagraphs++;
+      }
+    }
+
+    let nextLastXml = rawRightXml;
+    if (lastHasSectPr) {
+      const lastPPr = findChild(lastEl, 'w:pPr')!;
+      const rightInner = extractParagraphInnerContent(rawRightXml);
+      nextLastXml = `<w:p>${xml.slice(lastPPr.start, lastPPr.end)}${rightInner}</w:p>`;
+    }
+    patches.push({ start: lastEl.start, end: lastEl.end, replacement: nextLastXml });
+  }
+
+  const nextXml = applyXmlPatches(xml, patches);
+  assertValidXml(nextXml);
+  return {
+    xml: nextXml,
+    focusOffset: Math.max(0, firstOff) + (replacementText?.length ?? 0),
+    deletedParagraphs,
+  };
+}

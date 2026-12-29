@@ -11,6 +11,10 @@ import { DocumentCanvas } from './components/DocumentCanvas';
 import { FindReplaceBar } from './components/FindReplaceBar';
 import { FormatBar, type ActiveSelectionContext } from './components/FormatBar';
 import { InspectorPanel } from './components/InspectorPanel';
+import {
+  resolveOrderedMultiSelection,
+  type MultiParagraphSelection,
+} from './components/multiSelection';
 import { OutlineSidebar } from './components/OutlineSidebar';
 import { extractFormatPainterPayload, type FormatPainterPayload } from './components/richPaste';
 import { SaveDialogModal } from './components/SaveDialogModal';
@@ -89,6 +93,7 @@ export default function App() {
   const [caseSensitive, setCaseSensitive] = useState(false);
   const [activeHighlightId, setActiveHighlightId] = useState<string | null>(null);
   const [activeSelection, setActiveSelection] = useState<ActiveSelectionContext | null>(null);
+  const [multiSelection, setMultiSelection] = useState<MultiParagraphSelection | null>(null);
   const [formatPainter, setFormatPainter] = useState<FormatPainterPayload | null>(null);
   const [pendingCursor, setPendingCursor] = useState<{ targetId: string; offset: number } | null>(null);
   const [isDragging, setIsDragging] = useState(false);
@@ -309,11 +314,21 @@ export default function App() {
     [formatPainter, handleEdit, showToast],
   );
 
+  const resolvedMultiSelection = useMemo(
+    () => (session ? resolveOrderedMultiSelection(session.document.blocks, multiSelection) : null),
+    [multiSelection, session],
+  );
+
+  useEffect(() => {
+    setMultiSelection(null);
+  }, [workspace.activeTabId]);
+
   const handleToggleReadingMode = useCallback(async () => {
     if (!session) return;
     if (!readingMode) {
       if (commitDraftRef.current) await commitDraftRef.current();
       setActiveSelection(null);
+      setMultiSelection(null);
       setFormatPainter(null);
       setShowFind(false);
       preReadingZoomRef.current = zoom;
@@ -332,10 +347,43 @@ export default function App() {
     setZoom(next);
   }, [session]);
 
+  const copyMultiSelectionToClipboard = useCallback(async (): Promise<boolean> => {
+    if (!resolvedMultiSelection) return false;
+    try {
+      if (typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write) {
+        const item = new ClipboardItem({
+          'text/plain': new Blob([resolvedMultiSelection.plainText], { type: 'text/plain' }),
+          'text/html': new Blob([resolvedMultiSelection.html], { type: 'text/html' }),
+        });
+        await navigator.clipboard.write([item]);
+      } else if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(resolvedMultiSelection.plainText);
+      }
+      return true;
+    } catch {
+      try {
+        await navigator.clipboard.writeText(resolvedMultiSelection.plainText);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+  }, [resolvedMultiSelection]);
+
   useEffect(() => {
     const onGlobalKeyDown = (e: KeyboardEvent) => {
+      const targetEl = e.target as HTMLElement | null;
+      const inFormInput = Boolean(
+        targetEl && (targetEl.tagName === 'INPUT' || targetEl.tagName === 'TEXTAREA' || targetEl.tagName === 'SELECT'),
+      );
+
       if (e.key === 'Escape') {
         if (saveDialogDefaults) return;
+        if (multiSelection) {
+          e.preventDefault();
+          setMultiSelection(null);
+          return;
+        }
         if (readingMode) {
           e.preventDefault();
           void handleToggleReadingMode();
@@ -351,6 +399,95 @@ export default function App() {
         void handleToggleReadingMode();
         return;
       }
+
+      // Cross-paragraph Select All (⌘A): triggers when not inside a form input and either
+      // no single paragraph is editing OR the current paragraph is already fully selected.
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === 'a' && session && !readingMode && !inFormInput && !saveDialogDefaults) {
+        const isWholeParaSelected =
+          syncedActiveSelection?.selectionRange &&
+          syncedActiveSelection.selectionRange.start === 0 &&
+          syncedActiveSelection.selectionRange.end >= syncedActiveSelection.paragraph.plainText.length;
+        if (!syncedActiveSelection || isWholeParaSelected) {
+          const bodyParas = session.document.blocks.filter((b): b is ParagraphBlock => b.type === 'paragraph');
+          if (bodyParas.length >= 2) {
+            e.preventDefault();
+            setActiveSelection(null);
+            setMultiSelection({
+              anchorId: bodyParas[0].id,
+              anchorOffset: 0,
+              focusId: bodyParas[bodyParas.length - 1].id,
+              focusOffset: bodyParas[bodyParas.length - 1].plainText.length,
+            });
+            showToast(`已全选正文全部 ${bodyParas.length} 个段落`);
+            return;
+          }
+        }
+      }
+
+      // Keyboard commands while a cross-paragraph selection is active
+      if (resolvedMultiSelection && !readingMode && !inFormInput && !saveDialogDefaults) {
+        const mod = e.metaKey || e.ctrlKey;
+        const lower = e.key.toLowerCase();
+        if (mod && !e.shiftKey && lower === 'c') {
+          e.preventDefault();
+          void copyMultiSelectionToClipboard().then(() =>
+            showToast(`已复制跨段选中内容（共 ${resolvedMultiSelection.paragraphs.length} 段）`),
+          );
+          return;
+        }
+        if (mod && !e.shiftKey && lower === 'x') {
+          e.preventDefault();
+          void copyMultiSelectionToClipboard().then(async () => {
+            setMultiSelection(null);
+            await handleEdit({
+              type: 'deleteMultiParagraphRange',
+              startId: resolvedMultiSelection.startId,
+              startOffset: resolvedMultiSelection.startOffset,
+              endId: resolvedMultiSelection.endId,
+              endOffset: resolvedMultiSelection.endOffset,
+            });
+            showToast('已剪切跨段内容');
+          });
+          return;
+        }
+        if (e.key === 'Backspace' || e.key === 'Delete') {
+          e.preventDefault();
+          setMultiSelection(null);
+          void handleEdit({
+            type: 'deleteMultiParagraphRange',
+            startId: resolvedMultiSelection.startId,
+            startOffset: resolvedMultiSelection.startOffset,
+            endId: resolvedMultiSelection.endId,
+            endOffset: resolvedMultiSelection.endOffset,
+          });
+          return;
+        }
+        if (mod && !e.shiftKey && ['b', 'i', 'u'].includes(lower)) {
+          e.preventDefault();
+          const fmt = lower === 'b' ? { bold: true } : lower === 'i' ? { italic: true } : { underline: true };
+          void handleFormatBarOp({
+            type: 'formatMultiParagraphs',
+            targetIds: resolvedMultiSelection.targetIds,
+            format: fmt,
+          });
+          return;
+        }
+        if (!mod && !e.altKey && e.key.length === 1) {
+          e.preventDefault();
+          const typed = e.key;
+          setMultiSelection(null);
+          void handleEdit({
+            type: 'deleteMultiParagraphRange',
+            startId: resolvedMultiSelection.startId,
+            startOffset: resolvedMultiSelection.startOffset,
+            endId: resolvedMultiSelection.endId,
+            endOffset: resolvedMultiSelection.endOffset,
+            replacementText: typed,
+          });
+          return;
+        }
+      }
+
       if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'c' && syncedActiveSelection) {
         e.preventDefault();
         handleTriggerFormatPainter('single');
@@ -364,16 +501,43 @@ export default function App() {
         );
       }
     };
+    const onGlobalPaste = (e: ClipboardEvent) => {
+      if (!resolvedMultiSelection || readingMode || saveDialogDefaults) return;
+      const targetEl = e.target as HTMLElement | null;
+      if (targetEl && (targetEl.tagName === 'INPUT' || targetEl.tagName === 'TEXTAREA')) return;
+      const plain = e.clipboardData?.getData('text/plain');
+      if (plain === undefined) return;
+      e.preventDefault();
+      setMultiSelection(null);
+      void handleEdit({
+        type: 'deleteMultiParagraphRange',
+        startId: resolvedMultiSelection.startId,
+        startOffset: resolvedMultiSelection.startOffset,
+        endId: resolvedMultiSelection.endId,
+        endOffset: resolvedMultiSelection.endOffset,
+        replacementText: plain,
+      });
+    };
     window.addEventListener('keydown', onGlobalKeyDown);
-    return () => window.removeEventListener('keydown', onGlobalKeyDown);
+    window.addEventListener('paste', onGlobalPaste);
+    return () => {
+      window.removeEventListener('keydown', onGlobalKeyDown);
+      window.removeEventListener('paste', onGlobalPaste);
+    };
   }, [
+    copyMultiSelectionToClipboard,
     formatPainter,
     handleApplyFormatPainter,
+    handleEdit,
+    handleFormatBarOp,
     handleToggleReadingMode,
     handleTriggerFormatPainter,
+    multiSelection,
     readingMode,
+    resolvedMultiSelection,
     saveDialogDefaults,
     session,
+    showToast,
     syncedActiveSelection,
   ]);
 
@@ -715,6 +879,7 @@ export default function App() {
       {session && !readingMode && (
         <FormatBar
           active={syncedActiveSelection}
+          multiSelectionIds={resolvedMultiSelection?.targetIds}
           pageSetup={session.document.pageSetup}
           showRuler={showRuler}
           formatPainter={formatPainter}
@@ -776,6 +941,8 @@ export default function App() {
               pageView={pageView || printing}
               showRuler={showRuler && !printing && !readingMode}
               readOnly={readingMode}
+              multiSelection={readingMode ? null : multiSelection}
+              onMultiSelectionChange={setMultiSelection}
               formatPainterActive={Boolean(formatPainter) && !readingMode}
               onApplyFormatPainter={handleApplyFormatPainter}
               trackChanges={trackChanges}

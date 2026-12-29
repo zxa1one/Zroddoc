@@ -343,6 +343,44 @@ export type EditOperation =
       paragraphs: RichPasteParagraph[];
     }
   | {
+      type: 'formatMultiParagraphs';
+      targetIds: string[];
+      format?: Partial<
+        Pick<
+          RunFormat,
+          | 'bold'
+          | 'italic'
+          | 'underline'
+          | 'strike'
+          | 'color'
+          | 'highlight'
+          | 'fontFamily'
+          | 'fontSizePt'
+          | 'superscript'
+          | 'subscript'
+        >
+      > & { clearFormatting?: boolean };
+      layout?: {
+        align?: 'left' | 'center' | 'right' | 'justify';
+        lineHeight?: number;
+        indentFirstLinePt?: number;
+        indentLeftPt?: number;
+        indentRightPt?: number;
+        spaceBeforePt?: number;
+        spaceAfterPt?: number;
+        headingLevel?: 0 | 1 | 2 | 3 | 4;
+        listType?: 'none' | 'bullet' | 'decimal';
+      };
+    }
+  | {
+      type: 'deleteMultiParagraphRange';
+      startId: string;
+      startOffset: number;
+      endId: string;
+      endOffset: number;
+      replacementText?: string;
+    }
+  | {
       type: 'updatePageSetup';
       pageSetup: Partial<PageSetup>;
     }

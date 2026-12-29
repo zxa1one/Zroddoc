@@ -9,6 +9,10 @@ import type {
 } from '@intact-office/core';
 import type { ParagraphDraft } from '../../electron/recovery.js';
 import { PageRuler, ptToCm } from './PageRuler';
+import {
+  resolveOrderedMultiSelection,
+  type MultiParagraphSelection,
+} from './multiSelection';
 import { hasRichFormatting, parseHtmlToRichParagraphs } from './richPaste';
 import {
   COLUMN_GAP,
@@ -43,6 +47,8 @@ interface DocumentCanvasProps {
   pageView: boolean;
   showRuler: boolean;
   readOnly?: boolean;
+  multiSelection: MultiParagraphSelection | null;
+  onMultiSelectionChange: (sel: MultiParagraphSelection | null) => void;
   formatPainterActive: boolean;
   onApplyFormatPainter: (targetId: string, range?: { start: number; end: number }) => Promise<void>;
   onPageCount: (count: number) => void;
@@ -89,6 +95,8 @@ function highlightQueryMatches(text: string, query: string, caseSensitive: boole
 interface EditableParagraphProps {
   p: ParagraphBlock;
   omitId?: boolean;
+  fragmentStart?: number;
+  multiSelRange?: { start: number; end: number };
   editorHeight?: number;
   initialOffset?: number;
   media: DocxDocumentModel['media'];
@@ -129,6 +137,8 @@ interface EditableParagraphProps {
 const EditableParagraph: React.FC<EditableParagraphProps> = ({
   p,
   omitId,
+  fragmentStart = 0,
+  multiSelRange,
   editorHeight,
   initialOffset,
   media,
@@ -555,10 +565,14 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
     );
   };
 
+  const hasMultiSel = Boolean(!isEditing && multiSelRange);
+
   return (
     <div
       id={omitId ? undefined : `block-${p.id}`}
-      className={`doc-paragraph-wrap ${isEditing ? 'editing' : ''} ${isHighlighted ? 'highlighted' : ''} ${hasComment ? 'has-comment' : ''}`}
+      data-para-id={!inTableCell && !isHeaderFooter && !omitId ? p.id : undefined}
+      data-frag-start={!inTableCell && !isHeaderFooter && !omitId ? fragmentStart : undefined}
+      className={`doc-paragraph-wrap ${isEditing ? 'editing' : ''} ${isHighlighted ? 'highlighted' : ''} ${hasComment ? 'has-comment' : ''} ${hasMultiSel ? 'multi-selected' : ''}`}
       style={
         !inTableCell && !isHeaderFooter && (p.keepNext || p.keepLines)
           ? {
@@ -846,105 +860,150 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
               <span className="empty-placeholder" style={{ opacity: 0.22, fontSize: 12 }}>（空段落，点击输入）</span>
             )
           ) : (
-            p.segments.map((seg, idx) => {
-              if (seg.kind === 'text') {
-                const css = runFormatToCss(seg.format);
-                const content = highlightQueryMatches(seg.text, searchQuery, caseSensitive);
-                if (seg.trackChange?.type === 'del') {
-                  return (
-                    <del
-                      key={idx}
-                      className="seg-del"
-                      style={css}
-                      title={`删除修订 · ${seg.trackChange.author ?? '未知作者'} ${seg.trackChange.date ?? ''}`}
-                    >
-                      {content}
-                    </del>
-                  );
+            (() => {
+              let editableCursor = 0;
+              const localSelStart = multiSelRange
+                ? Math.max(0, multiSelRange.start - fragmentStart)
+                : -1;
+              const localSelEnd = multiSelRange
+                ? Math.min(p.plainText.length, multiSelRange.end - fragmentStart)
+                : -1;
+              const renderHighlightedText = (
+                rawText: string,
+                segStart: number,
+                segEnd: number,
+              ): React.ReactNode => {
+                if (
+                  !multiSelRange ||
+                  localSelEnd <= localSelStart ||
+                  localSelEnd <= segStart ||
+                  localSelStart >= segEnd
+                ) {
+                  return highlightQueryMatches(rawText, searchQuery, caseSensitive);
                 }
-                if (seg.trackChange?.type === 'ins') {
+                const from = Math.max(0, localSelStart - segStart);
+                const to = Math.min(rawText.length, localSelEnd - segStart);
+                const before = rawText.slice(0, from);
+                const mid = rawText.slice(from, to);
+                const after = rawText.slice(to);
+                return (
+                  <>
+                    {before && highlightQueryMatches(before, searchQuery, caseSensitive)}
+                    {mid && (
+                      <mark className="multi-sel-mark">
+                        {highlightQueryMatches(mid, searchQuery, caseSensitive)}
+                      </mark>
+                    )}
+                    {after && highlightQueryMatches(after, searchQuery, caseSensitive)}
+                  </>
+                );
+              };
+
+              return p.segments.map((seg, idx) => {
+                if (seg.kind === 'text') {
+                  const css = runFormatToCss(seg.format);
+                  if (seg.trackChange?.type === 'del') {
+                    const content = highlightQueryMatches(seg.text, searchQuery, caseSensitive);
+                    return (
+                      <del
+                        key={idx}
+                        className="seg-del"
+                        style={css}
+                        title={`删除修订 · ${seg.trackChange.author ?? '未知作者'} ${seg.trackChange.date ?? ''}`}
+                      >
+                        {content}
+                      </del>
+                    );
+                  }
+                  const segStart = editableCursor;
+                  const segEnd = segStart + seg.text.length;
+                  editableCursor = segEnd;
+                  const content = renderHighlightedText(seg.text, segStart, segEnd);
+                  if (seg.trackChange?.type === 'ins') {
+                    return (
+                      <ins
+                        key={idx}
+                        className="seg-ins"
+                        style={css}
+                        title={`新增修订 · ${seg.trackChange.author ?? '未知作者'} ${seg.trackChange.date ?? ''}`}
+                      >
+                        {content}
+                      </ins>
+                    );
+                  }
+                  if (seg.hyperlink) {
+                    return (
+                      <span
+                        key={idx}
+                        style={{
+                          ...css,
+                          color: '#2563eb',
+                          textDecoration: 'underline',
+                          cursor: 'pointer',
+                        }}
+                        title={`⌘ + 点击打开链接：${seg.hyperlink}`}
+                        onClick={(e) => {
+                          if (e.metaKey || e.ctrlKey) {
+                            e.stopPropagation();
+                            onOpenExternalUrl(seg.hyperlink!);
+                          }
+                        }}
+                      >
+                        {content}
+                      </span>
+                    );
+                  }
                   return (
-                    <ins
-                      key={idx}
-                      className="seg-ins"
-                      style={css}
-                      title={`新增修订 · ${seg.trackChange.author ?? '未知作者'} ${seg.trackChange.date ?? ''}`}
-                    >
-                      {content}
-                    </ins>
-                  );
-                }
-                if (seg.hyperlink) {
-                  return (
-                    <span
-                      key={idx}
-                      style={{
-                        ...css,
-                        color: '#2563eb',
-                        textDecoration: 'underline',
-                        cursor: 'pointer',
-                      }}
-                      title={`⌘ + 点击打开链接：${seg.hyperlink}`}
-                      onClick={(e) => {
-                        if (e.metaKey || e.ctrlKey) {
-                          e.stopPropagation();
-                          onOpenExternalUrl(seg.hyperlink!);
-                        }
-                      }}
-                    >
+                    <span key={idx} style={css}>
                       {content}
                     </span>
                   );
                 }
-                return (
-                  <span key={idx} style={css}>
-                    {content}
-                  </span>
-                );
-              }
-              if (seg.kind === 'image') {
-                return renderImageSegment(seg, idx);
-              }
-              if (seg.kind === 'protected') {
-                if (seg.category === 'equation' && seg.mathHtml) {
+                if (seg.kind === 'image') {
+                  return renderImageSegment(seg, idx);
+                }
+                if (seg.kind === 'protected') {
+                  if (seg.category === 'equation' && seg.mathHtml) {
+                    return (
+                      <span
+                        key={idx}
+                        className="omml-locked-box"
+                        title="微软 OMML 数学公式 · 原 XML 锁定 0 破坏"
+                        dangerouslySetInnerHTML={{ __html: seg.mathHtml }}
+                      />
+                    );
+                  }
+                  if (seg.category === 'footnote') {
+                    return (
+                      <sup
+                        key={idx}
+                        className="footnote-ref-chip"
+                        title={seg.detail ?? seg.label}
+                      >
+                        {seg.label}
+                      </sup>
+                    );
+                  }
                   return (
-                    <span
-                      key={idx}
-                      className="omml-locked-box"
-                      title="微软 OMML 数学公式 · 原 XML 锁定 0 破坏"
-                      dangerouslySetInnerHTML={{ __html: seg.mathHtml }}
-                    />
+                    <span key={idx} className="protected-chip" title={seg.detail ?? '受保护微软节点，保存时一字节不动'}>
+                      <Lock size={11} />
+                      <span>{seg.label}</span>
+                    </span>
                   );
                 }
-                if (seg.category === 'footnote') {
-                  return (
-                    <sup
-                      key={idx}
-                      className="footnote-ref-chip"
-                      title={seg.detail ?? seg.label}
-                    >
-                      {seg.label}
-                    </sup>
-                  );
+                if (seg.kind === 'break') {
+                  if (seg.breakType === 'page') {
+                    return <span key={idx} className="page-break-line">分页符</span>;
+                  }
+                  editableCursor += 1;
+                  if (seg.breakType === 'tab') {
+                    return <span key={idx}>&emsp;&emsp;</span>;
+                  }
+                  return <br key={idx} />;
                 }
-                return (
-                  <span key={idx} className="protected-chip" title={seg.detail ?? '受保护微软节点，保存时一字节不动'}>
-                    <Lock size={11} />
-                    <span>{seg.label}</span>
-                  </span>
-                );
-              }
-              if (seg.kind === 'break') {
-                if (seg.breakType === 'page') {
-                  return <span key={idx} className="page-break-line">分页符</span>;
-                }
-                if (seg.breakType === 'tab') {
-                  return <span key={idx}>&emsp;&emsp;</span>;
-                }
-                return <br key={idx} />;
-              }
-              return null;
-            })
+                return null;
+              });
+            })()
           )}
         </p>
       )}
@@ -963,6 +1022,8 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
   pageView,
   showRuler,
   readOnly = false,
+  multiSelection,
+  onMultiSelectionChange,
   formatPainterActive,
   onApplyFormatPainter,
   onPageCount,
@@ -1003,6 +1064,41 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
   const localCommitRef = useRef<(() => Promise<void>) | null>(null);
   const zoomRef = useRef(zoom);
   zoomRef.current = zoom;
+  const crossDragRef = useRef<{
+    anchorId: string;
+    anchorOffset: number;
+    active: boolean;
+  } | null>(null);
+  const suppressNextClickRef = useRef(false);
+
+  const multiRangeByParaId = useMemo(() => {
+    const map = new Map<string, { start: number; end: number }>();
+    const resolved = resolveOrderedMultiSelection(document.blocks, multiSelection);
+    if (resolved) {
+      for (const slice of resolved.paragraphs) {
+        map.set(slice.id, { start: slice.startOffset, end: slice.endOffset });
+      }
+    }
+    return map;
+  }, [document.blocks, multiSelection]);
+
+  const computeOffsetInWrap = useCallback((wrapEl: HTMLElement, clientX: number, clientY: number): number => {
+    const base = Number(wrapEl.getAttribute('data-frag-start') ?? '0') || 0;
+    const node = wrapEl.querySelector('.doc-paragraph');
+    const range = node?.ownerDocument.caretRangeFromPoint(clientX, clientY);
+    if (node && range && node.contains(range.startContainer)) {
+      range.setStart(node, 0);
+      const prefix = range.cloneContents();
+      prefix
+        .querySelectorAll(
+          '.list-marker, .empty-placeholder, del, .protected-chip, .omml-locked-box, .footnote-ref-chip, .doc-image-box, .page-break-line, .section-break-line',
+        )
+        .forEach((el) => el.remove());
+      prefix.querySelectorAll('br').forEach((br) => br.replaceWith('\n'));
+      return base + (prefix.textContent ?? '').replaceAll('\u2003\u2003', '\t').length;
+    }
+    return base;
+  }, []);
 
   const registerCommitDraft = useCallback(
     (fn: (() => Promise<void>) | null) => {
@@ -1092,6 +1188,58 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
     },
     [onActiveChange],
   );
+
+  // Drag-select across multiple body paragraphs (word-style continuous cross-paragraph selection)
+  useEffect(() => {
+    if (readOnly) {
+      crossDragRef.current = null;
+      return;
+    }
+    const onPointerMove = (e: PointerEvent) => {
+      const drag = crossDragRef.current;
+      if (!drag) return;
+      const el = window.document.elementFromPoint(e.clientX, e.clientY) as HTMLElement | null;
+      const hoverWrap = el?.closest('[data-para-id]') as HTMLElement | null;
+      if (!hoverWrap) return;
+      const hoverId = hoverWrap.getAttribute('data-para-id');
+      if (!hoverId) return;
+      if (hoverId !== drag.anchorId || drag.active) {
+        if (!drag.active) {
+          drag.active = true;
+          window.getSelection()?.removeAllRanges();
+          handleDeactivate();
+        }
+        if (hoverId === drag.anchorId) {
+          onMultiSelectionChange(null);
+        } else {
+          const hoverOffset = computeOffsetInWrap(hoverWrap, e.clientX, e.clientY);
+          onMultiSelectionChange({
+            anchorId: drag.anchorId,
+            anchorOffset: drag.anchorOffset,
+            focusId: hoverId,
+            focusOffset: hoverOffset,
+          });
+        }
+      }
+    };
+    const onPointerUp = () => {
+      if (crossDragRef.current?.active) {
+        suppressNextClickRef.current = true;
+        window.setTimeout(() => {
+          suppressNextClickRef.current = false;
+        }, 40);
+      }
+      crossDragRef.current = null;
+    };
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('pointercancel', onPointerUp);
+    return () => {
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerUp);
+    };
+  }, [computeOffsetInWrap, handleDeactivate, onMultiSelectionChange, readOnly]);
 
   const handleMoveFocus = useCallback(
     (dir: 'prev' | 'next', fromId: string) => {
@@ -1484,21 +1632,34 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
     const editing = !readOnly && !measuring && activePart === part;
     return paragraph(editing ? source : block, measuring, {
       omitId: measuring || !part.first,
+      fragmentStart: part.start,
+      multiSelRange: !measuring ? multiRangeByParaId.get(source.id) : undefined,
       isEditing: editing,
       editorHeight: pageView ? Math.max(72, bodyHeight - part.top) : undefined,
       initialOffset: clicked?.id === source.id ? clicked.offset : undefined,
       onActivate: (ctx, e) => {
-        const node = e.currentTarget.querySelector('.doc-paragraph');
-        const range = node?.ownerDocument.caretRangeFromPoint(e.clientX, e.clientY);
-        let offset = part.start;
-        if (node && range && node.contains(range.startContainer)) {
-          range.setStart(node, 0);
-          const prefix = range.cloneContents();
-          prefix.querySelectorAll('.list-marker, .empty-placeholder, del, .protected-chip, .omml-locked-box, .footnote-ref-chip, .doc-image-box, .page-break-line')
-            .forEach(el => el.remove());
-          prefix.querySelectorAll('br').forEach(br => br.replaceWith('\n'));
-          offset += (prefix.textContent ?? '').replaceAll('\u2003\u2003', '\t').length;
+        if (suppressNextClickRef.current) return;
+        const offset = computeOffsetInWrap(e.currentTarget, e.clientX, e.clientY);
+        if (e.shiftKey) {
+          const anchorId =
+            multiSelection?.anchorId ??
+            (activeSelection && !activeSelection.inTableCell && !activeSelection.isHeaderFooter
+              ? activeSelection.paragraph.id
+              : null);
+          const anchorOffset =
+            multiSelection?.anchorOffset ?? activeSelection?.caretOffset ?? 0;
+          if (anchorId && anchorId !== source.id) {
+            handleDeactivate();
+            onMultiSelectionChange({
+              anchorId,
+              anchorOffset,
+              focusId: source.id,
+              focusOffset: offset,
+            });
+            return;
+          }
         }
+        onMultiSelectionChange(null);
         setClicked({ id: source.id, offset });
         handleActivate({ ...ctx, paragraph: source });
       },
@@ -1536,8 +1697,25 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
     <main
       ref={viewportRef}
       className={`canvas-viewport ${formatPainterActive && !readOnly ? 'format-painter-cursor' : ''} ${readOnly ? 'read-only-mode' : ''}`}
+      onPointerDown={(e) => {
+        if (readOnly || formatPainterActive || e.button !== 0 || e.shiftKey) return;
+        const target = e.target as HTMLElement | null;
+        if (target?.closest('button, input, select, .table-col-resizer, .image-resize-handle, .image-mini-controls')) {
+          return;
+        }
+        const wrap = target?.closest('[data-para-id]') as HTMLElement | null;
+        if (!wrap) return;
+        const anchorId = wrap.getAttribute('data-para-id');
+        if (!anchorId) return;
+        const anchorOffset = computeOffsetInWrap(wrap, e.clientX, e.clientY);
+        crossDragRef.current = { anchorId, anchorOffset, active: false };
+      }}
       onClick={() => {
-        if (!readOnly) handleDeactivate();
+        if (suppressNextClickRef.current) return;
+        if (!readOnly) {
+          onMultiSelectionChange(null);
+          handleDeactivate();
+        }
       }}
     >
       {showRuler && !readOnly && (

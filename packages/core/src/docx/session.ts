@@ -28,6 +28,7 @@ import {
   patchAttachCommentToParagraph,
   patchCloneTableRow,
   patchDeleteImage,
+  patchDeleteMultiParagraphRange,
   patchDeleteParagraph,
   patchDeleteTableColumn,
   patchDeleteTableRow,
@@ -577,6 +578,107 @@ export class IntactDocxSession {
         changed: true,
         change: record,
         focusTargetId,
+        focusOffset: res.focusOffset,
+      };
+    }
+
+    if (op.type === 'formatMultiParagraphs') {
+      const uniqueIds = Array.from(new Set(op.targetIds));
+      if (uniqueIds.length === 0) return { changed: false };
+      const previous = this.snapshot();
+      let listNumId: string | null | undefined;
+      if (op.layout?.listType === 'none') listNumId = null;
+      else if (op.layout?.listType === 'bullet' || op.layout?.listType === 'decimal') {
+        listNumId = this.ensureListNumId(op.layout.listType);
+      }
+
+      let anyChanged = false;
+      for (const id of uniqueIds) {
+        const target = resolveTargetElement(id, this.getCurrentXml);
+        let curXml = target.xml;
+        if (op.format && Object.keys(op.format).length > 0) {
+          const fmtRes = patchParagraphFormat(curXml, target.element, op.format);
+          if (fmtRes.changed) {
+            curXml = fmtRes.xml;
+            this.xmlOverrides.set(target.partPath, curXml);
+            anyChanged = true;
+          }
+        }
+        if (op.layout && Object.keys(op.layout).length > 0) {
+          const refreshed = resolveTargetElement(id, this.getCurrentXml);
+          const layRes = patchParagraphLayout(refreshed.xml, refreshed.element, {
+            align: op.layout.align,
+            lineHeight: op.layout.lineHeight,
+            indentFirstLinePt: op.layout.indentFirstLinePt,
+            indentLeftPt: op.layout.indentLeftPt,
+            indentRightPt: op.layout.indentRightPt,
+            spaceBeforePt: op.layout.spaceBeforePt,
+            spaceAfterPt: op.layout.spaceAfterPt,
+            headingLevel: op.layout.headingLevel,
+            listNumId,
+          });
+          if (layRes.changed) {
+            this.xmlOverrides.set(refreshed.partPath, layRes.xml);
+            anyChanged = true;
+          }
+        }
+      }
+
+      if (!anyChanged) {
+        this.restore(previous);
+        return { changed: false };
+      }
+
+      this.pushUndoSnapshot(previous);
+      const record: ChangeRecord = {
+        id: `chg-${this.changeSeq++}`,
+        targetId: uniqueIds[0],
+        targetLabel: `跨段选中（共 ${uniqueIds.length} 段）`,
+        kind: op.type,
+        before: '原样式',
+        after: op.format ? '批量更新文字格式' : '批量更新段落排版',
+        timestamp: new Date().toISOString(),
+      };
+      this.changes.push(record);
+      this.cachedDoc = null;
+      return { changed: true, change: record };
+    }
+
+    if (op.type === 'deleteMultiParagraphRange') {
+      const startTarget = resolveTargetElement(op.startId, this.getCurrentXml);
+      const endTarget = resolveTargetElement(op.endId, this.getCurrentXml);
+      if (startTarget.partPath !== endTarget.partPath || startTarget.partPath !== 'word/document.xml') {
+        throw new Error('仅支持在正文段落之间执行跨段删除');
+      }
+      const orderedStartId =
+        startTarget.element.start <= endTarget.element.start ? op.startId : op.endId;
+      const res = patchDeleteMultiParagraphRange(
+        startTarget.xml,
+        startTarget.element,
+        op.startOffset,
+        endTarget.element,
+        op.endOffset,
+        op.replacementText,
+      );
+      if (res.xml === startTarget.xml) return { changed: false };
+
+      this.pushUndoSnapshot();
+      this.xmlOverrides.set(startTarget.partPath, res.xml);
+      const record: ChangeRecord = {
+        id: `chg-${this.changeSeq++}`,
+        targetId: orderedStartId,
+        targetLabel: '跨段选区',
+        kind: op.type,
+        before: `跨段内容（删除 ${res.deletedParagraphs} 段）`,
+        after: op.replacementText ? `替换为「${op.replacementText.slice(0, 32)}」` : '跨段删除',
+        timestamp: new Date().toISOString(),
+      };
+      this.changes.push(record);
+      this.cachedDoc = null;
+      return {
+        changed: true,
+        change: record,
+        focusTargetId: orderedStartId,
         focusOffset: res.focusOffset,
       };
     }
