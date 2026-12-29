@@ -54,7 +54,7 @@ export const OutlineSidebar: React.FC<OutlineSidebarProps> = ({
           <button
             className="sidebar-mini-btn"
             onClick={onOpenDialog}
-            title="打开其他 .docx 文档"
+            title="打开其他 Word 文档"
           >
             <FolderPlus size={12} />
             <span>打开</span>
@@ -63,7 +63,7 @@ export const OutlineSidebar: React.FC<OutlineSidebarProps> = ({
         <div className="sidebar-docs-list">
           {recentFiles.length === 0 ? (
             <div className="outline-empty" style={{ padding: '4px 14px 8px' }}>
-              拖入或打开多个 .docx 后可在此一键切换。
+              拖入或打开多个 Word 文档后可在此切换。
             </div>
           ) : (
             recentFiles.slice(0, 6).map((item) => {

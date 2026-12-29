@@ -558,6 +558,18 @@ function getPartXml(archive: SurgicalZipArchive, partPath: string, overrides?: M
   return readZipText(archive, partPath);
 }
 
+// A macro-enabled Word document can have no VBA project. Inspect the main
+// document declaration, not content types belonging to embedded documents.
+function declaresDocm(contentTypes: string | null): boolean {
+  if (!contentTypes) return false;
+  const root = parseXml(contentTypes).root;
+  if (!root) return false;
+  const main = findChildren(root, 'Override').find(part =>
+    getAttr(part, 'PartName')?.toLowerCase() === '/word/document.xml');
+  return !!main && getAttr(main, 'ContentType')?.toLowerCase() ===
+    'application/vnd.ms-word.document.macroenabled.main+xml';
+}
+
 function countWordsAndChars(blocks: DocBlock[]): { paragraphs: number; tables: number; words: number; characters: number } {
   let paragraphs = 0;
   let tables = 0;
@@ -771,7 +783,9 @@ export function parseDocxArchive(
   ])];
   const chartCount = entryPaths.filter((p) => /^word\/charts\/chart\d+\.xml$/i.test(p)).length;
   const smartArtCount = entryPaths.filter((p) => /^word\/diagrams\//i.test(p)).length;
-  const hasMacros = entryPaths.some((p) => /vbaProject\.bin$/i.test(p));
+  const hasMacros = entryPaths.some((p) => /(?:^|\/)vbaProject\.bin$/i.test(p));
+  const useDocm = hasMacros || /\.docm$/i.test(options.fileName ?? '')
+    || declaresDocm(getPartXml(archive, '[Content_Types].xml', options.xmlOverrides));
   const hasStyles = archive.entries.has('word/styles.xml');
   const hasTheme = entryPaths.some((p) => /^word\/theme\//i.test(p));
   const hasNumbering = entryPaths.includes('word/numbering.xml');
@@ -857,6 +871,7 @@ export function parseDocxArchive(
 
   return {
     fileName: options.fileName ?? 'Untitled.docx',
+    saveExtension: useDocm ? 'docm' : 'docx',
     pageSetup,
     headers,
     footers,

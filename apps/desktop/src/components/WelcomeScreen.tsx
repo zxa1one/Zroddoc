@@ -36,14 +36,13 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
 
         <h1 className="welcome-title">IntactOffice</h1>
         <p className="welcome-sub">
-          专为 macOS 打造的高帧率无损 Word（<code>.docx</code>）编辑器。采用字节级外科手术补丁机制：只改你动过的文字、表格与批注，原文档样式、页眉页脚、数学公式、图表与 VBA 宏
-          <strong>一字节不动</strong>，改完发给 Windows 微软 Word 绝不跑版。
+          在 Mac 上编辑 <code>.docx</code> 和 <code>.docm</code> 文档，保留原有样式、页眉页脚、公式与图表。保存时原样保留 VBA 宏，编辑器不会运行宏。
         </p>
 
         <div className="welcome-actions">
           <button className="btn-hero primary" onClick={onOpenDialog}>
             <FolderOpen size={16} />
-            <span>打开 .docx 文档</span>
+            <span>打开 Word 文档</span>
           </button>
           <button className="btn-hero secondary" onClick={() => onNewTemplate('blank')}>
             <FilePlus2 size={16} />

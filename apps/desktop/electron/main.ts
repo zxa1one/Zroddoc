@@ -326,7 +326,7 @@ function createNewFromTemplate(template: DocxTemplateKind): WorkspaceStatePayloa
 
 function atomicWriteFile(destPath: string, data: Uint8Array): void {
   const dir = path.dirname(destPath);
-  const tmpPath = path.join(dir, `.intactoffice-tmp-${process.pid}-${Date.now()}.docx`);
+  const tmpPath = path.join(dir, `.intactoffice-tmp-${process.pid}-${Date.now()}.tmp`);
   fs.writeFileSync(tmpPath, data);
   fs.renameSync(tmpPath, destPath);
 }
@@ -361,27 +361,46 @@ async function saveTabAs(
 ): Promise<{ workspace: WorkspaceStatePayload; report: SaveVerificationReport } | null> {
   if (!mainWindow) return null;
   const doc = tab.session.getDocument();
-  const ext = tab.recovery.recovered && (doc.compatibility.hasMacros || /\.docm$/i.test(doc.fileName))
-    ? 'docm' : 'docx';
-  const baseName = doc.fileName.replace(tab.recovery.recovered ? /\.doc[xm]$/i : /\.docx$/i, '');
+  const ext = doc.saveExtension;
+  const baseName = doc.fileName.replace(/(?:\.doc[xm])+$/i, '');
   const defaultPath = tab.filePath
-    ? path.join(path.dirname(tab.filePath), `${baseName}-已无损修改.docx`)
+    ? path.join(path.dirname(tab.filePath), `${baseName}-已无损修改.${ext}`)
     : path.join(app.getPath('desktop'), `${baseName}.${ext}`);
 
   const res = await dialog.showSaveDialog(mainWindow, {
     title: '另存为无损 Word 文档',
     defaultPath,
-    filters: [{ name: 'Word 文档', extensions: [ext] }],
+    filters: [{ name: ext === 'docm' ? '启用宏的 Word 文档' : 'Word 文档', extensions: [ext] }],
   });
   if (res.canceled || !res.filePath) return null;
-  const finalPath = res.filePath.toLowerCase().endsWith(`.${ext}`) ? res.filePath : `${res.filePath}.${ext}`;
+
+  // A typed suffix and the one added by the native dialog can both be present.
+  const suffix = res.filePath.match(/(?:\.doc[xm])+$/i)?.[0] ?? '';
+  const finalPath = suffix.toLowerCase() === `.${ext}` ? res.filePath
+    : res.filePath.slice(0, res.filePath.length - suffix.length) + `.${ext}`;
+  // The native overwrite confirmation only covers the path the dialog returned.
+  if (finalPath !== res.filePath && fs.existsSync(finalPath)) {
+    if (!mainWindow) return null;
+    const choice = await dialog.showMessageBox(mainWindow, {
+      type: 'warning',
+      message: `「${path.basename(finalPath)}」已存在，要替换它吗？`,
+      detail: `为保留文档格式，扩展名已调整为 .${ext}。替换后将覆盖以下文件。\n${finalPath}`,
+      buttons: ['取消', '替换'],
+      defaultId: 0,
+      cancelId: 0,
+    });
+    if (choice.response !== 1) return null;
+  }
   return saveTabToPath(tab, finalPath);
 }
 
 async function saveTabDefault(
   tab: OpenTab,
 ): Promise<{ workspace: WorkspaceStatePayload; report: SaveVerificationReport } | null> {
-  if (tab.filePath && !tab.isSample) {
+  // An older build may have written a macro-enabled package under a .docx name.
+  // Save to a correctly named copy instead of overwriting the mislabeled original.
+  if (tab.filePath && !tab.isSample &&
+      path.extname(tab.filePath).toLowerCase() === `.${tab.session.getDocument().saveExtension}`) {
     return saveTabToPath(tab, tab.filePath);
   }
   return await saveTabAs(tab);
@@ -545,7 +564,7 @@ function buildAppMenu(): void {
         { label: '新建学术论文模板', click: () => sendCmd('new-thesis') },
         { label: '新建项目汇报模板', click: () => sendCmd('new-report') },
         { type: 'separator' },
-        { label: '打开 .docx 文件…', accelerator: 'CmdOrCtrl+O', click: () => sendCmd('open') },
+        { label: '打开 Word 文档…', accelerator: 'CmdOrCtrl+O', click: () => sendCmd('open') },
         { label: '恢复未保存的文档…', click: () => void offerRecovery(false) },
         { label: '打开内置示例文档', click: () => sendCmd('open-sample') },
         { type: 'separator' },
@@ -611,7 +630,7 @@ function registerIpcHandlers(): void {
   ipcMain.handle('doc:open-dialog', async () => {
     if (!mainWindow) return null;
     const result = await dialog.showOpenDialog(mainWindow, {
-      title: '选择 Word (.docx) 文档',
+      title: '选择 Word 文档（.docx 或 .docm）',
       properties: ['openFile', 'multiSelections'],
       filters: [{ name: 'Word 文档', extensions: ['docx', 'docm'] }],
     });

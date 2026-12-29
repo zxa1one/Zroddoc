@@ -123,7 +123,7 @@ export const TabBar: React.FC<TabBarProps> = ({
               }}
             >
               <FolderOpen size={14} />
-              <span>打开本地 .docx 文件…</span>
+              <span>打开本地 Word 文档…</span>
             </button>
           </div>
         )}

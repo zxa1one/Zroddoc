@@ -11,7 +11,7 @@
     "build": "vite build && npm run build:electron",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "start": "npm run build && env -u ELECTRON_RUN_AS_NODE electron .",
-    "package:mac": "electron-builder --mac dir"
+    "package:mac": "electron-builder --mac dir --config.electronVersion=$(node -p \"require('electron/package.json').version\")"
   },
   "dependencies": {
     "@intact-office/core": "0.1.0",
@@ -27,11 +27,13 @@
     "electron": "^35.0.0",
     "electron-builder": "^25.1.8",
     "esbuild": "^0.24.2",
+    "fflate": "^0.8.2",
     "typescript": "^5.7.2",
     "vite": "^6.1.0"
   },
   "build": {
     "appId": "org.intactoffice.desktop",
+    "npmRebuild": false,
     "productName": "IntactOffice",
     "directories": {
       "output": "release"
@@ -53,6 +55,11 @@
         {
           "ext": "docx",
           "name": "Microsoft Word Document",
+          "role": "Editor"
+        },
+        {
+          "ext": "docm",
+          "name": "Microsoft Word Macro-Enabled Document",
           "role": "Editor"
         }
       ]

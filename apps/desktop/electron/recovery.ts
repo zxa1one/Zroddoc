@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { IntactDocxSession, type EditOperation, type SessionOptions } from '@intact-office/core';
+import { IntactDocxSession, type DocxDocumentModel, type EditOperation, type SessionOptions } from '@intact-office/core';
 
 export type ParagraphDraft = Extract<EditOperation, { type: 'editParagraphText' }>;
 
@@ -11,16 +11,15 @@ export interface Snapshot {
   modified: Date;
 }
 
-function snapshotName(fileName: string): string {
-  const ext = /\.docm$/i.test(fileName) ? '.docm' : '.docx';
-  const stem = path.basename(fileName).replace(/\.doc[xm]$/i, '').replace(/[\x00-\x1f\\/:]/g, '_');
+function snapshotName({ fileName, saveExtension }: DocxDocumentModel): string {
+  const stem = path.basename(fileName).replace(/(?:\.doc[xm])+$/i, '').replace(/[\x00-\x1f\\/:]/g, '_');
   // Leave space for the UUID and extension even on byte-limited filesystems.
   let short = '';
   for (const char of stem) {
     if (Buffer.byteLength(short + char) > 180) break;
     short += char;
   }
-  return `${randomUUID()}--${short || '未命名文档'}${ext}`;
+  return `${randomUUID()}--${short || '未命名文档'}.${saveExtension}`;
 }
 
 export function listSnapshots(directory: string): Snapshot[] {
@@ -72,7 +71,7 @@ export class TabRecovery {
     private onFailure: (error: unknown) => void,
     source?: Snapshot,
   ) {
-    this.path = source?.path ?? path.join(directory, snapshotName(session.getDocument().fileName));
+    this.path = source?.path ?? path.join(directory, snapshotName(session.getDocument()));
     this.recovered = !!source;
   }
 

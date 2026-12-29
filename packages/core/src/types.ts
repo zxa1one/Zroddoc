@@ -201,6 +201,8 @@ export interface CompatibilityReport {
 
 export interface DocxDocumentModel {
   fileName: string;
+  /** Extension for lossless saves, including older copies with a mislabeled suffix. */
+  saveExtension: 'docx' | 'docm';
   pageSetup: PageSetup;
   headers: HeaderFooterPart[];
   footers: HeaderFooterPart[];

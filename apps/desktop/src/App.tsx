@@ -625,7 +625,7 @@ export default function App() {
 
       {isDragging && (
         <div className="drop-overlay">
-          <div className="drop-overlay-box">松开以无损打开 .docx 文档（支持多文件拖入）</div>
+          <div className="drop-overlay-box">松开以打开 Word 文档（支持多文件拖入）</div>
         </div>
       )}
 

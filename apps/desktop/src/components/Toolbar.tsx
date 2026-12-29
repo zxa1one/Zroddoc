@@ -82,7 +82,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             <PanelLeft size={15} />
           </button>
         )}
-        <button className="icon-btn" onClick={onOpen} title="打开 .docx 文件 (⌘O)">
+        <button className="icon-btn" onClick={onOpen} title="打开 Word 文档 (⌘O)">
           <FolderOpen size={15} />
           <span>打开</span>
         </button>

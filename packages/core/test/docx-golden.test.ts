@@ -206,6 +206,8 @@ describe('Golden OOXML lossless regression suite (P0 + P1)', () => {
 
     const session = IntactDocxSession.fromBuffer(macroDoc, { fileName: 'contract.docm' });
     expect(session.getDocument().compatibility.hasMacros).toBe(true);
+    const mislabeled = IntactDocxSession.fromBuffer(macroDoc, { fileName: 'old-copy.docx' });
+    expect(mislabeled.getDocument().saveExtension).toBe('docm');
     expect(session.getDocument().footnotes['1']).toBe('参考文献 [1] ECMA-376 Part 1.');
 
     session.applyEdit({

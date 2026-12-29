@@ -2,6 +2,7 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { createSampleDocx, IntactDocxSession } from '@intact-office/core';
 import type { WorkspaceStatePayload } from '../electron/main.js';
@@ -24,6 +25,7 @@ afterEach(() => {
   fs.rmSync(root, { recursive: true, force: true });
 });
 
+const invoke = (name: string, arg?: unknown) => handlers.get('doc:' + name)!({}, arg);
 const workspace = () => handlers.get('doc:get-workspace')!() as WorkspaceStatePayload;
 
 beforeEach(async () => {
@@ -94,7 +96,6 @@ it('skips damaged files, reoffers deferred copies and keeps them until Save As s
 
 it('follows the latest successful save across undo, failed Save As, recovery and redo', async () => {
   vi.useFakeTimers();
-  const invoke = (name: string, arg?: unknown) => handlers.get('doc:' + name)!({}, arg);
   const edit = (newText: string) => invoke('apply-edit', {
     type: 'editParagraphText', targetId: 'body:p:1', newText,
   });
@@ -141,4 +142,110 @@ it('follows the latest successful save across undo, failed Save As, recovery and
   expect(workspace().activeSession?.document.blocks[1]).toMatchObject({ plainText: '第一版' });
   expect(workspace().activeSession?.isDirty).toBe(false);
   expect(fs.readFileSync(saved)).toEqual(second);
+});
+
+// Inert bytes exercise package preservation without running or distributing a macro.
+function macroPackage(withProject = true) {
+  const parts = unzipSync(createSampleDocx());
+  const rels = 'word/_rels/document.xml.rels';
+  let types = strFromU8(parts['[Content_Types].xml']).replace(
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml',
+    'application/vnd.ms-word.document.macroEnabled.main+xml',
+  );
+  if (withProject) {
+    types = types.replace('</Types>',
+      '<Override PartName="/word/vbaProject.bin" ContentType="application/vnd.ms-office.vbaProject"/></Types>');
+    parts[rels] = strToU8(strFromU8(parts[rels]).replace('</Relationships>',
+      '<Relationship Id="rIdVba" Type="http://schemas.microsoft.com/office/2006/relationships/vbaProject" Target="vbaProject.bin"/></Relationships>'));
+    parts['word/vbaProject.bin'] = new Uint8Array([0, 255, 66, 17, 23, 0, 12]);
+  }
+  parts['[Content_Types].xml'] = strToU8(types);
+  return zipSync(parts);
+}
+
+it('keeps macro parts, relationships, content types and history through Save As and Save', async () => {
+  const source = path.join(root, '预算.v2.DOCM');
+  const original = macroPackage();
+  fs.writeFileSync(source, original);
+  invoke('open-path', source);
+  invoke('apply-edit', { type: 'editParagraphText', targetId: 'body:p:1', newText: '更新预算' });
+  const copy = path.join(root, '预算副本.docm');
+  showSaveDialog.mockResolvedValueOnce({ filePath: copy + '.docx' });
+  await invoke('save-as');
+  expect(showSaveDialog.mock.calls[0][1]).toMatchObject({
+    defaultPath: path.join(root, '预算.v2-已无损修改.docm'),
+    filters: [{ extensions: ['docm'] }],
+  });
+  expect(workspace().activeSession).toMatchObject({
+    filePath: copy, canUndo: true, isDirty: false, document: { fileName: '预算副本.docm' },
+  });
+  invoke('apply-edit', { type: 'editParagraphText', targetId: 'body:p:1', newText: '最终预算' });
+  await invoke('save');
+  expect(showSaveDialog).toHaveBeenCalledTimes(1);
+  expect(fs.existsSync(copy + '.docx')).toBe(false);
+  expect(fs.readFileSync(source)).toEqual(Buffer.from(original));
+  const output = fs.readFileSync(copy);
+  const reopened = IntactDocxSession.fromBuffer(output).getDocument();
+  expect(reopened.blocks[1]).toMatchObject({ plainText: '最终预算' });
+  expect(reopened.compatibility.hasMacros).toBe(true);
+  const before = unzipSync(original);
+  const after = unzipSync(output);
+  expect(Object.keys(after).sort()).toEqual(Object.keys(before).sort());
+  for (const name of Object.keys(before)) {
+    if (name !== 'word/document.xml') expect(after[name]).toEqual(before[name]);
+  }
+});
+
+it('recognizes mislabeled macro-enabled packages without VBA and protects existing corrected paths', async () => {
+  vi.useFakeTimers();
+  const original = macroPackage(false);
+  fs.writeFileSync(saved, original);
+  invoke('open-path', saved);
+  expect(workspace().activeSession?.document.compatibility.hasMacros).toBe(false);
+  invoke('apply-edit', { type: 'editParagraphText', targetId: 'body:p:1', newText: '待保存' });
+  vi.advanceTimersByTime(2000);
+  const [backup] = fs.readdirSync(directory);
+  expect(backup).toMatch(/--saved\.docm$/);
+  const existing = path.join(root, '文档.docm');
+  fs.writeFileSync(existing, '请勿覆盖');
+  showSaveDialog.mockResolvedValueOnce({ filePath: path.join(root, '文档.docx') })
+    .mockResolvedValueOnce({ filePath: path.join(root, '新副本') });
+  showMessageBox.mockResolvedValueOnce({ response: 0 });
+  await expect(invoke('save')).resolves.toBeNull();
+  expect(showMessageBox.mock.calls[0][1]).toMatchObject({ cancelId: 0, defaultId: 0 });
+  expect(fs.readFileSync(existing, 'utf8')).toBe('请勿覆盖');
+  expect(workspace().activeSession).toMatchObject({ isDirty: true, filePath: saved });
+  expect(fs.readdirSync(directory)).toEqual([backup]);
+  await invoke('save');
+  expect(workspace().activeSession?.filePath).toBe(path.join(root, '新副本.docm'));
+  expect(fs.readFileSync(saved)).toEqual(Buffer.from(original));
+  expect(fs.readdirSync(directory)).toEqual([]);
+});
+
+it('offers .docm even for a legacy .docx recovery file and respects uppercase extensions', async () => {
+  fs.mkdirSync(directory);
+  const legacy = path.join(directory, 'tab-3.docx');
+  fs.writeFileSync(legacy, macroPackage());
+  showMessageBox.mockResolvedValueOnce({ response: 0 });
+  contents.emit('did-finish-load');
+  await vi.waitFor(() => expect(workspace().activeSession?.isDirty).toBe(true));
+  const copy = path.join(root, '恢复.DOCM');
+  showSaveDialog.mockResolvedValueOnce({ filePath: copy });
+  await invoke('save');
+  expect(showSaveDialog.mock.calls[0][1].defaultPath).toBe(path.join(root, 'tab-3（已恢复）.docm'));
+  expect(workspace().activeSession?.filePath).toBe(copy);
+  expect(fs.existsSync(legacy)).toBe(false);
+  expect(unzipSync(fs.readFileSync(copy))['word/vbaProject.bin']).toBeDefined();
+});
+
+it('keeps ordinary documents in .docx when a conflicting extension is typed', async () => {
+  fs.writeFileSync(saved, createSampleDocx());
+  invoke('open-path', saved);
+  showSaveDialog.mockResolvedValueOnce({ filePath: path.join(root, '普通.docm') });
+  await invoke('save-as');
+  expect(showSaveDialog.mock.calls[0][1]).toMatchObject({
+    defaultPath: path.join(root, 'saved-已无损修改.docx'),
+    filters: [{ extensions: ['docx'] }],
+  });
+  expect(workspace().activeSession?.filePath).toBe(path.join(root, '普通.docx'));
 });
