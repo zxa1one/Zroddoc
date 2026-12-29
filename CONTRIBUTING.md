@@ -1,6 +1,6 @@
-# Contributing to IntactOffice
+# Contributing to Zroddoc
 
-Thank you for your interest in contributing to **IntactOffice**!
+Thank you for your interest in contributing to **Zroddoc**!
 
 ## Core Principle: Surgical Lossless OOXML Preservation
 
@@ -23,7 +23,7 @@ npm run dev       # Start desktop development build
 ## Packaging on macOS
 
 ```bash
-# Build IntactOffice.app and IntactOffice-1.0.0-arm64.dmg locally (ad-hoc signed):
+# Build Zroddoc.app and Zroddoc-1.0.0-arm64.dmg locally (ad-hoc signed):
 CSC_IDENTITY_AUTO_DISCOVERY=false npm run package:dmg
 ```
 

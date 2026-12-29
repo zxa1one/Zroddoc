@@ -1,12 +1,12 @@
-# Zrod
+# Zroddoc
 
 <p align="center">
-  <img src="./apps/desktop/build/icon.png" width="112" height="112" alt="Zrod Icon" />
+  <img src="./apps/desktop/build/icon.png" width="112" height="112" alt="Zroddoc Icon" />
 </p>
 
 <p align="center">
   <strong>专为 macOS 打造的 60/120 FPS 外科手术式无损 Word（<code>.docx</code> / <code>.docm</code>）开源编辑器</strong><br/>
-  <em>Zrod — Surgical, byte-preserving OOXML Word editor for macOS with zero formatting corruption when sent back to Windows Microsoft Word.</em>
+  <em>Zroddoc — Surgical, byte-preserving OOXML Word editor for macOS with zero formatting corruption when sent back to Windows Microsoft Word.</em>
 </p>
 
 <p align="center">
@@ -18,15 +18,15 @@
 
 ---
 
-![Zrod Editor Overview](./docs/images/editor-overview.png)
+![Zroddoc Editor Overview](./docs/images/editor-overview.png)
 
-## 为什么做 Zrod？ / Why Zrod?
+## 为什么做 Zroddoc？ / Why Zroddoc?
 
 在 macOS 上修改 Windows 发来的复杂 `.docx` / `.docm` 文档一直很痛苦：
 - **转换式编辑器（Pages / LibreOffice）**：打开时会把原文件翻译成自己的内部模型，保存导出后经常破坏原样式表、表格列宽、数学公式、页眉页脚和 VBA 宏；
 - **重型套壳办公软件**：动辄数 GB、订阅弹窗多、在 Mac 触控板上容易掉帧卡顿。
 
-**Zrod** 采用 **Surgical OOXML Patching（外科手术式局部 XML 修补）**：
+**Zroddoc** 采用 **Surgical OOXML Patching（外科手术式局部 XML 修补）**：
 - **未改动组件 SHA-256 逐字节原封不动**：`styles.xml`、主题、内嵌媒体、图表、SmartArt、OMML 数学公式、域代码以及 `.docm` 里的 `vbaProject.bin` 宏二进制一字节不动，每次保存自动执行 ZIP + SHA-256 完整性校验；
 - **字符区间级精准补丁**：修改过的 `word/document.xml` 也不做整棵 DOM 重写，仅替换变更的字符区间，原段落属性、运行样式与微软扩展命名空间原样保留；
 - **轻量、离线、60/120 FPS**：纯本地离线运行，内置实时无损体检、Windows 字体缺失预警和 XML 级 Diff 面板。
@@ -64,7 +64,7 @@
 ## 架构设计 / Architecture
 
 ```text
-IntactOffice/
+Zroddoc/
 ├── packages/core/     # @intact-office/core — 零重依赖纯 TypeScript 外科手术式 OOXML 无损内核
 │   ├── src/xml/       # 字符区间级 Surgical XML 解析器、校验器、补丁器
 │   ├── src/zip/       # 字节透传 ZIP 读写与 SHA-256 逐条目完整性审计
@@ -108,4 +108,4 @@ CSC_IDENTITY_AUTO_DISCOVERY=false npm run package:dmg
 
 ## License
 
-[MIT](./LICENSE) © Zrod Contributors
+[MIT](./LICENSE) © Zroddoc Contributors

@@ -76,7 +76,7 @@ export default function App() {
   const [historyVersion, setHistoryVersion] = useState(0);
   const [recentFiles, setRecentFiles] = useState<RecentFileItem[]>([]);
   const [installedFonts, setInstalledFonts] = useState<string[]>([]);
-  const [author, setAuthor] = useState('Zrod');
+  const [author, setAuthor] = useState('Zroddoc');
   const [trackChanges, setTrackChanges] = useState(false);
   const [printing, setPrinting] = useState(false);
   const [pageCount, setPageCount] = useState(1);
