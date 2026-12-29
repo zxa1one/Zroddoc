@@ -126,7 +126,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             <button
               className={`icon-btn ${pageView ? 'active' : ''}`}
               onClick={onTogglePageView}
-              title={pageView ? '当前：A4 分页纸张视图（点击切为连续卷轴）' : '当前：连续卷轴视图（点击切为 A4 分页纸张）'}
+              title={pageView ? '当前：分页视图（点击切为连续卷轴）' : '当前：连续卷轴视图（点击切为分页纸张）'}
             >
               {pageView ? <BookOpen size={14} /> : <ScrollText size={14} />}
               <span>{pageView ? '分页' : '连续'}</span>

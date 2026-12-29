@@ -136,6 +136,9 @@ export function parseParagraphProperties(pPr: XmlElement | undefined): {
   spaceAfterPt?: number;
   lineHeight?: number;
   pageBreakBefore?: boolean;
+  keepNext?: boolean;
+  keepLines?: boolean;
+  widowControl?: boolean;
   numId?: string;
   ilvl?: string;
 } {
@@ -198,6 +201,15 @@ export function parseParagraphProperties(pPr: XmlElement | undefined): {
 
   const pb = findChild(pPr, 'w:pageBreakBefore');
   if (pb && parseBoolFlag(pb)) result.pageBreakBefore = true;
+
+  const keepNext = findChild(pPr, 'w:keepNext');
+  if (keepNext) result.keepNext = parseBoolFlag(keepNext);
+
+  const keepLines = findChild(pPr, 'w:keepLines');
+  if (keepLines) result.keepLines = parseBoolFlag(keepLines);
+
+  const widowControl = findChild(pPr, 'w:widowControl');
+  if (widowControl) result.widowControl = parseBoolFlag(widowControl);
 
   const numPr = findChild(pPr, 'w:numPr');
   if (numPr) {
@@ -289,6 +301,9 @@ export function parseStylesXml(xml: string | null): {
       spaceBeforePt: pInfo.spaceBeforePt,
       spaceAfterPt: pInfo.spaceAfterPt,
       lineHeight: pInfo.lineHeight,
+      keepNext: pInfo.keepNext,
+      keepLines: pInfo.keepLines,
+      widowControl: pInfo.widowControl,
       runFormat: rFmt,
     });
   }
@@ -328,6 +343,9 @@ export function resolveStyleChain(
     if (s.spaceBeforePt !== undefined) merged.spaceBeforePt = s.spaceBeforePt;
     if (s.spaceAfterPt !== undefined) merged.spaceAfterPt = s.spaceAfterPt;
     if (s.lineHeight !== undefined) merged.lineHeight = s.lineHeight;
+    if (s.keepNext !== undefined) merged.keepNext = s.keepNext;
+    if (s.keepLines !== undefined) merged.keepLines = s.keepLines;
+    if (s.widowControl !== undefined) merged.widowControl = s.widowControl;
     merged.runFormat = mergeRunFormats(merged.runFormat, s.runFormat);
   }
   return merged;
@@ -401,21 +419,26 @@ export function parsePageSetup(sectPr: XmlElement | undefined): PageSetup {
     const h = twipsToPt(getAttr(pgSz, 'h'));
     if (w && w > 100) setup.widthPt = w;
     if (h && h > 100) setup.heightPt = h;
-    if (getAttr(pgSz, 'orient') === 'landscape' || setup.widthPt > setup.heightPt) {
+    const orient = getAttr(pgSz, 'orient');
+    if (orient === 'landscape' && setup.widthPt < setup.heightPt) {
+      [setup.widthPt, setup.heightPt] = [setup.heightPt, setup.widthPt];
+    }
+    if (orient === 'landscape' || setup.widthPt > setup.heightPt) {
       setup.orientation = 'landscape';
     }
   }
 
   const pgMar = findChild(sectPr, 'w:pgMar');
   if (pgMar) {
+    // OOXML allows negative top/bottom margins to indicate exact margin distances.
     const top = twipsToPt(getAttr(pgMar, 'top'));
     const right = twipsToPt(getAttr(pgMar, 'right'));
     const bottom = twipsToPt(getAttr(pgMar, 'bottom'));
     const left = twipsToPt(getAttr(pgMar, 'left'));
-    if (top !== undefined) setup.marginTopPt = top;
-    if (right !== undefined) setup.marginRightPt = right;
-    if (bottom !== undefined) setup.marginBottomPt = bottom;
-    if (left !== undefined) setup.marginLeftPt = left;
+    if (top !== undefined) setup.marginTopPt = Math.abs(top);
+    if (right !== undefined) setup.marginRightPt = Math.abs(right);
+    if (bottom !== undefined) setup.marginBottomPt = Math.abs(bottom);
+    if (left !== undefined) setup.marginLeftPt = Math.abs(left);
   }
 
   return setup;

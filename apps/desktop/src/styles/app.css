@@ -948,10 +948,103 @@ body,
 }
 
 .paper-wrapper {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  transform-origin: top center;
+  margin: 0 auto;
+}
+
+.paper-stack {
+  transform-origin: top left;
+}
+
+.page-measure {
+  position: fixed;
+  inset: 0 auto auto 0;
+  width: 0;
+  height: 0;
+  overflow: hidden;
+  visibility: hidden;
+  pointer-events: none;
+  contain: strict;
+}
+
+.page-flow {
+  column-count: 1;
+  column-fill: auto;
+}
+
+.paged-layout .doc-paragraph-wrap {
+  padding-block: 0;
+  display: flow-root;
+}
+
+.paged-layout .doc-paragraph {
+  orphans: 2;
+  widows: 2;
+  overflow-wrap: anywhere;
+}
+
+.paged-layout .doc-table-wrap {
+  overflow: visible;
+  margin: 0;
+}
+
+.paged-layout .doc-table {
+  table-layout: fixed;
+}
+
+.paged-layout .doc-table tbody,
+.paged-layout .doc-table tr {
+  break-inside: avoid;
+}
+
+.paged-layout .doc-table tbody.table-header-group {
+  break-after: avoid;
+}
+
+.paged-layout .doc-table .row-actions-cell {
+  width: 0;
+  padding: 0 !important;
+  position: relative;
+}
+
+.paged-layout .row-actions {
+  position: absolute;
+  top: 50%;
+  left: 2px;
+  transform: translateY(-50%);
+}
+
+.paged-layout .doc-image-box {
+  max-width: 100%;
+}
+
+.paged-layout .doc-inline-image {
+  max-height: calc(var(--body-height) - 16px);
+  object-fit: contain;
+}
+
+.page-fragment {
+  position: relative;
+}
+
+.page-fragment:has(.editing, .doc-image-box.selected) {
+  z-index: 2;
+}
+
+.paged-sheet .hf-band {
+  position: absolute;
+  left: var(--pad-left);
+  right: var(--pad-right);
+  max-height: var(--pad-top);
+  bottom: calc(100% - var(--pad-top));
+  margin: 0;
+  padding: 4px 0;
+  overflow: auto;
+}
+
+.paged-sheet .hf-band.footer {
+  top: calc(100% - var(--pad-bottom));
+  bottom: auto;
+  max-height: var(--pad-bottom);
 }
 
 .paper-sheet {
@@ -967,6 +1060,25 @@ body,
 
 .paper-sheet.paged-sheet {
   margin-bottom: 24px;
+  min-height: 0;
+  border: 0;
+}
+
+.paper-sheet.paged-sheet:last-child {
+  margin-bottom: 0;
+}
+
+.paged-sheet .paper-body-content {
+  flex: none;
+  position: relative;
+  height: var(--body-height);
+}
+
+.paged-sheet .page-number-badge {
+  position: absolute;
+  right: 10px;
+  bottom: 8px;
+  margin: 0;
 }
 
 .paper-body-content {
@@ -1901,6 +2013,7 @@ body,
 
 /* ---------- Clean Print / Export PDF Styling ---------- */
 @media print {
+  .page-measure,
   .toolbar,
   .tab-strip,
   .format-bar,
@@ -1930,9 +2043,34 @@ body,
     margin: 0 !important;
   }
 
-  .paper-wrapper {
+  .paper-wrapper,
+  .paper-stack {
     transform: none !important;
+    zoom: 1 !important;
     margin: 0 !important;
+    width: 100% !important;
+    height: auto !important;
+  }
+
+  .app-shell, .workspace, .workspace > div, .canvas-viewport {
+    display: block !important;
+  }
+
+  .paper-sheet.paged-sheet {
+    margin: 0;
+    height: calc(var(--body-height) + var(--pad-top) + var(--pad-bottom) - 1px) !important;
+    display: block;
+    overflow: hidden;
+    break-after: page;
+  }
+
+  .paper-sheet.paged-sheet:last-child {
+    break-after: auto;
+  }
+
+  .paged-sheet .hf-band {
+    border: none !important;
+    overflow: hidden !important;
   }
 
   .paper-sheet {

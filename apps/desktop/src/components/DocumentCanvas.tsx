@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CopyPlus, Lock, MessageSquare, Trash2 } from 'lucide-react';
 import type {
-  DocBlock,
   DocxDocumentModel,
   EditOperation,
   ParagraphBlock,
@@ -9,12 +8,22 @@ import type {
   TableBlock,
 } from '@intact-office/core';
 import type { ParagraphDraft } from '../../electron/recovery.js';
+import {
+  COLUMN_GAP,
+  measurePages,
+  pageFlows,
+  pageGeometry,
+  resolveTableColumnWidths,
+  rowGroups,
+  type Fragment,
+} from './pagination';
 import type { ActiveSelectionContext } from './FormatBar';
 
 interface DocumentCanvasProps {
   document: DocxDocumentModel;
   zoom: number;
   pageView: boolean;
+  onPageCount: (count: number) => void;
   trackChanges: boolean;
   author: string;
   searchQuery: string;
@@ -82,6 +91,8 @@ function paragraphStyleToCss(p: ParagraphBlock): React.CSSProperties {
     marginTop: p.spaceBeforePt ? `${p.spaceBeforePt * PT_TO_PX}px` : undefined,
     marginBottom: p.spaceAfterPt !== undefined ? `${p.spaceAfterPt * PT_TO_PX}px` : '8px',
     lineHeight: p.lineHeight ?? 1.5,
+    orphans: p.widowControl === false ? 1 : undefined,
+    widows: p.widowControl === false ? 1 : undefined,
   };
 }
 
@@ -104,6 +115,9 @@ function highlightQueryMatches(text: string, query: string, caseSensitive: boole
 
 interface EditableParagraphProps {
   p: ParagraphBlock;
+  omitId?: boolean;
+  editorHeight?: number;
+  initialOffset?: number;
   media: DocxDocumentModel['media'];
   isEditing: boolean;
   isHighlighted: boolean;
@@ -121,8 +135,8 @@ interface EditableParagraphProps {
   pendingCursorOffset: number | null;
   onConsumePendingCursor: () => void;
   onSelectImage: (key: string | null) => void;
-  onActivate: (ctx: ActiveSelectionContext) => void;
-  onDeactivate: () => void;
+  onActivate: (ctx: ActiveSelectionContext, event: React.MouseEvent<HTMLDivElement>) => void;
+  onDeactivate: (fromId?: string) => void;
   onMoveFocus: (dir: 'prev' | 'next', fromId: string) => void;
   onTableTab: (tableId: string, rowIndex: number, colIndex: number, shift: boolean) => void;
   onSelectionRangeChange: (range: { start: number; end: number } | undefined) => void;
@@ -135,6 +149,9 @@ interface EditableParagraphProps {
 
 const EditableParagraph: React.FC<EditableParagraphProps> = ({
   p,
+  omitId,
+  editorHeight,
+  initialOffset,
   media,
   isEditing,
   isHighlighted,
@@ -166,38 +183,61 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
   const [draft, setDraft] = useState(p.plainText);
   const draftRef = useRef(draft);
   draftRef.current = draft;
+  const lastCommittedRef = useRef(p.plainText);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   // Undo can commit and revert an in-progress draft in a single IPC call,
   // leaving plainText unchanged while the textarea still contains the draft.
   React.useLayoutEffect(() => {
-    if (isEditing) setDraft(p.plainText);
+    if (isEditing) {
+      setDraft(p.plainText);
+      lastCommittedRef.current = p.plainText;
+    }
   }, [p.plainText, isEditing, historyVersion]);
 
   useEffect(() => {
     if (isEditing && textareaRef.current) {
       const ta = textareaRef.current;
-      if (document.activeElement !== ta) ta.focus();
-      if (pendingCursorOffset !== null) {
-        const clamped = Math.max(0, Math.min(ta.value.length, pendingCursorOffset));
-        ta.setSelectionRange(clamped, clamped);
-        onConsumePendingCursor();
-      }
       ta.style.height = '0px';
       ta.style.height = `${Math.max(20, ta.scrollHeight)}px`;
+      const entering = document.activeElement !== ta;
+      if (entering) ta.focus({ preventScroll: initialOffset !== undefined });
+      const offset = pendingCursorOffset ?? (entering ? initialOffset : undefined);
+      if (offset !== undefined) {
+        const clamped = Math.max(0, Math.min(ta.value.length, offset));
+        ta.setSelectionRange(clamped, clamped);
+        if (ta.scrollHeight > ta.clientHeight && clamped > 0) {
+          // A continuation edits the original paragraph. Measure the prefix with
+          // the editor's own text metrics to bring the clicked line into view.
+          const prefix = ta.cloneNode(false) as HTMLTextAreaElement;
+          prefix.value = ta.value.slice(0, clamped);
+          Object.assign(prefix.style, { position: 'absolute', visibility: 'hidden',
+            width: `${ta.clientWidth}px`, height: '0px', overflow: 'hidden' });
+          ta.after(prefix);
+          ta.scrollTop = Math.max(0, prefix.scrollHeight - ta.clientHeight / 2);
+          prefix.remove();
+        }
+        if (pendingCursorOffset !== null) onConsumePendingCursor();
+      }
     }
-  }, [isEditing, draft, pendingCursorOffset, onConsumePendingCursor]);
+  }, [isEditing, draft, pendingCursorOffset, initialOffset, onConsumePendingCursor]);
 
   const commitTextOnly = useCallback(async () => {
     const latest = draftRef.current;
-    if (latest !== p.plainText) {
-      await onEdit({
-        type: 'editParagraphText',
-        targetId: p.id,
-        newText: latest,
-        trackChanges,
-        author,
-      });
+    if (latest !== lastCommittedRef.current) {
+      lastCommittedRef.current = latest;
+      try {
+        await onEdit({
+          type: 'editParagraphText',
+          targetId: p.id,
+          newText: latest,
+          trackChanges,
+          author,
+        });
+      } catch (err) {
+        lastCommittedRef.current = p.plainText;
+        throw err;
+      }
     }
   }, [author, onEdit, p.id, p.plainText, trackChanges]);
 
@@ -209,7 +249,7 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
 
   const commitAndExit = async () => {
     await commitTextOnly();
-    onDeactivate();
+    onDeactivate(p.id);
   };
 
   const syncSelection = () => {
@@ -311,8 +351,16 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
 
   return (
     <div
-      id={`block-${p.id}`}
+      id={omitId ? undefined : `block-${p.id}`}
       className={`doc-paragraph-wrap ${isEditing ? 'editing' : ''} ${isHighlighted ? 'highlighted' : ''} ${hasComment ? 'has-comment' : ''}`}
+      style={
+        !inTableCell && !isHeaderFooter && (p.keepNext || p.keepLines)
+          ? {
+              breakAfter: p.keepNext ? 'avoid' : undefined,
+              breakInside: p.keepLines ? 'avoid' : undefined,
+            }
+          : undefined
+      }
       onClick={(e) => {
         e.stopPropagation();
         onSelectImage(null);
@@ -325,7 +373,7 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
             rowIndex,
             colIndex,
             canDeleteRow,
-          });
+          }, e);
         }
       }}
     >
@@ -343,6 +391,8 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
             className="inline-textarea"
             style={{
               ...pStyle,
+              maxHeight: editorHeight,
+              overflowY: editorHeight ? 'auto' : undefined,
               marginTop: 0,
               marginBottom: 0,
               textIndent: 0,
@@ -373,9 +423,10 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
               if (e.key === 'Escape') {
                 e.preventDefault();
                 draftRef.current = p.plainText;
+                lastCommittedRef.current = p.plainText;
                 onRecoveryDraft(null);
                 setDraft(p.plainText);
-                onDeactivate();
+                onDeactivate(p.id);
                 return;
               }
               if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
@@ -475,7 +526,7 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
         <p className="doc-paragraph" style={pStyle}>
           {p.listMarker && <span className="list-marker">{p.listMarker} </span>}
           {p.segments.length === 0 ? (
-            <span style={{ opacity: 0.22, fontSize: 12 }}>（空段落，点击输入）</span>
+            <span className="empty-placeholder" style={{ opacity: 0.22, fontSize: 12 }}>（空段落，点击输入）</span>
           ) : (
             p.segments.map((seg, idx) => {
               if (seg.kind === 'text') {
@@ -583,16 +634,11 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
   );
 };
 
-function hasExplicitPageBreak(block: DocBlock): boolean {
-  if (block.type !== 'paragraph') return false;
-  if (block.pageBreakBefore) return true;
-  return block.segments.some((s) => s.kind === 'break' && s.breakType === 'page');
-}
-
 export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
   document,
   zoom,
   pageView,
+  onPageCount,
   trackChanges,
   author,
   searchQuery,
@@ -611,11 +657,21 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
 }) => {
   const [expandHeaders, setExpandHeaders] = useState(false);
   const [expandFooters, setExpandFooters] = useState(false);
+  const [activeHfPage, setActiveHfPage] = useState(0);
   const [selectedImageKey, setSelectedImageKey] = useState<string | null>(null);
   const viewportRef = useRef<HTMLElement>(null);
   const activeCtxRef = useRef<ActiveSelectionContext | null>(null);
+  const localCommitRef = useRef<(() => Promise<void>) | null>(null);
   const zoomRef = useRef(zoom);
   zoomRef.current = zoom;
+
+  const registerCommitDraft = useCallback(
+    (fn: (() => Promise<void>) | null) => {
+      localCommitRef.current = fn;
+      onRegisterCommitDraft(fn);
+    },
+    [onRegisterCommitDraft],
+  );
 
   // Support macOS trackpad pinch-to-zoom (Ctrl + wheel in Chromium)
   useEffect(() => {
@@ -664,24 +720,47 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
 
   const handleActivate = useCallback(
     (ctx: ActiveSelectionContext) => {
+      if (
+        activeCtxRef.current &&
+        activeCtxRef.current.paragraph.id !== ctx.paragraph.id &&
+        localCommitRef.current
+      ) {
+        void localCommitRef.current();
+      }
+      if (ctx.inTableCell || ctx.isHeaderFooter) setClicked(null);
       activeCtxRef.current = ctx;
       onActiveChange(ctx);
     },
     [onActiveChange],
   );
 
-  const handleDeactivate = useCallback(() => {
-    activeCtxRef.current = null;
-    setSelectedImageKey(null);
-    onActiveChange(null);
-  }, [onActiveChange]);
+  const handleDeactivate = useCallback(
+    (fromId?: string) => {
+      if (fromId && activeCtxRef.current && activeCtxRef.current.paragraph.id !== fromId) {
+        return;
+      }
+      activeCtxRef.current = null;
+      setClicked(null);
+      setSelectedImageKey(null);
+      onActiveChange(null);
+    },
+    [onActiveChange],
+  );
 
   const handleMoveFocus = useCallback(
     (dir: 'prev' | 'next', fromId: string) => {
       const idx = orderedParagraphContexts.findIndex((c) => c.paragraph.id === fromId);
       if (idx === -1) return;
       const target = orderedParagraphContexts[dir === 'prev' ? idx - 1 : idx + 1];
-      if (target) handleActivate(target);
+      if (target) {
+        if (!target.inTableCell && !target.isHeaderFooter) {
+          setClicked({
+            id: target.paragraph.id,
+            offset: dir === 'prev' ? target.paragraph.plainText.length : 0,
+          });
+        }
+        handleActivate(target);
+      }
     },
     [handleActivate, orderedParagraphContexts],
   );
@@ -735,42 +814,97 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
   const visibleHeaders = expandHeaders ? document.headers : document.headers.slice(0, 1);
   const visibleFooters = expandFooters ? document.footers : document.footers.slice(0, 1);
 
-  const paperWidthPx = Math.round(document.pageSetup.widthPt * PT_TO_PX);
-  const paperHeightPx = Math.round(document.pageSetup.heightPt * PT_TO_PX);
-  const padTop = Math.max(32, Math.round(document.pageSetup.marginTopPt * PT_TO_PX * 0.72));
-  const padBottom = Math.max(36, Math.round(document.pageSetup.marginBottomPt * PT_TO_PX * 0.72));
-  const padLeft = Math.max(36, Math.round(document.pageSetup.marginLeftPt * PT_TO_PX * 0.8));
-  const padRight = Math.max(36, Math.round(document.pageSetup.marginRightPt * PT_TO_PX * 0.8));
+  const geometry = pageGeometry(document.pageSetup);
+  const { width, height, top, bottom, left, right, bodyWidth, bodyHeight } = geometry;
+  const flows = useMemo(() => pageView ? pageFlows(document.blocks) : [], [pageView, document.blocks]);
+  const originals = useMemo(() => new Map(document.blocks.map(b => [b.id, b])), [document.blocks]);
+  const measureRef = useRef<HTMLDivElement>(null);
+  const [pages, setPages] = useState<Fragment[][]>([]);
+  const [clicked, setClicked] = useState<{ id: string; offset: number } | null>(null);
 
-  // Split blocks into visual A4 pages when in Paged View mode
-  const blockPages = useMemo<DocBlock[][]>(() => {
-    if (!pageView) return [document.blocks];
-    const pages: DocBlock[][] = [[]];
-    let estimatedPx = 0;
-    const usablePagePx = Math.max(600, paperHeightPx - padTop - padBottom - 40);
+  React.useLayoutEffect(() => {
+    const root = measureRef.current;
+    if (!root || !pageView) return;
+    let frame = 0;
+    const measure = () => {
+      const result = measurePages(root, flows, bodyWidth);
+      setPages(result);
+      onPageCount(result.length);
+    };
+    const schedule = () => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(measure);
+    };
+    measure();
+    const fonts = root.ownerDocument.fonts;
+    fonts.addEventListener('loadingdone', schedule);
+    root.addEventListener('load', schedule, true);
+    return () => {
+      cancelAnimationFrame(frame);
+      fonts.removeEventListener('loadingdone', schedule);
+      root.removeEventListener('load', schedule, true);
+    };
+  }, [flows, bodyWidth, bodyHeight, pageView, onPageCount]);
 
-    for (const b of document.blocks) {
-      if (hasExplicitPageBreak(b) && pages[pages.length - 1].length > 0) {
-        pages.push([]);
-        estimatedPx = 0;
+  const blockPages = pageView ? pages : [document.blocks.map(block =>
+    ({ block, start: 0, first: true, top: 0, height: 0 }))];
+  // A continued paragraph still has just one editor and one undo/recovery target.
+  // Activate it on the clicked sheet using the offset in the original paragraph.
+  const cursor = pendingCursor?.targetId === activeTargetId ? pendingCursor.offset
+    : clicked?.id === activeTargetId ? clicked.offset : 0;
+  let activePart: Fragment | undefined;
+  let firstMatchingPart: Fragment | undefined;
+  if (activeTargetId) {
+    for (const page of blockPages) {
+      for (const part of page) {
+        if (part.block.id === activeTargetId) {
+          if (!firstMatchingPart) firstMatchingPart = part;
+          if (part.start <= cursor) activePart = part;
+        }
       }
-
-      const estHeight =
-        b.type === 'paragraph'
-          ? Math.max(26, Math.ceil((b.plainText.length || 1) / 42) * 26 + 10)
-          : Math.max(60, b.rows.length * 38 + 20);
-
-      if (estimatedPx + estHeight > usablePagePx && pages[pages.length - 1].length > 0) {
-        pages.push([]);
-        estimatedPx = 0;
-      }
-      pages[pages.length - 1].push(b);
-      estimatedPx += estHeight;
     }
-    return pages;
-  }, [document.blocks, padBottom, padTop, pageView, paperHeightPx]);
+    if (!activePart) activePart = firstMatchingPart;
+  }
+  const clampedHfPage = Math.min(activeHfPage, Math.max(0, blockPages.length - 1));
 
-  const renderTable = (tbl: TableBlock) => {
+  const paragraph = (p: ParagraphBlock, measuring: boolean, props: Partial<EditableParagraphProps> = {}) => (
+    <EditableParagraph
+      key={props.isEditing ? `editor-${p.id}` : p.id}
+      p={p}
+      media={document.media}
+      isEditing={!measuring && activeTargetId === p.id}
+      isHighlighted={!measuring && activeHighlightId === p.id}
+      omitId={measuring}
+      trackChanges={trackChanges}
+      author={author}
+      searchQuery={measuring ? '' : searchQuery}
+      caseSensitive={caseSensitive}
+      selectedImageKey={measuring ? null : selectedImageKey}
+      pendingCursorOffset={pendingCursor?.targetId === p.id ? pendingCursor.offset : null}
+      onConsumePendingCursor={() => {
+        if (pendingCursor) setClicked({ id: pendingCursor.targetId, offset: pendingCursor.offset });
+        onConsumePendingCursor();
+      }}
+      onSelectImage={setSelectedImageKey}
+      onActivate={handleActivate}
+      onDeactivate={handleDeactivate}
+      onMoveFocus={handleMoveFocus}
+      onTableTab={handleTableTab}
+      onSelectionRangeChange={handleSelectionRangeChange}
+      historyVersion={historyVersion}
+      onRecoveryDraft={onRecoveryDraft}
+      onRegisterCommitDraft={registerCommitDraft}
+      onOpenExternalUrl={onOpenExternalUrl}
+      onEdit={onEdit}
+      {...props}
+    />
+  );
+
+  const renderTable = (tbl: TableBlock, measuring: boolean, first: boolean) => {
+    const source = originals.get(tbl.id) as TableBlock;
+    const columns = resolveTableColumnWidths(source);
+    const totalWidth = columns.reduce((a, b) => a + b, 0) || 1;
+
     const b = tbl.borders;
     const tableStyle: React.CSSProperties = b
       ? {
@@ -782,13 +916,18 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
       : {};
 
     return (
-      <div key={tbl.id} id={`block-${tbl.id}`} className="doc-table-wrap">
+      <div key={tbl.id} id={measuring || !first ? undefined : `block-${tbl.id}`} className="doc-table-wrap">
         <table className="doc-table" style={tableStyle}>
-          <tbody>
-            {tbl.rows.map((row, rIdx) => {
-              const canDeleteRow = tbl.rows.length > 1 && !row.hasVerticalMerge;
-              const isFirstRow = rIdx === 0;
-              const isLastRow = rIdx === tbl.rows.length - 1;
+          {pageView && <colgroup>
+            {columns.map((size, i) => <col key={i} style={{width: `${size * 100 / totalWidth}%`}} />)}
+            <col style={{width: 0}} />
+          </colgroup>}
+          {rowGroups(tbl.rows).map(group => (
+          <tbody key={group[0].id} className={group.some(r => r.isHeader) ? 'table-header-group' : undefined}>
+            {group.map(row => {
+              const canDeleteRow = source.rows.length > 1 && !row.hasVerticalMerge;
+              const isFirstRow = row === source.rows[0];
+              const isLastRow = row === source.rows.at(-1);
               return (
                 <tr key={row.id}>
                   {row.cells.map((cell, cIdx) => {
@@ -814,41 +953,13 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
                           borderLeft,
                           borderRight,
                           verticalAlign: cell.verticalAlign === 'center' ? 'middle' : cell.verticalAlign,
-                          minWidth: cell.widthPt ? `${Math.min(cell.widthPt * PT_TO_PX, 280)}px` : undefined,
+                          minWidth: !pageView && cell.widthPt ? `${Math.min(cell.widthPt * PT_TO_PX, 280)}px` : undefined,
                         }}
                       >
-                        {cell.paragraphs.map((cp) => (
-                          <EditableParagraph
-                            key={cp.id}
-                            p={cp}
-                            media={document.media}
-                            isEditing={activeTargetId === cp.id}
-                            isHighlighted={activeHighlightId === cp.id}
-                            inTableCell
-                            tableId={tbl.id}
-                            rowIndex={row.rowIndex}
-                            colIndex={cIdx}
-                            canDeleteRow={canDeleteRow}
-                            trackChanges={trackChanges}
-                            author={author}
-                            searchQuery={searchQuery}
-                            caseSensitive={caseSensitive}
-                            selectedImageKey={selectedImageKey}
-                            pendingCursorOffset={pendingCursor?.targetId === cp.id ? pendingCursor.offset : null}
-                            onConsumePendingCursor={onConsumePendingCursor}
-                            onSelectImage={setSelectedImageKey}
-                            onActivate={handleActivate}
-                            onDeactivate={handleDeactivate}
-                            onMoveFocus={handleMoveFocus}
-                            onTableTab={handleTableTab}
-                            onSelectionRangeChange={handleSelectionRangeChange}
-                            historyVersion={historyVersion}
-                            onRecoveryDraft={onRecoveryDraft}
-                            onRegisterCommitDraft={onRegisterCommitDraft}
-                            onOpenExternalUrl={onOpenExternalUrl}
-                            onEdit={onEdit}
-                          />
-                        ))}
+                        {cell.paragraphs.map(cp => paragraph(cp, measuring, {
+                          inTableCell: true, tableId: tbl.id, rowIndex: row.rowIndex,
+                          colIndex: cIdx, canDeleteRow,
+                        }))}
                       </td>
                     );
                   })}
@@ -888,160 +999,140 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
               );
             })}
           </tbody>
+          ))}
         </table>
       </div>
     );
   };
 
+  const renderBlock = (part: Fragment, measuring = false) => {
+    const block = part.block;
+    if (!originals.has(block.id)) return null;
+    if (block.type === 'table') return renderTable(block, measuring, part.first);
+    const source = originals.get(block.id) as ParagraphBlock;
+    const editing = !measuring && activePart === part;
+    return paragraph(editing ? source : block, measuring, {
+      omitId: measuring || !part.first,
+      isEditing: editing,
+      editorHeight: pageView ? Math.max(72, bodyHeight - part.top) : undefined,
+      initialOffset: clicked?.id === source.id ? clicked.offset : undefined,
+      onActivate: (ctx, e) => {
+        const node = e.currentTarget.querySelector('.doc-paragraph');
+        const range = node?.ownerDocument.caretRangeFromPoint(e.clientX, e.clientY);
+        let offset = part.start;
+        if (node && range && node.contains(range.startContainer)) {
+          range.setStart(node, 0);
+          const prefix = range.cloneContents();
+          prefix.querySelectorAll('.list-marker, .empty-placeholder, del, .protected-chip, .omml-locked-box, .footnote-ref-chip, .doc-image-box')
+            .forEach(el => el.remove());
+          prefix.querySelectorAll('br').forEach(br => br.replaceWith('\n'));
+          offset += (prefix.textContent ?? '').replaceAll('\u2003\u2003', '\t').length;
+        }
+        setClicked({ id: source.id, offset });
+        handleActivate({ ...ctx, paragraph: source });
+      },
+    });
+  };
+
   return (
-    <main ref={viewportRef} className="canvas-viewport" onClick={handleDeactivate}>
-      <div
-        className="paper-wrapper"
-        style={{
-          transform: zoom === 1 ? undefined : `scale(${zoom})`,
-          marginBottom: zoom > 1 ? `${(zoom - 1) * 900}px` : undefined,
-        }}
-      >
-        {blockPages.map((pageBlocks, pageIdx) => (
-          <article
-            key={pageIdx}
-            className={`paper-sheet ${pageView ? 'paged-sheet' : ''}`}
-            style={{
-              width: `${paperWidthPx}px`,
-              minHeight: pageView ? `${paperHeightPx}px` : '920px',
-              padding: `${padTop}px ${padRight}px ${padBottom}px ${padLeft}px`,
-            }}
-          >
-            {pageIdx === 0 && document.headers.length > 0 && (
+    <main ref={viewportRef} className="canvas-viewport" onClick={() => handleDeactivate()}>
+      {pageView && (
+        <div ref={measureRef} className="page-measure paged-layout" inert aria-hidden="true"
+          style={{ '--body-height': `${bodyHeight}px` } as React.CSSProperties}>
+          {flows.map((flow, i) => (
+            <div key={i} className="page-flow" style={{ width: bodyWidth, height: bodyHeight, columnGap: COLUMN_GAP }}>
+              {flow.map(part => renderBlock(part, true))}
+            </div>
+          ))}
+        </div>
+      )}
+      <div className="paper-wrapper" style={{
+        width: width * zoom,
+        height: pageView ? (blockPages.length * height + Math.max(0, blockPages.length - 1) * 24) * zoom : undefined,
+      }}>
+        <div className={pageView ? 'paper-stack paged-layout' : 'paper-stack'}
+          style={{
+            width, zoom: pageView ? undefined : zoom,
+            transform: pageView ? `scale(${zoom})` : undefined,
+            '--pad-top': `${top}px`, '--pad-bottom': `${bottom}px`,
+            '--pad-left': `${left}px`, '--pad-right': `${right}px`, '--body-height': `${bodyHeight}px`,
+          } as React.CSSProperties}>
+        {blockPages.map((pageBlocks, pageIdx) => {
+          const pageHeaders = pageIdx === 0 ? visibleHeaders : document.headers.slice(0, 1);
+          const pageFooters = pageIdx === blockPages.length - 1 ? visibleFooters : document.footers.slice(0, 1);
+          return (
+          <article key={pageIdx} className={`paper-sheet ${pageView ? 'paged-sheet' : ''}`}
+            style={{ width, height: pageView ? height : undefined, padding: `${top}px ${right}px ${bottom}px ${left}px` }}>
+            {pageHeaders.length > 0 && (
               <div className="hf-band">
-                <div className="hf-tag" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <span>页眉 · 可点击无损修改{document.headers.length > 1 ? `（共 ${document.headers.length} 节）` : ''}</span>
-                  {document.headers.length > 1 && (
-                    <button
-                      className="small-btn"
-                      style={{ height: 20, fontSize: 10.5, padding: '0 6px' }}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setExpandHeaders((v) => !v);
-                      }}
-                    >
-                      {expandHeaders ? '收起其余分节' : `展开其余 ${document.headers.length - 1} 个分节页眉`}
-                    </button>
-                  )}
-                </div>
-                {visibleHeaders.map((hf) =>
-                  hf.paragraphs.map((hp) => (
-                    <EditableParagraph
-                      key={hp.id}
-                      p={hp}
-                      media={document.media}
-                      isEditing={activeTargetId === hp.id}
-                      isHighlighted={activeHighlightId === hp.id}
-                      isHeaderFooter
-                      trackChanges={trackChanges}
-                      author={author}
-                      searchQuery={searchQuery}
-                      caseSensitive={caseSensitive}
-                      selectedImageKey={selectedImageKey}
-                      pendingCursorOffset={pendingCursor?.targetId === hp.id ? pendingCursor.offset : null}
-                      onConsumePendingCursor={onConsumePendingCursor}
-                      onSelectImage={setSelectedImageKey}
-                      onActivate={handleActivate}
-                      onDeactivate={handleDeactivate}
-                      onMoveFocus={handleMoveFocus}
-                      onTableTab={handleTableTab}
-                      onSelectionRangeChange={handleSelectionRangeChange}
-                      historyVersion={historyVersion}
-                      onRecoveryDraft={onRecoveryDraft}
-                      onRegisterCommitDraft={onRegisterCommitDraft}
-                      onOpenExternalUrl={onOpenExternalUrl}
-                      onEdit={onEdit}
-                    />
-                  )),
+                {pageIdx === 0 && (
+                  <div className="hf-tag" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <span>页眉 · 可点击无损修改{document.headers.length > 1 ? `（共 ${document.headers.length} 节）` : ''}</span>
+                    {document.headers.length > 1 && (
+                      <button
+                        className="small-btn"
+                        style={{ height: 20, fontSize: 10.5, padding: '0 6px' }}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setExpandHeaders((v) => !v);
+                        }}
+                      >
+                        {expandHeaders ? '收起其余分节' : `展开其余 ${document.headers.length - 1} 个分节页眉`}
+                      </button>
+                    )}
+                  </div>
+                )}
+                {pageHeaders.map((hf) =>
+                  hf.paragraphs.map(p => paragraph(p, false, {
+                    isHeaderFooter: true,
+                    omitId: pageIdx !== 0,
+                    isEditing: activeTargetId === p.id && clampedHfPage === pageIdx,
+                    onActivate: (ctx) => {
+                      setActiveHfPage(pageIdx);
+                      handleActivate(ctx);
+                    },
+                  })),
                 )}
               </div>
             )}
 
             <div className="paper-body-content">
-              {pageBlocks.map((block) =>
-                block.type === 'paragraph' ? (
-                  <EditableParagraph
-                    key={block.id}
-                    p={block}
-                    media={document.media}
-                    isEditing={activeTargetId === block.id}
-                    isHighlighted={activeHighlightId === block.id}
-                    trackChanges={trackChanges}
-                    author={author}
-                    searchQuery={searchQuery}
-                    caseSensitive={caseSensitive}
-                    selectedImageKey={selectedImageKey}
-                    pendingCursorOffset={pendingCursor?.targetId === block.id ? pendingCursor.offset : null}
-                    onConsumePendingCursor={onConsumePendingCursor}
-                    onSelectImage={setSelectedImageKey}
-                    onActivate={handleActivate}
-                    onDeactivate={handleDeactivate}
-                    onMoveFocus={handleMoveFocus}
-                    onTableTab={handleTableTab}
-                    onSelectionRangeChange={handleSelectionRangeChange}
-                    historyVersion={historyVersion}
-                    onRecoveryDraft={onRecoveryDraft}
-                    onRegisterCommitDraft={onRegisterCommitDraft}
-                    onOpenExternalUrl={onOpenExternalUrl}
-                    onEdit={onEdit}
-                  />
-                ) : (
-                  renderTable(block)
-                ),
-              )}
+              {pageBlocks.map(part => pageView ? (
+                <div key={part.block.id} className="page-fragment" data-block={part.block.id}>
+                  {renderBlock(part)}
+                </div>
+              ) : renderBlock(part))}
             </div>
 
-            {pageIdx === blockPages.length - 1 && document.footers.length > 0 && (
+            {pageFooters.length > 0 && (
               <div className="hf-band footer">
-                <div className="hf-tag" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <span>页脚 · 可点击无损修改{document.footers.length > 1 ? `（共 ${document.footers.length} 节）` : ''}</span>
-                  {document.footers.length > 1 && (
-                    <button
-                      className="small-btn"
-                      style={{ height: 20, fontSize: 10.5, padding: '0 6px' }}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setExpandFooters((v) => !v);
-                      }}
-                    >
-                      {expandFooters ? '收起其余分节' : `展开其余 ${document.footers.length - 1} 个分节页脚`}
-                    </button>
-                  )}
-                </div>
-                {visibleFooters.map((hf) =>
-                  hf.paragraphs.map((fp) => (
-                    <EditableParagraph
-                      key={fp.id}
-                      p={fp}
-                      media={document.media}
-                      isEditing={activeTargetId === fp.id}
-                      isHighlighted={activeHighlightId === fp.id}
-                      isHeaderFooter
-                      trackChanges={trackChanges}
-                      author={author}
-                      searchQuery={searchQuery}
-                      caseSensitive={caseSensitive}
-                      selectedImageKey={selectedImageKey}
-                      pendingCursorOffset={pendingCursor?.targetId === fp.id ? pendingCursor.offset : null}
-                      onConsumePendingCursor={onConsumePendingCursor}
-                      onSelectImage={setSelectedImageKey}
-                      onActivate={handleActivate}
-                      onDeactivate={handleDeactivate}
-                      onMoveFocus={handleMoveFocus}
-                      onTableTab={handleTableTab}
-                      onSelectionRangeChange={handleSelectionRangeChange}
-                      historyVersion={historyVersion}
-                      onRecoveryDraft={onRecoveryDraft}
-                      onRegisterCommitDraft={onRegisterCommitDraft}
-                      onOpenExternalUrl={onOpenExternalUrl}
-                      onEdit={onEdit}
-                    />
-                  )),
+                {pageIdx === blockPages.length - 1 && (
+                  <div className="hf-tag" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <span>页脚 · 可点击无损修改{document.footers.length > 1 ? `（共 ${document.footers.length} 节）` : ''}</span>
+                    {document.footers.length > 1 && (
+                      <button
+                        className="small-btn"
+                        style={{ height: 20, fontSize: 10.5, padding: '0 6px' }}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setExpandFooters((v) => !v);
+                        }}
+                      >
+                        {expandFooters ? '收起其余分节' : `展开其余 ${document.footers.length - 1} 个分节页脚`}
+                      </button>
+                    )}
+                  </div>
+                )}
+                {pageFooters.map((hf) =>
+                  hf.paragraphs.map(p => paragraph(p, false, {
+                    isHeaderFooter: true,
+                    omitId: pageIdx !== blockPages.length - 1,
+                    isEditing: activeTargetId === p.id && clampedHfPage === pageIdx,
+                    onActivate: (ctx) => {
+                      setActiveHfPage(pageIdx);
+                      handleActivate(ctx);
+                    },
+                  })),
                 )}
               </div>
             )}
@@ -1052,7 +1143,9 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
               </div>
             )}
           </article>
-        ))}
+          );
+        })}
+        </div>
       </div>
     </main>
   );

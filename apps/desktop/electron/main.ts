@@ -777,9 +777,8 @@ function registerIpcHandlers(): void {
 
     const pdfBuf = await mainWindow.webContents.printToPDF({
       printBackground: true,
-      pageSize: 'A4',
-      landscape: doc.pageSetup.orientation === 'landscape',
-      margins: { marginType: 'none' },
+      pageSize: { width: doc.pageSetup.widthPt / 72, height: doc.pageSetup.heightPt / 72 },
+      margins: { top: 0, bottom: 0, left: 0, right: 0 },
     });
     fs.writeFileSync(finalPdfPath, pdfBuf);
     shell.showItemInFolder(finalPdfPath);

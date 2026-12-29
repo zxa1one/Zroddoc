@@ -5,6 +5,7 @@ import type { RecentFileItem } from '../../electron/preload.js';
 
 interface OutlineSidebarProps {
   document: DocxDocumentModel;
+  pageCount?: number;
   currentFilePath: string | null;
   recentFiles: RecentFileItem[];
   onJumpToBlock: (blockId: string) => void;
@@ -14,6 +15,7 @@ interface OutlineSidebarProps {
 
 export const OutlineSidebar: React.FC<OutlineSidebarProps> = ({
   document,
+  pageCount,
   currentFilePath,
   recentFiles,
   onJumpToBlock,
@@ -97,7 +99,7 @@ export const OutlineSidebar: React.FC<OutlineSidebarProps> = ({
           表格 <strong>{document.stats.tables}</strong>
         </div>
         <div>
-          纸张 <strong>{document.pageSetup.orientation === 'landscape' ? '横向' : '纵向'}</strong>
+          {pageCount ? `${pageCount} 页 · ` : '纸张 '}<strong>{document.pageSetup.orientation === 'landscape' ? '横向' : '纵向'}</strong>
         </div>
       </div>
     </aside>

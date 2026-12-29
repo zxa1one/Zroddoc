@@ -292,7 +292,11 @@ export function parseParagraphElement(
   const segments: ParagraphSegment[] = [];
   let plainText = '';
   let hasProtected = false;
-  const hasSectionBreak = Boolean(pPrEl && findChild(pPrEl, 'w:sectPr'));
+  const pSectPr = pPrEl ? findChild(pPrEl, 'w:sectPr') : undefined;
+  const hasSectionBreak = Boolean(pSectPr);
+  const sectionTypeEl = pSectPr ? findChild(pSectPr, 'w:type') : undefined;
+  const sectionType = sectionTypeEl ? getAttr(sectionTypeEl, 'val')?.toLowerCase() : undefined;
+  const sectionBreakNextPage = Boolean(pSectPr && sectionType !== 'continuous');
   const commentIds: string[] = [];
 
   const walkInline = (
@@ -393,7 +397,11 @@ export function parseParagraphElement(
     spaceAfterPt: pProps.spaceAfterPt ?? styleDef?.spaceAfterPt ?? ctx.docDefaults.spaceAfterPt,
     lineHeight: pProps.lineHeight ?? styleDef?.lineHeight ?? ctx.docDefaults.lineHeight ?? 1.45,
     pageBreakBefore: pProps.pageBreakBefore,
+    keepNext: pProps.keepNext ?? styleDef?.keepNext,
+    keepLines: pProps.keepLines ?? styleDef?.keepLines,
+    widowControl: pProps.widowControl ?? styleDef?.widowControl,
     hasSectionBreak,
+    sectionBreakNextPage: sectionBreakNextPage || undefined,
     hasProtectedNodes: hasProtected,
     commentIds: commentIds.length > 0 ? commentIds : undefined,
     segments,
@@ -444,6 +452,14 @@ function parseTableElement(
       };
     }
   }
+
+  const tblGrid = findChild(tblEl, 'w:tblGrid');
+  const rawGridCols = tblGrid
+    ? findChildren(tblGrid, 'w:gridCol')
+        .map((gc) => twipsToPt(getAttr(gc, 'w')))
+        .filter((w): w is number => w !== undefined && w > 0)
+    : [];
+  const colWidthsPt = rawGridCols.length > 0 ? rawGridCols : undefined;
 
   const trEls = findChildren(tblEl, 'w:tr');
   const rows: TableRowModel[] = [];
@@ -549,6 +565,7 @@ function parseTableElement(
     partPath,
     borderColor: tableBorderColor,
     borders,
+    colWidthsPt,
     rows,
   };
 }

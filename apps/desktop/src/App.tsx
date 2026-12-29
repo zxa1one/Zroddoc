@@ -71,6 +71,8 @@ export default function App() {
   const [installedFonts, setInstalledFonts] = useState<string[]>([]);
   const [author, setAuthor] = useState('IntactOffice');
   const [trackChanges, setTrackChanges] = useState(false);
+  const [printing, setPrinting] = useState(false);
+  const [pageCount, setPageCount] = useState(1);
   const [pageView, setPageView] = useState(true);
   const [zoom, setZoom] = useState(1);
   const [showLeft, setShowLeft] = useState(true);
@@ -257,12 +259,18 @@ export default function App() {
   const handleExportPdf = useCallback(async () => {
     try {
       if (commitDraftRef.current) await commitDraftRef.current();
+      setActiveSelection(null);
+      setPrinting(true);
+      if (document.fonts?.ready) await document.fonts.ready;
+      await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
       const res = await window.intactApi.exportPdf();
       if (res) {
         showToast(`已导出 PDF：${res.pdfPath.split('/').pop()}`);
       }
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      setPrinting(false);
     }
   }, [showToast]);
 
@@ -284,6 +292,12 @@ export default function App() {
     setActiveSelection(null);
     showToast('已还原全部未保存修改');
   }, [showToast]);
+
+  const togglePageView = useCallback(async () => {
+    if (commitDraftRef.current) await commitDraftRef.current();
+    setActiveSelection(null);
+    setPageView(v => !v);
+  }, []);
 
   const handleSave = useCallback(async () => {
     try {
@@ -357,7 +371,7 @@ export default function App() {
           setShowFind((prev) => !prev);
           break;
         case 'toggle-page-view':
-          setPageView((v) => !v);
+          void togglePageView();
           break;
         case 'zoom-in':
           setZoom((z) => Math.min(1.8, Math.round((z + 0.1) * 10) / 10));
@@ -386,6 +400,7 @@ export default function App() {
     handleRedo,
     handleSave,
     handleSaveAs,
+    togglePageView,
     handleUndo,
   ]);
 
@@ -505,7 +520,7 @@ export default function App() {
         onUndo={() => void handleUndo()}
         onRedo={() => void handleRedo()}
         onToggleTrackChanges={() => setTrackChanges((v) => !v)}
-        onTogglePageView={() => setPageView((v) => !v)}
+        onTogglePageView={() => void togglePageView()}
         onZoomIn={() => setZoom((z) => Math.min(1.8, Math.round((z + 0.1) * 10) / 10))}
         onZoomOut={() => setZoom((z) => Math.max(0.6, Math.round((z - 0.1) * 10) / 10))}
         onZoomReset={() => setZoom(1)}
@@ -544,6 +559,7 @@ export default function App() {
         <div className="workspace">
           {showLeft && (
             <OutlineSidebar
+              pageCount={pageView ? pageCount : undefined}
               document={session.document}
               currentFilePath={session.filePath}
               recentFiles={recentFiles}
@@ -573,11 +589,12 @@ export default function App() {
             )}
 
             <DocumentCanvas
+              onPageCount={setPageCount}
               key={session.tabId}
               historyVersion={historyVersion}
               document={session.document}
               zoom={zoom}
-              pageView={pageView}
+              pageView={pageView || printing}
               trackChanges={trackChanges}
               author={author}
               searchQuery={showFind ? searchQuery : ''}

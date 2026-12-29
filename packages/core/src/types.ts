@@ -73,7 +73,11 @@ export interface ParagraphBlock {
   spaceAfterPt?: number;
   lineHeight?: number;
   pageBreakBefore?: boolean;
+  keepNext?: boolean;
+  keepLines?: boolean;
+  widowControl?: boolean;
   hasSectionBreak?: boolean;
+  sectionBreakNextPage?: boolean;
   hasProtectedNodes?: boolean;
   commentIds?: string[];
   segments: ParagraphSegment[];
@@ -117,6 +121,7 @@ export interface TableBlock {
   partPath: string;
   borderColor?: string;
   borders?: TableBorderSpec;
+  colWidthsPt?: number[];
   rows: TableRowModel[];
 }
 
@@ -165,6 +170,9 @@ export interface StyleDefinition {
   spaceBeforePt?: number;
   spaceAfterPt?: number;
   lineHeight?: number;
+  keepNext?: boolean;
+  keepLines?: boolean;
+  widowControl?: boolean;
   runFormat: RunFormat;
 }
 
