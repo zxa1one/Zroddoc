@@ -1,76 +1,111 @@
 # IntactOffice
 
-> 专为 macOS 打造的 **60/120 FPS 外科手术式无损 Office（`.docx`）开源编辑器**——在 Mac 上丝滑查看与修改，发回 Windows Microsoft Word **零格式破坏**。
+<p align="center">
+  <img src="./apps/desktop/build/icon.png" width="112" height="112" alt="IntactOffice Icon" />
+</p>
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+<p align="center">
+  <strong>专为 macOS 打造的 60/120 FPS 外科手术式无损 Word（<code>.docx</code> / <code>.docm</code>）开源编辑器</strong><br/>
+  <em>Surgical, byte-preserving OOXML Word editor for macOS — zero formatting corruption when sent back to Windows Microsoft Word.</em>
+</p>
 
-## 为什么做 IntactOffice？
+<p align="center">
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
+  <img src="https://img.shields.io/badge/Version-1.0.0-16a34a.svg" alt="Version 1.0.0" />
+  <img src="https://img.shields.io/badge/Platform-macOS%20Apple%20Silicon-0f172a.svg" alt="macOS Apple Silicon" />
+  <img src="https://img.shields.io/badge/Tests-105%20Passing-2563eb.svg" alt="105 Tests Passing" />
+</p>
 
-在 macOS 上处理 Windows 发来的 Word（`.docx`）文档一直存在两难：
-- **Pages / LibreOffice**：打开时会把原文件翻译成自己的内部模型，保存导出后页数、表格、公式、页眉页脚和微软私有扩展经常跑版；
-- **传统套壳办公软件**：在 Mac 触控板上容易掉帧、卡顿、启动沉重。
+---
 
-**IntactOffice** 选择了第三条路——**Surgical OOXML Patching（外科手术式局部 XML 修补）**：
-- **逐字节透传未改动组件**：样式表（`styles.xml`）、主题、图片、页眉页脚、图表、SmartArt、数学公式（OMML）、脚注批注、甚至 VBA 宏（`vbaProject.bin`）在保存时 **一字节都不改**（自动做 SHA-256 校验）；
-- **精确字符区间补丁**：就算在修改过的 `word/document.xml` 里，也不做全量 XML 反序列化重建，而是只替换你动过的 `<w:t>` 文本区间，原段落的 `<w:rPr>`、`<w:pPr>`、`w14:paraId` 和受保护公式/图片全部原样保留；
-- **原生 60/120 FPS 滚动体验**：纯 macOS 原生合成滚动，无 20 FPS 锁帧，无触控板微滚动吞帧。
+![IntactOffice Editor Overview](./docs/images/editor-overview.png)
 
-## v0.1 核心特性（Word `.docx` 专精版）
+## 为什么做 IntactOffice？ / Why IntactOffice?
 
-- **丝滑浏览与大纲导航**：自动按 Word `Heading 1–6` / `outlineLvl` 生成大纲目录，真实还原 A4/Letter 纸张比例、页眉页脚、表格合并（`gridSpan` / `vMerge`）、底纹与内嵌图片。
-- **多 Run 样式无损编辑**：采用最小前缀/后缀 Diff 映射，修改局部文字时自动保留原加粗、颜色、字体与超链接。
-- **微软 Word 原生修订模式（Track Changes）**：一键开关，直接写入标准 `<w:del>` / `<w:ins>` 红线修订标签，发回 Windows Word 可直接审阅接受/拒绝。
-- **表格无损编辑与克隆行**：修改任意单元格或一键克隆整行（100% 继承原列宽、边框、底纹与字体样式），并自动保护含纵向合并（`vMerge`）的行。
-- **查找与无损全局替换（`⌘F`）**：支持正文、表格、页眉页脚一键替换（可配合修订模式生成红线）。
-- **右侧无损体检与实时 Diff 面板**：
-  - 实时列出每处改前/改后对比，支持撤销/重做/一键还原；
-  - 自动检测文档用到的 **Windows 字体在本机 Mac 的缺失情况**（保存仍保留原字体定义）；
-  - 每次保存输出 **ZIP 逐条目 SHA-256 + XML 合法性校验报告**，原子写盘防止断电损坏原文件。
+在 macOS 上修改 Windows 发来的复杂 `.docx` / `.docm` 文档一直很痛苦：
+- **转换式编辑器（Pages / LibreOffice）**：打开时会把原文件翻译成自己的内部模型，保存导出后经常破坏原样式表、表格列宽、数学公式、页眉页脚和 VBA 宏；
+- **重型套壳办公软件**：动辄数 GB、订阅弹窗多、在 Mac 触控板上容易掉帧卡顿。
 
-## 保存启用宏的 Word 文档
+**IntactOffice** 采用 **Surgical OOXML Patching（外科手术式局部 XML 修补）**：
+- **未改动组件 SHA-256 逐字节原封不动**：`styles.xml`、主题、内嵌媒体、图表、SmartArt、OMML 数学公式、域代码以及 `.docm` 里的 `vbaProject.bin` 宏二进制一字节不动，每次保存自动执行 ZIP + SHA-256 完整性校验；
+- **字符区间级精准补丁**：修改过的 `word/document.xml` 也不做整棵 DOM 重写，仅替换变更的字符区间，原段落属性、运行样式与微软扩展命名空间原样保留；
+- **轻量、离线、60/120 FPS**：纯本地离线运行，内置实时无损体检、Windows 字体缺失预警和 XML 级 Diff 面板。
 
-打开 `.docm` 后，保存、另存为和自动备份都会保留 `.docm` 格式。IntactOffice 保留文档里的 VBA 项目，不运行或编辑宏。
+---
 
-如果旧副本的扩展名是 `.docx`，但内部声明了启用宏的 Word 格式或包含 VBA 项目，按 ⌘S 会打开“另存为”，建议保存一份 `.docm` 副本。手动输入冲突的 Word 后缀时，程序会修正后缀。若修正后遇到同名文件，会先询问是否替换。
+## v1.0.0 核心特性 / Features
 
-## 保存后撤销和重做
+### 1. 所见即所得无损编辑与跨段选中
+- **真所见即所得富文本输入**：支持中文输入法（IME）、保留多 Run 样式的回车分段、防跨表/防跨分节符的安全退格合并、行内保护公式与图片不被误删。
+- **跨段连续拖选编辑**：支持鼠标跨多段拖选、`Shift+Click` 与 `⌘A` 全选，一键批量改字体/字号/颜色/对齐、带格式复制/剪切与单步撤销跨段删除。
+- **格式刷与保留格式粘贴**：单击刷一次 / 双击连续锁定刷（`⌘⇧C` / `⌘⇧V`）；从网页或 Word 粘贴富文本时自动保留加粗、颜色、标题与多段结构。
+- **全套 Word 中英文字体 + 本机字体**：中英混排自动分写 `w:eastAsia` 与 `w:ascii`，缺失的 Windows 字体预览回退、保存原样保留。
 
-同一标签页内，保存和另存为都会保留最近 100 步编辑记录。按 ⌘Z 撤销，按 ⇧⌘Z 重做。回到最近一次成功保存的版本时，未保存标记会消失。撤销后另作修改会清除原来的重做记录。
+### 2. 精确排版引擎（多栏 · 分节 · 标尺 · 表格 · 图片）
+- **交互式厘米标尺与页面设置**：支持直接拖动页边距、首行缩进、左右缩进，支持 A4/Letter/B5/A5/A3/Legal、横竖版与页边距预设。
+- **多栏排版与分节独立版式**：原生读写 `<w:cols>`（1/2/3 栏与栏间分隔线），支持插入下一页/连续分节符，并可针对**单个分节独立设置横竖版、分栏与页边距**。
+- **表格与图片可视化操控**：鼠标直接拖动表格列宽、一键学术三线表/全框线/无框线、右合并/下合并/拆分单元格、自适应页宽；图片支持四角等比拖放缩放与 4 种原生文字环绕（嵌入/左浮/右浮/上下型）。
+- **像素级分页与纯净 A4 PDF 导出**：基于实际渲染高度分页，跨页自动拆分长段落与保持纵向合并表格组完整，一键导出干净 PDF（`⌘P`）。
 
-右侧 Diff 面板以最近保存的版本为准。“全部还原”也可以撤销。关闭标签页后，编辑记录随之清除。
+### 3. 专业学术论文与深度审阅
+- **Word 原生页码系统**：支持底部居中/右侧、`第 X 页 / 共 Y 页`、阿拉伯数字/大小写罗马数字、分节起始页码与 **首页不同（`<w:titlePg/>` 封面不编页码）**。
+- **引用工具栏**：一键生成/原地更新 **自动目录（TOC，支持点击跳转）**、**1 / 1.1 / 1.1.1 多级标题自动编号**、带 `SEQ` 域的 **图/表题注** 以及可点击的 **交叉引用（`REF` 域）**。
+- **深度协同审阅**：开启红线修订模式（`<w:ins>` / `<w:del>`）后，右侧「审阅」面板支持**逐条定位、接受或拒绝修订**；「批注」面板支持微软 Word 标准 **楼中楼回复与标记已解决**（`word/commentsExtended.xml`）。
 
-## 找回未保存的文档
+### 4. 日常贴心体验与防丢保护
+- **自定义保存路径与命名弹窗**：点右上角「保存」直接自选文件夹与文件名（自动记住上次目录并保护 `.docx`/`.docm` 后缀）；已有文件按 `⌘S` 秒速原位保存。
+- **底部「只看内容」抄写放大模式**：一键隐藏全部工具栏与侧边栏，防误触编辑，支持 **50%–250%** 自由缩放与 **适宽放大**，方便对照抄写与专注阅读（`⌘⇧F` / `Esc` 退出）。
+- **崩溃自动恢复 & 跨保存撤销**：自动后台防崩溃快照，意外退出重启可一键恢复副本；保存后保留最近 100 步撤销/重做历史。
 
-编辑停顿约 2 秒后，桌面端会在本机备份文档，包含光标所在段落已输入的文字。持续输入时每 30 秒尝试备份一次。异常退出后只能找回最近一次成功备份的内容。
+![Content-Only Reading Mode](./docs/images/reading-mode.png)
 
-重新启动时可选择“恢复副本”“稍后”或“移到废纸篓”。选“稍后”会保留备份，可通过“文件 → 恢复未保存的文档…”再次打开。恢复的文档需要另存为。成功保存或明确放弃修改后，对应备份会被清除。
+---
 
-## 架构设计
+## 架构设计 / Architecture
 
 ```text
 IntactOffice/
-├── packages/core/     # @intact-office/core — 零重依赖纯 TypeScript 无损 OOXML 引擎（可独立复用）
+├── packages/core/     # @intact-office/core — 零重依赖纯 TypeScript 外科手术式 OOXML 无损内核
 │   ├── src/xml/       # 字符区间级 Surgical XML 解析器、校验器、补丁器
-│   ├── src/zip/       # 字节透传 ZIP 读写与 SHA-256 完整性审计
-│   └── src/docx/      # DOCX 样式/编号/表格解析、无损修补、Track Changes、内置示例生成器
-└── apps/desktop/      # Electron + React + TypeScript macOS 桌面应用
+│   ├── src/zip/       # 字节透传 ZIP 读写与 SHA-256 逐条目完整性审计
+│   └── src/docx/      # 样式/多级编号/表格/多栏/分节/页码/目录/OMML/修订与楼中楼批注无损引擎
+└── apps/desktop/      # Electron + React + TypeScript macOS 原生体验桌面应用
 ```
 
-## 快速开始
+---
+
+## 快速开始 / Quick Start
 
 ```bash
+# 安装依赖 / Install dependencies
 npm install
-npm test          # 运行无损往返校验和桌面端恢复测试
-npm run build     # 构建 core 引擎与 desktop 桌面端
-npm --workspace=@intact-office/desktop run start   # 启动 IntactOffice 桌面端
+
+# 运行全部 105 项自动化无损与桌面测试 / Run all 105 automated tests
+npm test
+
+# TypeScript 严格类型检查 / Strict typecheck
+npm run typecheck
+
+# 构建内核与桌面端 / Build core & desktop
+npm run build
+
+# 启动桌面应用 / Launch desktop app
+npm --workspace=@intact-office/desktop run start
+
+# 打包 macOS .app 与 .dmg 安装镜像 / Package macOS .app & .dmg
+CSC_IDENTITY_AUTO_DISCOVERY=false npm run package:dmg
 ```
 
-## Roadmap
+---
 
-- [x] **v0.1**：Word（`.docx`）外科手术式无损编辑、原生 Track Changes、表格克隆行、Windows 字体体检与 SHA-256 保存校验
-- [ ] **v0.2**：Excel（`.xlsx`）外科手术式无损编辑（保留 `styles.xml` / 透视表 / 图表 / 宏，接入 HyperFormula 本地重算与 `fullCalcOnLoad="1"`）
-- [ ] **v0.3**：可选本地 AI 侧边栏（BYOK，通过安全结构化工具链批量改文档/改表，预览 Diff 后一键写入）
+## 已知边界 / Known Scope
+
+- 专注于现代 `.docx` / `.docm` 格式（不含旧版二进制 `.doc` 或密码加密文件）；
+- VBA 宏（`.docm`）、图表、SmartArt 与 OMML 数学公式采用**锁定原样无损保留**策略（数学公式支持高质量渲染预览，但不运行宏、不原地重绘图表）；
+- 若 Mac 本机未安装文档中的 Windows 字体，预览会回退至相近系统字体（屏幕断行可能与 Windows 存在 1–2 行微差），但保存绝不修改原字体定义。
+
+---
 
 ## License
 
-[MIT](./LICENSE)
+[MIT](./LICENSE) © IntactOffice Contributors

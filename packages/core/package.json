@@ -1,6 +1,6 @@
 {
   "name": "@intact-office/core",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "Surgical, byte-preserving OOXML (.docx) lossless parser, patcher, Track Changes writer, and Windows compatibility verifier.",
   "license": "MIT",
   "type": "module",

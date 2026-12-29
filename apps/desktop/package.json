@@ -1,8 +1,9 @@
 {
   "name": "@intact-office/desktop",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "private": true,
-  "description": "IntactOffice Desktop — 60/120 FPS lossless Word (.docx) editor for macOS.",
+  "description": "IntactOffice Desktop — 60/120 FPS lossless Word (.docx / .docm) editor for macOS.",
+  "author": "IntactOffice Contributors",
   "license": "MIT",
   "main": "dist-electron/main.cjs",
   "scripts": {
@@ -11,10 +12,11 @@
     "build": "vite build && npm run build:electron",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "start": "npm run build && env -u ELECTRON_RUN_AS_NODE electron .",
-    "package:mac": "electron-builder --mac dir --config.electronVersion=$(node -p \"require('electron/package.json').version\")"
+    "package:mac": "electron-builder --mac dir --config.electronVersion=$(node -p \"require('electron/package.json').version\")",
+    "package:dmg": "electron-builder --mac dmg dir --config.electronVersion=$(node -p \"require('electron/package.json').version\")"
   },
   "dependencies": {
-    "@intact-office/core": "0.1.0",
+    "@intact-office/core": "1.0.0",
     "lucide-react": "^0.475.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
@@ -36,6 +38,7 @@
     "npmRebuild": false,
     "productName": "IntactOffice",
     "directories": {
+      "buildResources": "build",
       "output": "release"
     },
     "files": [
@@ -43,7 +46,15 @@
       "dist-electron/**/*",
       "package.json"
     ],
+    "dmg": {
+      "title": "IntactOffice ${version}",
+      "window": {
+        "width": 540,
+        "height": 380
+      }
+    },
     "mac": {
+      "icon": "build/icon.icns",
       "category": "public.app-category.productivity",
       "target": [
         {
@@ -55,12 +66,14 @@
         {
           "ext": "docx",
           "name": "Microsoft Word Document",
-          "role": "Editor"
+          "role": "Editor",
+          "icon": "build/icon.icns"
         },
         {
           "ext": "docm",
           "name": "Microsoft Word Macro-Enabled Document",
-          "role": "Editor"
+          "role": "Editor",
+          "icon": "build/icon.icns"
         }
       ]
     }
