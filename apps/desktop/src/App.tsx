@@ -12,6 +12,7 @@ import { FindReplaceBar } from './components/FindReplaceBar';
 import { FormatBar, type ActiveSelectionContext } from './components/FormatBar';
 import { InspectorPanel } from './components/InspectorPanel';
 import { OutlineSidebar } from './components/OutlineSidebar';
+import { extractFormatPainterPayload, type FormatPainterPayload } from './components/richPaste';
 import { TabBar } from './components/TabBar';
 import { Toolbar } from './components/Toolbar';
 import { WelcomeScreen } from './components/WelcomeScreen';
@@ -84,6 +85,7 @@ export default function App() {
   const [caseSensitive, setCaseSensitive] = useState(false);
   const [activeHighlightId, setActiveHighlightId] = useState<string | null>(null);
   const [activeSelection, setActiveSelection] = useState<ActiveSelectionContext | null>(null);
+  const [formatPainter, setFormatPainter] = useState<FormatPainterPayload | null>(null);
   const [pendingCursor, setPendingCursor] = useState<{ targetId: string; offset: number } | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [toast, setToast] = useState<ToastState | null>(null);
@@ -257,6 +259,67 @@ export default function App() {
     },
     [handleEdit],
   );
+
+  const handleTriggerFormatPainter = useCallback(
+    (mode: 'single' | 'locked') => {
+      if (!syncedActiveSelection) return;
+      const payload = extractFormatPainterPayload(
+        syncedActiveSelection.paragraph,
+        mode,
+        syncedActiveSelection.selectionRange,
+        syncedActiveSelection.caretOffset,
+      );
+      setFormatPainter(payload);
+      showToast(
+        mode === 'locked'
+          ? '格式刷已锁定：可连续点击多个段落应用（按 Esc 退出）'
+          : '已复制当前样式：点击目标段落或划词应用格式',
+      );
+    },
+    [showToast, syncedActiveSelection],
+  );
+
+  const handleApplyFormatPainter = useCallback(
+    async (targetId: string, range?: { start: number; end: number }) => {
+      if (!formatPainter) return;
+      if (commitDraftRef.current) await commitDraftRef.current();
+      await handleEdit({
+        type: 'applyPaintedFormat',
+        targetId,
+        range,
+        charFormat: formatPainter.charFormat,
+        paragraphLayout: range ? undefined : formatPainter.paragraphLayout,
+      });
+      if (formatPainter.mode === 'single') {
+        setFormatPainter(null);
+      }
+      showToast(range ? '已将格式刷应用到选中文字' : '已将格式刷应用到目标段落');
+    },
+    [formatPainter, handleEdit, showToast],
+  );
+
+  useEffect(() => {
+    const onGlobalKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && formatPainter) {
+        setFormatPainter(null);
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'c' && syncedActiveSelection) {
+        e.preventDefault();
+        handleTriggerFormatPainter('single');
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'v' && formatPainter && syncedActiveSelection) {
+        e.preventDefault();
+        void handleApplyFormatPainter(
+          syncedActiveSelection.paragraph.id,
+          syncedActiveSelection.selectionRange,
+        );
+      }
+    };
+    window.addEventListener('keydown', onGlobalKeyDown);
+    return () => window.removeEventListener('keydown', onGlobalKeyDown);
+  }, [formatPainter, handleApplyFormatPainter, handleTriggerFormatPainter, syncedActiveSelection]);
 
   const handleInsertImage = useCallback(
     async (targetId: string) => {
@@ -565,12 +628,15 @@ export default function App() {
           active={syncedActiveSelection}
           pageSetup={session.document.pageSetup}
           showRuler={showRuler}
+          formatPainter={formatPainter}
           installedFonts={installedFonts}
           trackChanges={trackChanges}
           author={author}
           hasTrackChangesInDoc={session.document.compatibility.hasTrackChanges}
           onToggleTrackChanges={() => setTrackChanges((v) => !v)}
           onToggleRuler={() => setShowRuler((v) => !v)}
+          onTriggerFormatPainter={handleTriggerFormatPainter}
+          onCancelFormatPainter={() => setFormatPainter(null)}
           onAuthorChange={setAuthor}
           onOpenFind={() => setShowFind(true)}
           onInsertImage={handleInsertImage}
@@ -620,6 +686,8 @@ export default function App() {
               zoom={zoom}
               pageView={pageView || printing}
               showRuler={showRuler && !printing}
+              formatPainterActive={Boolean(formatPainter)}
+              onApplyFormatPainter={handleApplyFormatPainter}
               trackChanges={trackChanges}
               author={author}
               searchQuery={showFind ? searchQuery : ''}

@@ -29,6 +29,7 @@ import {
   Merge,
   Minus,
   PaintBucket,
+  Paintbrush,
   Palette,
   Plus,
   RectangleHorizontal,
@@ -47,6 +48,7 @@ import {
 } from 'lucide-react';
 import type { EditOperation, PageSetup, ParagraphBlock } from '@intact-office/core';
 import { cmToPt, ptToCm } from './PageRuler';
+import type { FormatPainterPayload } from './richPaste';
 import { getFormatAtSelection } from './richText';
 
 export interface ActiveSelectionContext {
@@ -65,12 +67,15 @@ interface FormatBarProps {
   active: ActiveSelectionContext | null;
   pageSetup: PageSetup;
   showRuler: boolean;
+  formatPainter: FormatPainterPayload | null;
   installedFonts: string[];
   trackChanges: boolean;
   author: string;
   hasTrackChangesInDoc: boolean;
   onToggleTrackChanges: () => void;
   onToggleRuler: () => void;
+  onTriggerFormatPainter: (mode: 'single' | 'locked') => void;
+  onCancelFormatPainter: () => void;
   onAuthorChange: (val: string) => void;
   onOpenFind: () => void;
   onInsertImage: (targetId: string) => Promise<void>;
@@ -310,12 +315,15 @@ export const FormatBar: React.FC<FormatBarProps> = ({
   active,
   pageSetup,
   showRuler,
+  formatPainter,
   installedFonts,
   trackChanges,
   author,
   hasTrackChangesInDoc,
   onToggleTrackChanges,
   onToggleRuler,
+  onTriggerFormatPainter,
+  onCancelFormatPainter,
   onAuthorChange,
   onOpenFind,
   onInsertImage,
@@ -511,6 +519,28 @@ export const FormatBar: React.FC<FormatBarProps> = ({
 
       {ribbonTab === 'home' && (
         <div className="format-bar-scroll">
+          {/* Format Painter (single click = once, double click = locked continuous mode) */}
+          <button
+            className={`fmt-btn text-btn ${formatPainter ? 'active painter-on' : ''}`}
+            disabled={!formatPainter && disabled}
+            onMouseDown={keepFocus}
+            onClick={() => {
+              if (formatPainter) onCancelFormatPainter();
+              else onTriggerFormatPainter('single');
+            }}
+            onDoubleClick={() => onTriggerFormatPainter('locked')}
+            title={
+              formatPainter
+                ? '点击或按 Esc 退出格式刷'
+                : '格式刷：单击刷一次，双击锁定连续刷多段（⌘⇧C 复制 / ⌘⇧V 应用）'
+            }
+          >
+            <Paintbrush size={14} />
+            <span>{formatPainter?.mode === 'locked' ? '连续刷' : '格式刷'}</span>
+          </button>
+
+          <div className="fmt-divider" />
+
           {/* Heading / Style selector */}
           <select
             className="fmt-select style-select"
@@ -1668,7 +1698,11 @@ export const FormatBar: React.FC<FormatBarProps> = ({
       )}
 
       <div className="fmt-status-pill">
-        {p ? (
+        {formatPainter ? (
+          <span className="painter-status">
+            <strong>{formatPainter.mode === 'locked' ? '连续格式刷' : '格式刷就绪'}</strong> · 点击段落应用（Esc 取消）
+          </span>
+        ) : p ? (
           hasRange ? (
             <span>
               已选 <strong>{active!.selectionRange!.end - active!.selectionRange!.start}</strong> 字

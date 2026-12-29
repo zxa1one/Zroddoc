@@ -1,4 +1,4 @@
-import type { ImageWrapMode, PageSetup, RunFormat } from '../types.js';
+import type { ImageWrapMode, PageSetup, RichPasteParagraph, RichPasteRun, RunFormat } from '../types.js';
 import { parsePageSetup } from './styles.js';
 import {
   applyXmlPatches,
@@ -2399,4 +2399,240 @@ export function patchPageSetup(
   if (nextXml === xml) return { xml, changed: false };
   assertValidXml(nextXml);
   return { xml: nextXml, changed: true };
+}
+
+function buildRichRunXml(run: RichPasteRun, baseRPrXml: string): string {
+  if (!run.text) return '';
+  const hasFmt = run.format && Object.values(run.format).some((v) => v !== undefined);
+  const rPrXml = hasFmt
+    ? updateRPrXml(baseRPrXml || '<w:rPr></w:rPr>', run.format!)
+    : baseRPrXml;
+  const cleanRPr = rPrXml === '<w:rPr></w:rPr>' || rPrXml === '<w:rPr/>' ? '' : rPrXml;
+  return `<w:r>${cleanRPr}${buildRunContentWithLineBreaks(run.text, 'w:t')}</w:r>`;
+}
+
+function buildRichRunsXml(runs: RichPasteRun[], baseRPrXml: string): string {
+  return runs.map((r) => buildRichRunXml(r, baseRPrXml)).join('');
+}
+
+function spliceRunsIntoParagraph(
+  xml: string,
+  pEl: XmlElement,
+  startOffset: number,
+  endOffset: number,
+  runsXml: string,
+): string {
+  const { slots, plainText } = collectEditableSlots(pEl, xml);
+  const s = Math.max(0, Math.min(plainText.length, startOffset));
+  const e = Math.max(s, Math.min(plainText.length, endOffset));
+
+  if (slots.length === 0) {
+    const patch: XmlPatch = pEl.selfClosing
+      ? {
+          start: pEl.start,
+          end: pEl.end,
+          replacement: `<${pEl.name}${pEl.rawAttrs}>${runsXml}</${pEl.name}>`,
+        }
+      : {
+          start: pEl.closeTagStart,
+          end: pEl.closeTagStart,
+          replacement: runsXml,
+        };
+    const nextXml = applyXmlPatches(xml, [patch]);
+    assertValidXml(nextXml);
+    return nextXml;
+  }
+
+  const patches: XmlPatch[] = [];
+  let inserted = false;
+
+  for (const slot of slots) {
+    const overlaps =
+      e > s
+        ? slot.charEnd > s && slot.charStart < e
+        : s >= slot.charStart && s <= slot.charEnd && !inserted;
+    if (!overlaps) continue;
+
+    const rEl = slot.rEl;
+    const isDirectCleanRun =
+      pEl.children.includes(rEl) &&
+      rEl.children.every((c) => c.name === 'w:rPr' || c.name === 'w:t');
+
+    const localStart = Math.max(0, Math.min(slot.text.length, s - slot.charStart));
+    const localEnd = Math.max(localStart, Math.min(slot.text.length, e - slot.charStart));
+    const before = slot.text.slice(0, localStart);
+    const after = slot.text.slice(localEnd);
+
+    if (isDirectCleanRun) {
+      const pieces: string[] = [];
+      if (before) pieces.push(`<w:r>${slot.rPrXml}${buildRunContentWithLineBreaks(before, 'w:t')}</w:r>`);
+      if (!inserted) {
+        pieces.push(runsXml);
+        inserted = true;
+      }
+      if (after) pieces.push(`<w:r>${slot.rPrXml}${buildRunContentWithLineBreaks(after, 'w:t')}</w:r>`);
+      patches.push({ start: rEl.start, end: rEl.end, replacement: pieces.join('') });
+    } else {
+      // Fallback for runs inside hyperlinks/ins/drawings: trim selected text and insert runs after run
+      patches.push({
+        start: slot.tEl.start,
+        end: slot.tEl.end,
+        replacement: buildRunContentWithLineBreaks(before + after, 'w:t'),
+      });
+      if (!inserted) {
+        const anchorEnd = pEl.children.includes(rEl) ? rEl.end : pEl.closeTagStart;
+        patches.push({ start: anchorEnd, end: anchorEnd, replacement: runsXml });
+        inserted = true;
+      }
+    }
+  }
+
+  if (!inserted) {
+    patches.push({ start: pEl.closeTagStart, end: pEl.closeTagStart, replacement: runsXml });
+  }
+
+  const nextXml = applyXmlPatches(xml, patches);
+  assertValidXml(nextXml);
+  return nextXml;
+}
+
+/**
+ * Surgically pastes one or more formatted rich-text paragraphs at [offset, endOffset)
+ * inside a target paragraph, preserving untouched runs, equations, images, and
+ * emitting valid Word OOXML <w:p> / <w:r> / <w:rPr> elements.
+ */
+export function patchPasteRichContent(
+  xml: string,
+  pEl: XmlElement,
+  offset: number,
+  endOffset: number | undefined,
+  paragraphs: RichPasteParagraph[],
+  allowMultiParagraph = true,
+): { xml: string; addedParagraphs: number; focusOffset: number; insertedSummary: string } {
+  const validParas = paragraphs
+    .map((p) => ({ ...p, runs: p.runs.filter((r) => r.text.length > 0) }))
+    .filter((p) => p.runs.length > 0 || paragraphs.length > 1);
+  if (validParas.length === 0) {
+    return { xml, addedParagraphs: 0, focusOffset: offset, insertedSummary: '' };
+  }
+
+  const baseRPrXml = getParagraphDefaultRPrXml(pEl, xml);
+  const s = Math.max(0, offset);
+  const e = endOffset !== undefined ? Math.max(s, endOffset) : s;
+
+  if (validParas.length === 1 || !allowMultiParagraph) {
+    const mergedRuns: RichPasteRun[] = [];
+    validParas.forEach((p, idx) => {
+      if (idx > 0) mergedRuns.push({ text: '\n' });
+      mergedRuns.push(...p.runs);
+    });
+    const runsXml = buildRichRunsXml(mergedRuns, baseRPrXml);
+    const nextXml = spliceRunsIntoParagraph(xml, pEl, s, e, runsXml);
+    const plainInserted = mergedRuns.map((r) => r.text).join('');
+    return {
+      xml: nextXml,
+      addedParagraphs: 0,
+      focusOffset: s + plainInserted.length,
+      insertedSummary: plainInserted.slice(0, 40),
+    };
+  }
+
+  // Multi-paragraph rich paste:
+  // 1) Remove any selected range [s, e)
+  let workXml = xml;
+  if (e > s) {
+    workXml = spliceRunsIntoParagraph(workXml, pEl, s, e, '');
+  }
+  const reparsedAfterTrim = parseXml(workXml);
+  if (!reparsedAfterTrim.root) throw new Error('Failed to reparse XML during rich paste');
+  // Re-locate pEl by its start offset (identical because splice only mutates inside pEl)
+  const trimmedPEl = collectDescendants(
+    reparsedAfterTrim.root,
+    (n) => n.name === 'w:p' && n.start === pEl.start,
+  )[0];
+  if (!trimmedPEl) throw new Error('Target paragraph not found during rich paste');
+
+  // 2) Split trimmedPEl at offset s into leftHalf + rightHalf
+  const splitRes = patchSplitParagraph(workXml, trimmedPEl, s);
+  workXml = splitRes.xml;
+
+  // Locate leftHalf (at pEl.start) and rightHalf (immediately following sibling <w:p>)
+  const parsedSplit = parseXml(workXml);
+  if (!parsedSplit.root) throw new Error('Failed to reparse XML after split');
+  const leftP = collectDescendants(
+    parsedSplit.root,
+    (n) => n.name === 'w:p' && n.start === pEl.start,
+  )[0];
+  if (!leftP) throw new Error('Left split paragraph missing');
+  const rightP = collectDescendants(
+    parsedSplit.root,
+    (n) => n.name === 'w:p' && n.start >= leftP.end,
+  )[0];
+  if (!rightP) throw new Error('Right split paragraph missing');
+
+  const firstRunsXml = buildRichRunsXml(validParas[0].runs, baseRPrXml);
+  const lastPara = validParas[validParas.length - 1];
+  const lastRunsXml = buildRichRunsXml(lastPara.runs, baseRPrXml);
+  const lastFocusOffset = lastPara.runs.map((r) => r.text).join('').length;
+
+  // Build clean middle paragraphs inheriting base paragraph layout + pasted heading/alignment
+  const basePPr = findChild(leftP, 'w:pPr');
+  const basePPrXml = basePPr ? workXml.slice(basePPr.start, basePPr.end) : '';
+  const buildStyledParaXml = (para: RichPasteParagraph): string => {
+    let paraXml = `<w:p>${basePPrXml}${buildRichRunsXml(para.runs, baseRPrXml)}</w:p>`;
+    if (para.align !== undefined || (para.headingLevel !== undefined && para.headingLevel > 0)) {
+      const parsedOne = parseXml(paraXml);
+      if (parsedOne.root) {
+        paraXml = patchParagraphLayout(paraXml, parsedOne.root, {
+          align: para.align,
+          headingLevel: para.headingLevel,
+        }).xml;
+      }
+    }
+    return paraXml;
+  };
+  const middleParasXml = validParas.slice(1, -1).map(buildStyledParaXml).join('');
+
+  const finalPatches: XmlPatch[] = [];
+  if (firstRunsXml) {
+    if (leftP.selfClosing) {
+      finalPatches.push({
+        start: leftP.start,
+        end: leftP.end,
+        replacement: `<${leftP.name}${leftP.rawAttrs}>${firstRunsXml}</${leftP.name}>`,
+      });
+    } else {
+      finalPatches.push({
+        start: leftP.closeTagStart,
+        end: leftP.closeTagStart,
+        replacement: firstRunsXml,
+      });
+    }
+  }
+  if (middleParasXml) {
+    finalPatches.push({ start: leftP.end, end: leftP.end, replacement: middleParasXml });
+  }
+  if (lastRunsXml) {
+    const rightPPr = findChild(rightP, 'w:pPr');
+    const insertAt = rightPPr ? rightPPr.end : rightP.openTagEnd;
+    if (rightP.selfClosing) {
+      finalPatches.push({
+        start: rightP.start,
+        end: rightP.end,
+        replacement: `<${rightP.name}${rightP.rawAttrs}>${lastRunsXml}</${rightP.name}>`,
+      });
+    } else {
+      finalPatches.push({ start: insertAt, end: insertAt, replacement: lastRunsXml });
+    }
+  }
+
+  const nextXml = applyXmlPatches(workXml, finalPatches);
+  assertValidXml(nextXml);
+  const summary = validParas.map((p) => p.runs.map((r) => r.text).join('')).join(' / ').slice(0, 48);
+  return {
+    xml: nextXml,
+    addedParagraphs: validParas.length - 1,
+    focusOffset: lastFocusOffset,
+    insertedSummary: summary,
+  };
 }

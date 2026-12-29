@@ -43,6 +43,7 @@ import {
   patchParagraphFormat,
   patchParagraphLayout,
   patchParagraphText,
+  patchPasteRichContent,
   patchRemoveCommentAnchors,
   patchResizeImage,
   patchResizeTableColumns,
@@ -495,6 +496,88 @@ export class IntactDocxSession {
       this.changes.push(record);
       this.cachedDoc = null;
       return { changed: true, change: record };
+    }
+
+    if (op.type === 'applyPaintedFormat') {
+      const target = resolveTargetElement(op.targetId, this.getCurrentXml);
+      let nextXml = target.xml;
+      let anyChanged = false;
+
+      if (op.charFormat && Object.keys(op.charFormat).length > 0) {
+        const charRes = patchParagraphFormat(nextXml, target.element, op.charFormat, op.range);
+        if (charRes.changed) {
+          nextXml = charRes.xml;
+          anyChanged = true;
+        }
+      }
+
+      if (!op.range && op.paragraphLayout && Object.keys(op.paragraphLayout).length > 0) {
+        const reparsedTarget = resolveTargetElement(op.targetId, (partPath) =>
+          partPath === target.partPath ? nextXml : this.getCurrentXml(partPath),
+        );
+        const layoutRes = patchParagraphLayout(nextXml, reparsedTarget.element, op.paragraphLayout);
+        if (layoutRes.changed) {
+          nextXml = layoutRes.xml;
+          anyChanged = true;
+        }
+      }
+
+      if (!anyChanged) return { changed: false };
+      this.pushUndoSnapshot();
+      this.xmlOverrides.set(target.partPath, nextXml);
+      const record: ChangeRecord = {
+        id: `chg-${this.changeSeq++}`,
+        targetId: op.targetId,
+        targetLabel: this.formatTargetLabel(op.targetId),
+        kind: op.type,
+        before: '原样式',
+        after: op.range ? `格式刷应用（局部 ${op.range.end - op.range.start} 字）` : '格式刷应用（整段样式）',
+        timestamp: new Date().toISOString(),
+      };
+      this.changes.push(record);
+      this.cachedDoc = null;
+      return { changed: true, change: record };
+    }
+
+    if (op.type === 'pasteRichContent') {
+      const target = resolveTargetElement(op.targetId, this.getCurrentXml);
+      const isHeaderFooter = op.targetId.startsWith('hdr:') || op.targetId.startsWith('ftr:');
+      const res = patchPasteRichContent(
+        target.xml,
+        target.element,
+        op.offset,
+        op.endOffset,
+        op.paragraphs,
+        !isHeaderFooter,
+      );
+      if (res.xml === target.xml) return { changed: false };
+
+      this.pushUndoSnapshot();
+      this.xmlOverrides.set(target.partPath, res.xml);
+
+      let focusTargetId = op.targetId;
+      if (res.addedParagraphs > 0) {
+        const match = /^(body(?::t:\d+:r:\d+:c:\d+)?:p:)(\d+)$/.exec(op.targetId);
+        if (match) focusTargetId = `${match[1]}${Number(match[2]) + res.addedParagraphs}`;
+      }
+
+      const record: ChangeRecord = {
+        id: `chg-${this.changeSeq++}`,
+        targetId: op.targetId,
+        targetLabel: this.formatTargetLabel(op.targetId),
+        kind: op.type,
+        before: '',
+        after: `保留格式粘贴 (${res.insertedSummary})`,
+        timestamp: new Date().toISOString(),
+      };
+      this.changes.push(record);
+      this.cachedDoc = null;
+      return {
+        changed: true,
+        change: record,
+        focusTargetId,
+        focusOffset: res.focusOffset,
+      };
     }
 
     if (op.type === 'updatePageSetup') {

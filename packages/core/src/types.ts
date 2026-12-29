@@ -233,6 +233,31 @@ export interface DocxDocumentModel {
   };
 }
 
+export interface RichPasteRun {
+  text: string;
+  format?: Partial<
+    Pick<
+      RunFormat,
+      | 'bold'
+      | 'italic'
+      | 'underline'
+      | 'strike'
+      | 'color'
+      | 'highlight'
+      | 'fontFamily'
+      | 'fontSizePt'
+      | 'superscript'
+      | 'subscript'
+    >
+  >;
+}
+
+export interface RichPasteParagraph {
+  align?: 'left' | 'center' | 'right' | 'justify';
+  headingLevel?: 0 | 1 | 2 | 3 | 4;
+  runs: RichPasteRun[];
+}
+
 export type EditOperation =
   | {
       type: 'editParagraphText';
@@ -276,6 +301,43 @@ export type EditOperation =
         headingLevel?: 0 | 1 | 2 | 3 | 4;
         listType?: 'none' | 'bullet' | 'decimal';
       };
+    }
+  | {
+      type: 'applyPaintedFormat';
+      targetId: string;
+      range?: { start: number; end: number };
+      charFormat: Partial<
+        Pick<
+          RunFormat,
+          | 'bold'
+          | 'italic'
+          | 'underline'
+          | 'strike'
+          | 'color'
+          | 'highlight'
+          | 'fontFamily'
+          | 'fontSizePt'
+          | 'superscript'
+          | 'subscript'
+        >
+      >;
+      paragraphLayout?: {
+        align?: 'left' | 'center' | 'right' | 'justify';
+        lineHeight?: number;
+        indentFirstLinePt?: number;
+        indentLeftPt?: number;
+        indentRightPt?: number;
+        spaceBeforePt?: number;
+        spaceAfterPt?: number;
+        headingLevel?: 0 | 1 | 2 | 3 | 4;
+      };
+    }
+  | {
+      type: 'pasteRichContent';
+      targetId: string;
+      offset: number;
+      endOffset?: number;
+      paragraphs: RichPasteParagraph[];
     }
   | {
       type: 'updatePageSetup';

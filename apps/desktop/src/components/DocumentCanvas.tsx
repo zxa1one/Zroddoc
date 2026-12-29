@@ -9,6 +9,7 @@ import type {
 } from '@intact-office/core';
 import type { ParagraphDraft } from '../../electron/recovery.js';
 import { PageRuler, ptToCm } from './PageRuler';
+import { hasRichFormatting, parseHtmlToRichParagraphs } from './richPaste';
 import {
   COLUMN_GAP,
   measurePages,
@@ -41,6 +42,8 @@ interface DocumentCanvasProps {
   zoom: number;
   pageView: boolean;
   showRuler: boolean;
+  formatPainterActive: boolean;
+  onApplyFormatPainter: (targetId: string, range?: { start: number; end: number }) => Promise<void>;
   onPageCount: (count: number) => void;
   trackChanges: boolean;
   author: string;
@@ -104,6 +107,8 @@ interface EditableParagraphProps {
   pendingCursorOffset: number | null;
   onConsumePendingCursor: () => void;
   onSelectImage: (key: string | null) => void;
+  formatPainterActive: boolean;
+  onApplyFormatPainter: (targetId: string, range?: { start: number; end: number }) => Promise<void>;
   onActivate: (ctx: ActiveSelectionContext, event: React.MouseEvent<HTMLDivElement>) => void;
   onDeactivate: (fromId?: string) => void;
   onMoveFocus: (dir: 'prev' | 'next', fromId: string) => void;
@@ -142,6 +147,8 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
   pendingCursorOffset,
   onConsumePendingCursor,
   onSelectImage,
+  formatPainterActive,
+  onApplyFormatPainter,
   onActivate,
   onDeactivate,
   onMoveFocus,
@@ -562,6 +569,17 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
       onClick={(e) => {
         e.stopPropagation();
         onSelectImage(null);
+        if (formatPainterActive) {
+          if (isEditing && editorRef.current) {
+            const sel = getSelectionOffsets(editorRef.current);
+            if (sel && sel.end > sel.start) {
+              void onApplyFormatPainter(p.id, sel);
+              return;
+            }
+          }
+          void onApplyFormatPainter(p.id);
+          return;
+        }
         if (!isEditing) {
           const node = e.currentTarget.querySelector('.doc-paragraph');
           const range = node?.ownerDocument.caretRangeFromPoint(e.clientX, e.clientY);
@@ -661,8 +679,28 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
               e.preventDefault();
               const el = editorRef.current;
               if (!el) return;
+              const html = e.clipboardData.getData('text/html');
               const plain = e.clipboardData.getData('text/plain');
-              if (insertPlainTextAtSelection(el, plain)) {
+              if (html) {
+                const parsed = parseHtmlToRichParagraphs(html);
+                if (parsed.length > 0 && hasRichFormatting(parsed)) {
+                  const sel = getSelectionOffsets(el) ?? {
+                    start: draftRef.current.length,
+                    end: draftRef.current.length,
+                  };
+                  void commitTextOnly().then(() =>
+                    onEdit({
+                      type: 'pasteRichContent',
+                      targetId: p.id,
+                      offset: sel.start,
+                      endOffset: sel.end,
+                      paragraphs: parsed,
+                    }),
+                  );
+                  return;
+                }
+              }
+              if (plain && insertPlainTextAtSelection(el, plain)) {
                 syncDraftFromDom();
               }
             }}
@@ -907,6 +945,8 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
   zoom,
   pageView,
   showRuler,
+  formatPainterActive,
+  onApplyFormatPainter,
   onPageCount,
   trackChanges,
   author,
@@ -1164,6 +1204,8 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
         onConsumePendingCursor();
       }}
       onSelectImage={setSelectedImageKey}
+      formatPainterActive={formatPainterActive}
+      onApplyFormatPainter={onApplyFormatPainter}
       onActivate={handleActivate}
       onDeactivate={handleDeactivate}
       onMoveFocus={handleMoveFocus}
@@ -1449,7 +1491,11 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
   );
 
   return (
-    <main ref={viewportRef} className="canvas-viewport" onClick={() => handleDeactivate()}>
+    <main
+      ref={viewportRef}
+      className={`canvas-viewport ${formatPainterActive ? 'format-painter-cursor' : ''}`}
+      onClick={() => handleDeactivate()}
+    >
       {showRuler && (
         <PageRuler
           pageSetup={document.pageSetup}

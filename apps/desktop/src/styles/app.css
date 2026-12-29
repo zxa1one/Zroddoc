@@ -697,6 +697,26 @@ body,
   color: var(--danger);
 }
 
+.fmt-btn.painter-on {
+  background: #dbeafe;
+  color: #1d4ed8;
+  border-color: rgba(37, 99, 235, 0.45);
+}
+
+.painter-status {
+  color: var(--accent);
+}
+
+.canvas-viewport.format-painter-cursor .doc-paragraph-wrap,
+.canvas-viewport.format-painter-cursor .doc-paragraph {
+  cursor: copy !important;
+}
+
+.canvas-viewport.format-painter-cursor .doc-paragraph-wrap:hover {
+  background: rgba(37, 99, 235, 0.1);
+  box-shadow: inset 0 0 0 1px rgba(37, 99, 235, 0.35);
+}
+
 .fmt-divider {
   width: 1px;
   height: 16px;
