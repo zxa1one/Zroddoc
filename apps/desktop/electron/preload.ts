@@ -11,7 +11,12 @@ export interface RecentFileItem {
 export interface IntactDesktopApi {
   getRecentFiles(): Promise<RecentFileItem[]>;
   getState(): Promise<SessionStatePayload | null>;
-  getSystemInfo(): Promise<{ username: string; hasOnlyOffice: boolean; installedFontCount: number }>;
+  getSystemInfo(): Promise<{
+    username: string;
+    hasOnlyOffice: boolean;
+    installedFontCount: number;
+    installedFonts: string[];
+  }>;
   openDialog(): Promise<SessionStatePayload | null>;
   openPath(filePath: string): Promise<SessionStatePayload>;
   openSample(): Promise<SessionStatePayload>;
@@ -23,6 +28,10 @@ export interface IntactDesktopApi {
   resetAll(): Promise<SessionStatePayload | null>;
   save(): Promise<{ state: SessionStatePayload; report: SaveVerificationReport } | null>;
   saveAs(): Promise<{ state: SessionStatePayload; report: SaveVerificationReport } | null>;
+  pickAndInsertImage(
+    targetId: string,
+  ): Promise<{ changed: boolean; state: SessionStatePayload } | null>;
+  exportPdf(): Promise<{ pdfPath: string } | null>;
   revealInFinder(targetPath?: string): Promise<void>;
   openInOnlyOffice(targetPath?: string): Promise<boolean>;
   getPathForFile(file: File): string;
@@ -43,6 +52,8 @@ const api: IntactDesktopApi = {
   resetAll: () => ipcRenderer.invoke('doc:reset-all'),
   save: () => ipcRenderer.invoke('doc:save'),
   saveAs: () => ipcRenderer.invoke('doc:save-as'),
+  pickAndInsertImage: (targetId) => ipcRenderer.invoke('doc:pick-and-insert-image', targetId),
+  exportPdf: () => ipcRenderer.invoke('doc:export-pdf'),
   revealInFinder: (targetPath) => ipcRenderer.invoke('doc:reveal-in-finder', targetPath),
   openInOnlyOffice: (targetPath) => ipcRenderer.invoke('doc:open-in-onlyoffice', targetPath),
   getPathForFile: (file) => webUtils.getPathForFile(file),

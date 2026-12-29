@@ -204,9 +204,18 @@ export type EditOperation =
       format: Partial<
         Pick<
           RunFormat,
-          'bold' | 'italic' | 'underline' | 'strike' | 'color' | 'highlight' | 'fontSizePt' | 'fontFamily'
+          | 'bold'
+          | 'italic'
+          | 'underline'
+          | 'strike'
+          | 'color'
+          | 'highlight'
+          | 'fontSizePt'
+          | 'fontFamily'
+          | 'superscript'
+          | 'subscript'
         >
-      >;
+      > & { clearFormatting?: boolean };
       /** Optional character range in paragraph plainText; omit to format entire paragraph. */
       range?: { start: number; end: number };
     }
@@ -217,13 +226,43 @@ export type EditOperation =
         align?: 'left' | 'center' | 'right' | 'justify';
         lineHeight?: number;
         indentFirstLinePt?: number;
-        headingLevel?: 0 | 1 | 2 | 3;
+        indentLeftPt?: number;
+        spaceBeforePt?: number;
+        spaceAfterPt?: number;
+        headingLevel?: 0 | 1 | 2 | 3 | 4;
+        listType?: 'none' | 'bullet' | 'decimal';
       };
     }
   | {
       type: 'insertParagraphAfter';
       targetId: string;
       text: string;
+    }
+  | {
+      type: 'insertPageBreakAfter';
+      targetId: string;
+    }
+  | {
+      type: 'insertTableAfter';
+      targetId: string;
+      rows: number;
+      cols: number;
+    }
+  | {
+      type: 'insertImageAfter';
+      targetId: string;
+      bytes: Uint8Array;
+      ext: 'png' | 'jpg' | 'jpeg' | 'webp' | 'gif';
+      widthPx: number;
+      heightPx: number;
+      alt?: string;
+    }
+  | {
+      type: 'setTableCellShading';
+      tableId: string;
+      rowIndex: number;
+      colIndex: number;
+      fillHex: string;
     }
   | {
       type: 'deleteParagraph';
@@ -239,6 +278,12 @@ export type EditOperation =
       type: 'deleteTableRow';
       tableId: string;
       rowIndex: number;
+    }
+  | {
+      type: 'acceptAllTrackChanges';
+    }
+  | {
+      type: 'rejectAllTrackChanges';
     }
   | {
       type: 'replaceAll';

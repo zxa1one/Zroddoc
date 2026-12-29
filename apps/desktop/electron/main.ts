@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, shell } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, shell } from 'electron';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -263,6 +263,7 @@ function buildAppMenu(): void {
         { type: 'separator' },
         { label: '无损保存', accelerator: 'CmdOrCtrl+S', click: () => sendCmd('save') },
         { label: '另存为无损副本…', accelerator: 'CmdOrCtrl+Shift+S', click: () => sendCmd('save-as') },
+        { label: '导出 PDF…', accelerator: 'CmdOrCtrl+P', click: () => sendCmd('export-pdf') },
         { type: 'separator' },
         { role: 'close', label: '关闭窗口' },
       ],
@@ -314,6 +315,7 @@ function registerIpcHandlers(): void {
     username: os.userInfo().username || 'IntactOffice',
     hasOnlyOffice,
     installedFontCount: installedFonts.length,
+    installedFonts: [...installedFonts].sort((a, b) => a.localeCompare(b)),
   }));
 
   ipcMain.handle('doc:open-dialog', async () => {
@@ -369,6 +371,67 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle('doc:save-as', async () => handleSaveAs());
+
+  ipcMain.handle('doc:pick-and-insert-image', async (_evt, targetId: string) => {
+    if (!activeSession || !mainWindow) return null;
+    const picked = await dialog.showOpenDialog(mainWindow, {
+      title: '选择要无损插入的图片',
+      properties: ['openFile'],
+      filters: [{ name: '图片文件', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif'] }],
+    });
+    if (picked.canceled || picked.filePaths.length === 0) return null;
+    const imgPath = picked.filePaths[0];
+    const buf = fs.readFileSync(imgPath);
+    const img = nativeImage.createFromBuffer(buf);
+    const size = img.getSize();
+    const rawExt = path.extname(imgPath).replace(/^\./, '').toLowerCase();
+    const ext = (['png', 'jpg', 'jpeg', 'webp', 'gif'].includes(rawExt) ? rawExt : 'png') as
+      | 'png'
+      | 'jpg'
+      | 'jpeg'
+      | 'webp'
+      | 'gif';
+
+    const res = activeSession.applyEdit({
+      type: 'insertImageAfter',
+      targetId,
+      bytes: new Uint8Array(buf),
+      ext,
+      widthPx: size.width || 360,
+      heightPx: size.height || 240,
+      alt: path.basename(imgPath),
+    });
+    return { ...res, state: getStatePayload()! };
+  });
+
+  ipcMain.handle('doc:export-pdf', async () => {
+    if (!activeSession || !mainWindow) return null;
+    const doc = activeSession.getDocument();
+    const baseName = doc.fileName.replace(/\.docx$/i, '');
+    const defaultPath = activeFilePath
+      ? path.join(path.dirname(activeFilePath), `${baseName}.pdf`)
+      : path.join(app.getPath('desktop'), `${baseName}.pdf`);
+
+    const saveRes = await dialog.showSaveDialog(mainWindow, {
+      title: '导出 PDF 文档',
+      defaultPath,
+      filters: [{ name: 'PDF 文档', extensions: ['pdf'] }],
+    });
+    if (saveRes.canceled || !saveRes.filePath) return null;
+    const finalPdfPath = saveRes.filePath.toLowerCase().endsWith('.pdf')
+      ? saveRes.filePath
+      : `${saveRes.filePath}.pdf`;
+
+    const pdfBuf = await mainWindow.webContents.printToPDF({
+      printBackground: true,
+      pageSize: 'A4',
+      landscape: doc.pageSetup.orientation === 'landscape',
+      margins: { marginType: 'none' },
+    });
+    fs.writeFileSync(finalPdfPath, pdfBuf);
+    shell.showItemInFolder(finalPdfPath);
+    return { pdfPath: finalPdfPath };
+  });
 
   ipcMain.handle('doc:reveal-in-finder', (_evt, targetPath?: string) => {
     const p = targetPath || lastSavedPath || activeFilePath;

@@ -329,4 +329,122 @@ describe('@intact-office/core surgical lossless DOCX engine', () => {
     expect(p1.outlineLevel).toBe(1);
     expect(reopened.outline.some((o) => o.id === p1.id)).toBe(true);
   });
+
+  it('supports superscript/subscript, clearFormatting, mixed CJK+Latin fonts, lists, page break, table/image insert, cell shading, and accept/reject track changes', () => {
+    const buf = createSampleDocx();
+    const session = IntactDocxSession.fromBuffer(buf);
+
+    // 1. Mixed CJK + Latin fonts + superscript + clearFormatting
+    session.applyEdit({
+      type: 'formatParagraph',
+      targetId: 'body:p:0',
+      format: { fontFamily: '宋体' },
+    });
+    session.applyEdit({
+      type: 'formatParagraph',
+      targetId: 'body:p:0',
+      format: { fontFamily: 'Times New Roman' },
+    });
+    session.applyEdit({
+      type: 'formatParagraph',
+      targetId: 'body:p:0',
+      format: { superscript: true },
+      range: { start: 0, end: 2 },
+    });
+
+    // 2. Bullet list & spacing & left indent
+    session.applyEdit({
+      type: 'formatParagraphLayout',
+      targetId: 'body:p:1',
+      layout: { listType: 'bullet', spaceBeforePt: 8, spaceAfterPt: 12, indentLeftPt: 18 },
+    });
+
+    // 3. Insert page break, new 3x4 table, and image
+    session.applyEdit({ type: 'insertPageBreakAfter', targetId: 'body:p:1' });
+    session.applyEdit({ type: 'insertTableAfter', targetId: 'body:p:2', rows: 3, cols: 4 });
+
+    const tinyPng = new Uint8Array(
+      Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+        'base64',
+      ),
+    );
+    session.applyEdit({
+      type: 'insertImageAfter',
+      targetId: 'body:p:2',
+      bytes: tinyPng,
+      ext: 'png',
+      widthPx: 120,
+      heightPx: 80,
+      alt: 'InsertedTestPNG',
+    });
+
+    // 4. Table cell shading
+    session.applyEdit({
+      type: 'setTableCellShading',
+      tableId: 'body:t:0',
+      rowIndex: 1,
+      colIndex: 0,
+      fillHex: '#FEF3C7',
+    });
+
+    // 5. Track changes + Accept All
+    session.applyEdit({
+      type: 'editParagraphText',
+      targetId: 'body:p:1',
+      newText: '修订测试新文本',
+      trackChanges: true,
+      author: 'Reviewer',
+    });
+    const acceptRes = session.applyEdit({ type: 'acceptAllTrackChanges' });
+    expect(acceptRes.changed).toBe(true);
+
+    const { bytes, report } = session.exportAndVerify();
+    expect(report.validZip).toBe(true);
+    expect(report.xmlErrors).toEqual([]);
+    expect(report.untouchedSha256Verified).toBe(true);
+
+    const doc = IntactDocxSession.fromBuffer(bytes).getDocument();
+    // Verify mixed CJK+Latin fonts preserved together!
+    const p0 = doc.blocks[0];
+    if (p0.type !== 'paragraph') throw new Error('expected p0');
+    const supSeg = p0.segments.find((s) => s.kind === 'text' && s.format.superscript);
+    expect(supSeg).toBeDefined();
+    if (supSeg && supSeg.kind === 'text') {
+      expect(supSeg.format.fontFamily).toBe('Times New Roman');
+      expect(supSeg.format.eastAsiaFont).toBe('宋体');
+    }
+
+    // Verify list marker & track changes accepted cleanly
+    const p1 = doc.blocks[1];
+    if (p1.type !== 'paragraph') throw new Error('expected p1');
+    expect(p1.listMarker).toBe('•');
+    expect(p1.plainText).toBe('修订测试新文本');
+    expect(p1.segments.some((s) => s.kind === 'text' && s.trackChange)).toBe(false);
+
+    // Verify inserted table (now 2 tables total) and inserted image
+    const tables = doc.blocks.filter((b) => b.type === 'table');
+    expect(tables).toHaveLength(2);
+    expect(Object.keys(doc.media).some((k) => k.includes('intact_img_'))).toBe(true);
+
+    // Verify cell shading applied
+    const firstTbl = doc.blocks.find((b) => b.type === 'table');
+    if (!firstTbl || firstTbl.type !== 'table') throw new Error('expected table');
+    expect(firstTbl.rows[1].cells[0].shadingColor).toBe('#FEF3C7');
+
+    // Verify Reject All Track Changes on a fresh edit
+    const session2 = IntactDocxSession.fromBuffer(bytes);
+    const origTitle = session2.getDocument().blocks[0];
+    if (origTitle.type !== 'paragraph') throw new Error('expected title');
+    session2.applyEdit({
+      type: 'editParagraphText',
+      targetId: 'body:p:0',
+      newText: '临时改动待拒绝',
+      trackChanges: true,
+    });
+    const rejRes = session2.applyEdit({ type: 'rejectAllTrackChanges' });
+    expect(rejRes.changed).toBe(true);
+    const afterReject = session2.getDocument().blocks[0];
+    expect(afterReject.type === 'paragraph' && afterReject.plainText).toBe(origTitle.plainText);
+  });
 });

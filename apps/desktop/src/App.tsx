@@ -41,6 +41,7 @@ function findParagraphById(doc: DocxDocumentModel, id: string): ParagraphBlock |
 export default function App() {
   const [session, setSession] = useState<SessionStatePayload | null>(null);
   const [recentFiles, setRecentFiles] = useState<RecentFileItem[]>([]);
+  const [installedFonts, setInstalledFonts] = useState<string[]>([]);
   const [author, setAuthor] = useState('IntactOffice');
   const [trackChanges, setTrackChanges] = useState(false);
   const [zoom, setZoom] = useState(1);
@@ -84,6 +85,7 @@ export default function App() {
     void refreshRecents();
     void window.intactApi.getSystemInfo().then((info) => {
       if (info?.username) setAuthor(info.username);
+      if (info?.installedFonts) setInstalledFonts(info.installedFonts);
     });
     void window.intactApi.getState().then((st) => {
       if (st) setSession(st);
@@ -170,6 +172,34 @@ export default function App() {
     [handleEdit],
   );
 
+  const handleInsertImage = useCallback(
+    async (targetId: string) => {
+      try {
+        if (commitDraftRef.current) await commitDraftRef.current();
+        const res = await window.intactApi.pickAndInsertImage(targetId);
+        if (res) {
+          setSession(res.state);
+          showToast('已无损插入图片并注册到 Word 资源表');
+        }
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      }
+    },
+    [showToast],
+  );
+
+  const handleExportPdf = useCallback(async () => {
+    try {
+      if (commitDraftRef.current) await commitDraftRef.current();
+      const res = await window.intactApi.exportPdf();
+      if (res) {
+        showToast(`已导出 PDF：${res.pdfPath.split('/').pop()}`);
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), true);
+    }
+  }, [showToast]);
+
   const handleUndo = useCallback(async () => {
     const st = await window.intactApi.undo();
     if (st) setSession(st);
@@ -236,6 +266,9 @@ export default function App() {
         case 'save-as':
           void handleSaveAs();
           break;
+        case 'export-pdf':
+          void handleExportPdf();
+          break;
         case 'undo':
           void handleUndo();
           break;
@@ -263,7 +296,7 @@ export default function App() {
       }
     });
     return () => offMenu();
-  }, [handleOpenDialog, handleOpenSample, handleRedo, handleSave, handleSaveAs, handleUndo]);
+  }, [handleExportPdf, handleOpenDialog, handleOpenSample, handleRedo, handleSave, handleSaveAs, handleUndo]);
 
   const matchCount = useMemo(() => {
     if (!session || !searchQuery) return 0;
@@ -373,7 +406,21 @@ export default function App() {
         onToggleFind={() => setShowFind((v) => !v)}
       />
 
-      {session && <FormatBar active={syncedActiveSelection} onFormatOp={handleFormatBarOp} />}
+      {session && (
+        <FormatBar
+          active={syncedActiveSelection}
+          installedFonts={installedFonts}
+          trackChanges={trackChanges}
+          author={author}
+          hasTrackChangesInDoc={session.document.compatibility.hasTrackChanges}
+          onToggleTrackChanges={() => setTrackChanges((v) => !v)}
+          onAuthorChange={setAuthor}
+          onOpenFind={() => setShowFind(true)}
+          onInsertImage={handleInsertImage}
+          onExportPdf={handleExportPdf}
+          onFormatOp={handleFormatBarOp}
+        />
+      )}
 
       {session ? (
         <div className="workspace">

@@ -46,20 +46,25 @@ export function encodeUtf8(text: string): Uint8Array {
 
 /**
  * Re-packs the archive preserving the exact uncompressed bytes of every
- * untouched entry and writing only the explicitly overridden XML entries.
+ * untouched entry and writing only the explicitly overridden XML entries
+ * and any newly added binary assets (e.g. inserted images).
  */
 export function writeSurgicalZip(
   archive: SurgicalZipArchive,
   modifiedTextEntries: Map<string, string>,
+  addedBinaryEntries?: Map<string, Uint8Array>,
 ): Uint8Array {
   const payload: Zippable = {};
 
   for (const path of archive.originalOrder) {
     if (modifiedTextEntries.has(path)) {
       payload[path] = [encodeUtf8(modifiedTextEntries.get(path)!), { level: 6 }];
+    } else if (addedBinaryEntries?.has(path)) {
+      const bin = addedBinaryEntries.get(path)!;
+      const isAlreadyCompressed = /\.(png|jpe?g|gif|webp|mp4|zip|emf|wmf|bin)$/i.test(path);
+      payload[path] = [bin, { level: isAlreadyCompressed ? 0 : 6 }];
     } else {
       const raw = archive.entries.get(path)!;
-      // Keep media/compressed binaries stored cleanly without wasteful recompression
       const isAlreadyCompressed = /\.(png|jpe?g|gif|webp|mp4|zip|emf|wmf|bin)$/i.test(path);
       payload[path] = [raw, { level: isAlreadyCompressed ? 0 : 6 }];
     }
@@ -68,6 +73,15 @@ export function writeSurgicalZip(
   for (const [path, xml] of modifiedTextEntries.entries()) {
     if (!archive.entries.has(path)) {
       payload[path] = [encodeUtf8(xml), { level: 6 }];
+    }
+  }
+
+  if (addedBinaryEntries) {
+    for (const [path, bin] of addedBinaryEntries.entries()) {
+      if (!archive.entries.has(path)) {
+        const isAlreadyCompressed = /\.(png|jpe?g|gif|webp|mp4|zip|emf|wmf|bin)$/i.test(path);
+        payload[path] = [bin, { level: isAlreadyCompressed ? 0 : 6 }];
+      }
     }
   }
 

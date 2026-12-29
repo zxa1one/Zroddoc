@@ -410,15 +410,28 @@ export function patchParagraphText(
 export type ParagraphFormatPatch = Partial<
   Pick<
     RunFormat,
-    'bold' | 'italic' | 'underline' | 'strike' | 'color' | 'highlight' | 'fontSizePt' | 'fontFamily'
+    | 'bold'
+    | 'italic'
+    | 'underline'
+    | 'strike'
+    | 'color'
+    | 'highlight'
+    | 'fontSizePt'
+    | 'fontFamily'
+    | 'superscript'
+    | 'subscript'
   >
->;
+> & { clearFormatting?: boolean };
 
 export interface ParagraphLayoutPatch {
   align?: 'left' | 'center' | 'right' | 'justify';
   lineHeight?: number;
   indentFirstLinePt?: number;
-  headingLevel?: 0 | 1 | 2 | 3;
+  indentLeftPt?: number;
+  spaceBeforePt?: number;
+  spaceAfterPt?: number;
+  headingLevel?: 0 | 1 | 2 | 3 | 4;
+  listNumId?: string | null;
 }
 
 /**
@@ -553,40 +566,65 @@ export function patchParagraphLayout(
     upsertTag('w:jc', `<w:jc w:val="${val}"/>`);
   }
 
-  if (layout.lineHeight !== undefined) {
-    const lineTwips = Math.round(layout.lineHeight * 240);
+  if (layout.lineHeight !== undefined || layout.spaceBeforePt !== undefined || layout.spaceAfterPt !== undefined) {
     const existingSpacing = findChild(root, 'w:spacing');
+    const attrs: Record<string, string> = existingSpacing ? { ...existingSpacing.attrs } : {};
+    if (layout.lineHeight !== undefined) {
+      attrs['w:line'] = String(Math.round(layout.lineHeight * 240));
+      attrs['w:lineRule'] = 'auto';
+    }
+    if (layout.spaceBeforePt !== undefined) {
+      attrs['w:before'] = String(Math.max(0, Math.round(layout.spaceBeforePt * 20)));
+    }
+    if (layout.spaceAfterPt !== undefined) {
+      attrs['w:after'] = String(Math.max(0, Math.round(layout.spaceAfterPt * 20)));
+    }
+    const attrStr = Object.entries(attrs)
+      .map(([k, v]) => `${k}="${escapeXmlAttr(v)}"`)
+      .join(' ');
+    const spacingXml = `<w:spacing ${attrStr}/>`;
     if (existingSpacing) {
-      const attrs = { ...existingSpacing.attrs, 'w:line': String(lineTwips), 'w:lineRule': 'auto' };
-      const attrStr = Object.entries(attrs)
-        .map(([k, v]) => `${k}="${escapeXmlAttr(v)}"`)
-        .join(' ');
-      patches.push({
-        start: existingSpacing.start,
-        end: existingSpacing.end,
-        replacement: `<w:spacing ${attrStr}/>`,
-      });
+      patches.push({ start: existingSpacing.start, end: existingSpacing.end, replacement: spacingXml });
     } else {
-      toAppend.push(`<w:spacing w:line="${lineTwips}" w:lineRule="auto"/>`);
+      toAppend.push(spacingXml);
     }
   }
 
-  if (layout.indentFirstLinePt !== undefined) {
-    const twips = Math.max(0, Math.round(layout.indentFirstLinePt * 20));
+  if (layout.indentFirstLinePt !== undefined || layout.indentLeftPt !== undefined) {
     const existingInd = findChild(root, 'w:ind');
-    if (existingInd) {
-      const attrs = { ...existingInd.attrs };
+    const attrs: Record<string, string> = existingInd ? { ...existingInd.attrs } : {};
+    if (layout.indentFirstLinePt !== undefined) {
       delete attrs['w:firstLineChars'];
+      const twips = Math.max(0, Math.round(layout.indentFirstLinePt * 20));
       if (twips > 0) attrs['w:firstLine'] = String(twips);
       else delete attrs['w:firstLine'];
-      const entries = Object.entries(attrs);
-      const rep =
-        entries.length > 0
-          ? `<w:ind ${entries.map(([k, v]) => `${k}="${escapeXmlAttr(v)}"`).join(' ')}/>`
-          : '';
+    }
+    if (layout.indentLeftPt !== undefined) {
+      delete attrs['w:leftChars'];
+      const twips = Math.max(0, Math.round(layout.indentLeftPt * 20));
+      if (twips > 0) attrs['w:left'] = String(twips);
+      else delete attrs['w:left'];
+    }
+    const entries = Object.entries(attrs);
+    const rep =
+      entries.length > 0
+        ? `<w:ind ${entries.map(([k, v]) => `${k}="${escapeXmlAttr(v)}"`).join(' ')}/>`
+        : '';
+    if (existingInd) {
       patches.push({ start: existingInd.start, end: existingInd.end, replacement: rep });
-    } else if (twips > 0) {
-      toAppend.push(`<w:ind w:firstLine="${twips}"/>`);
+    } else if (rep) {
+      toAppend.push(rep);
+    }
+  }
+
+  if (layout.listNumId !== undefined) {
+    if (layout.listNumId === null) {
+      upsertTag('w:numPr', null);
+    } else {
+      upsertTag(
+        'w:numPr',
+        `<w:numPr><w:ilvl w:val="0"/><w:numId w:val="${escapeXmlAttr(layout.listNumId)}"/></w:numPr>`,
+      );
     }
   }
 
@@ -638,12 +676,43 @@ function mapHighlightToWordName(val: string): string {
   return hexMap[clean] ?? val;
 }
 
+function isCjkFontName(name: string): boolean {
+  return (
+    /[\u4e00-\u9fff]/.test(name) ||
+    /^(simsun|nsimsun|simhei|kaiti|fangsong|dengxian|microsoft yahei|pingfang|songti|heiti|hiragino|source han|noto sans sc|noto serif sc|stsong|stkaiti|stfangsong|stheiti|liSu|youyuan)/i.test(
+      name.trim(),
+    )
+  );
+}
+
 function updateRPrXml(rPrXml: string, format: ParagraphFormatPatch): string {
   const parsed = parseXml(rPrXml);
   if (!parsed.root) return rPrXml;
   const root = parsed.root;
   const patches: XmlPatch[] = [];
   const toAppend: string[] = [];
+
+  if (format.clearFormatting) {
+    const tagsToClear = new Set([
+      'w:b',
+      'w:bCs',
+      'w:i',
+      'w:iCs',
+      'w:u',
+      'w:strike',
+      'w:dstrike',
+      'w:color',
+      'w:highlight',
+      'w:vertAlign',
+      'w:shd',
+    ]);
+    for (const child of root.children) {
+      if (tagsToClear.has(child.name)) {
+        patches.push({ start: child.start, end: child.end, replacement: '' });
+      }
+    }
+    return applyXmlPatches(rPrXml, patches);
+  }
 
   const handleToggle = (tagName: string, value: boolean | undefined, onXml: string, offXml: string) => {
     if (value === undefined) return;
@@ -659,6 +728,18 @@ function updateRPrXml(rPrXml: string, format: ParagraphFormatPatch): string {
   handleToggle('w:i', format.italic, '<w:i/>', '<w:i w:val="0"/>');
   handleToggle('w:u', format.underline, '<w:u w:val="single"/>', '<w:u w:val="none"/>');
   handleToggle('w:strike', format.strike, '<w:strike/>', '<w:strike w:val="0"/>');
+
+  if (format.superscript !== undefined || format.subscript !== undefined) {
+    const existing = findChild(root, 'w:vertAlign');
+    let nextTag = '';
+    if (format.superscript) nextTag = '<w:vertAlign w:val="superscript"/>';
+    else if (format.subscript) nextTag = '<w:vertAlign w:val="subscript"/>';
+    if (existing) {
+      patches.push({ start: existing.start, end: existing.end, replacement: nextTag });
+    } else if (nextTag) {
+      toAppend.push(nextTag);
+    }
+  }
 
   if (format.color !== undefined) {
     const cleanHex = format.color.replace(/^#/, '').toUpperCase();
@@ -699,9 +780,21 @@ function updateRPrXml(rPrXml: string, format: ParagraphFormatPatch): string {
   }
 
   if (format.fontFamily !== undefined && format.fontFamily.trim()) {
-    const fn = escapeXmlAttr(format.fontFamily.trim());
-    const fontTag = `<w:rFonts w:ascii="${fn}" w:eastAsia="${fn}" w:hAnsi="${fn}"/>`;
+    const fn = format.fontFamily.trim();
     const existing = findChild(root, 'w:rFonts');
+    const attrs: Record<string, string> = existing ? { ...existing.attrs } : {};
+    if (isCjkFontName(fn)) {
+      attrs['w:eastAsia'] = fn;
+      if (!attrs['w:ascii']) attrs['w:ascii'] = fn;
+      if (!attrs['w:hAnsi']) attrs['w:hAnsi'] = fn;
+    } else {
+      attrs['w:ascii'] = fn;
+      attrs['w:hAnsi'] = fn;
+      attrs['w:cs'] = fn;
+    }
+    const fontTag = `<w:rFonts ${Object.entries(attrs)
+      .map(([k, v]) => `${k}="${escapeXmlAttr(v)}"`)
+      .join(' ')}/>`;
     if (existing) {
       patches.push({ start: existing.start, end: existing.end, replacement: fontTag });
     } else {
@@ -889,4 +982,213 @@ function assertValidXml(xml: string): void {
   if (!check.ok) {
     throw new Error(`Surgical XML integrity check failed: ${check.error}`);
   }
+}
+
+export function patchInsertPageBreakAfter(xml: string, refEl: XmlElement): { xml: string } {
+  const pbXml = '<w:p><w:r><w:br w:type="page"/></w:r></w:p>';
+  const nextXml = applyXmlPatches(xml, [{ start: refEl.end, end: refEl.end, replacement: pbXml }]);
+  assertValidXml(nextXml);
+  return { xml: nextXml };
+}
+
+export function patchInsertTableAfter(
+  xml: string,
+  refEl: XmlElement,
+  rows: number,
+  cols: number,
+): { xml: string } {
+  const rCount = Math.max(1, Math.min(30, Math.floor(rows)));
+  const cCount = Math.max(1, Math.min(12, Math.floor(cols)));
+  const colW = Math.floor(9000 / cCount);
+
+  const gridCols = Array.from({ length: cCount }, () => `<w:gridCol w:w="${colW}"/>`).join('');
+  const trList: string[] = [];
+
+  for (let r = 0; r < rCount; r++) {
+    const isHdr = r === 0;
+    const cells: string[] = [];
+    for (let c = 0; c < cCount; c++) {
+      const shd = isHdr ? '<w:shd w:val="clear" w:color="auto" w:fill="EFF6FF"/>' : '';
+      const rPr = isHdr ? '<w:rPr><w:b/><w:color w:val="1D4ED8"/></w:rPr>' : '';
+      const label = isHdr ? `列 ${c + 1}` : '';
+      const run = label ? `<w:r>${rPr}${buildTextTag('w:t', label)}</w:r>` : '';
+      cells.push(`<w:tc><w:tcPr><w:tcW w:w="${colW}" w:type="dxa"/>${shd}</w:tcPr><w:p>${run}</w:p></w:tc>`);
+    }
+    const trPr = isHdr ? '<w:trPr><w:tblHeader/></w:trPr>' : '';
+    trList.push(`<w:tr>${trPr}${cells.join('')}</w:tr>`);
+  }
+
+  const tblXml =
+    `<w:tbl>` +
+    `<w:tblPr>` +
+    `<w:tblW w:w="9000" w:type="dxa"/>` +
+    `<w:tblBorders>` +
+    `<w:top w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>` +
+    `<w:left w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>` +
+    `<w:bottom w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>` +
+    `<w:right w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>` +
+    `<w:insideH w:val="single" w:sz="4" w:space="0" w:color="E2E8F0"/>` +
+    `<w:insideV w:val="single" w:sz="4" w:space="0" w:color="E2E8F0"/>` +
+    `</w:tblBorders>` +
+    `</w:tblPr>` +
+    `<w:tblGrid>${gridCols}</w:tblGrid>` +
+    `${trList.join('')}` +
+    `</w:tbl>`;
+
+  const nextXml = applyXmlPatches(xml, [{ start: refEl.end, end: refEl.end, replacement: tblXml }]);
+  assertValidXml(nextXml);
+  return { xml: nextXml };
+}
+
+export function patchSetTableCellShading(
+  xml: string,
+  tblEl: XmlElement,
+  rowIndex: number,
+  colIndex: number,
+  fillHex: string,
+): { xml: string } {
+  const tr = findChildren(tblEl, 'w:tr')[rowIndex];
+  if (!tr) throw new Error(`Row ${rowIndex} not found`);
+  const tc = findChildren(tr, 'w:tc')[colIndex];
+  if (!tc) throw new Error(`Cell (${rowIndex},${colIndex}) not found`);
+
+  const clean = fillHex.replace(/^#/, '').toUpperCase();
+  const shdTag =
+    clean === 'NONE' || clean === 'AUTO' || clean === ''
+      ? '<w:shd w:val="clear" w:color="auto" w:fill="auto"/>'
+      : `<w:shd w:val="clear" w:color="auto" w:fill="${escapeXmlAttr(clean)}"/>`;
+
+  const tcPr = findChild(tc, 'w:tcPr');
+  let nextXml: string;
+  if (tcPr) {
+    const rawTcPr = xml.slice(tcPr.start, tcPr.end);
+    const parsed = parseXml(rawTcPr);
+    if (!parsed.root) return { xml };
+    const existingShd = findChild(parsed.root, 'w:shd');
+    const updatedTcPr = existingShd
+      ? applyXmlPatches(rawTcPr, [{ start: existingShd.start, end: existingShd.end, replacement: shdTag }])
+      : parsed.root.selfClosing
+        ? `<w:tcPr>${shdTag}</w:tcPr>`
+        : applyXmlPatches(rawTcPr, [
+            { start: parsed.root.closeTagStart, end: parsed.root.closeTagStart, replacement: shdTag },
+          ]);
+    nextXml = applyXmlPatches(xml, [{ start: tcPr.start, end: tcPr.end, replacement: updatedTcPr }]);
+  } else {
+    nextXml = applyXmlPatches(xml, [
+      { start: tc.openTagEnd, end: tc.openTagEnd, replacement: `<w:tcPr>${shdTag}</w:tcPr>` },
+    ]);
+  }
+  assertValidXml(nextXml);
+  return { xml: nextXml };
+}
+
+export function patchInsertImageAfter(
+  xml: string,
+  refEl: XmlElement,
+  relId: string,
+  widthPx: number,
+  heightPx: number,
+  alt: string,
+): { xml: string } {
+  // Clamp displayed width inside A4 printable width (~560px) while keeping exact aspect ratio
+  const safeW = Math.max(16, Math.min(560, Math.round(widthPx || 320)));
+  const ratio = heightPx > 0 && widthPx > 0 ? heightPx / widthPx : 0.6;
+  const safeH = Math.max(16, Math.round(safeW * ratio));
+  const cx = safeW * 9525;
+  const cy = safeH * 9525;
+
+  // Ensure drawing namespaces exist on root <w:document>
+  const parsedDoc = parseXml(xml);
+  const patches: XmlPatch[] = [];
+  if (parsedDoc.root) {
+    const rootTagEnd = parsedDoc.root.openTagEnd - 1;
+    const neededNs: Array<[string, string]> = [
+      ['xmlns:wp', 'http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing'],
+      ['xmlns:a', 'http://schemas.openxmlformats.org/drawingml/2006/main'],
+      ['xmlns:pic', 'http://schemas.openxmlformats.org/drawingml/2006/picture'],
+      ['xmlns:r', 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'],
+    ];
+    const missing = neededNs
+      .filter(([k]) => !(k in parsedDoc.root!.attrs))
+      .map(([k, v]) => ` ${k}="${v}"`)
+      .join('');
+    if (missing) {
+      patches.push({ start: rootTagEnd, end: rootTagEnd, replacement: missing });
+    }
+  }
+
+  const docPrId = Math.floor(10000 + Math.random() * 80000);
+  const safeAlt = escapeXmlAttr(alt || 'Inserted Image');
+  const imgPara =
+    `<w:p><w:r><w:drawing>` +
+    `<wp:inline distT="0" distB="0" distL="0" distR="0">` +
+    `<wp:extent cx="${cx}" cy="${cy}"/>` +
+    `<wp:docPr id="${docPrId}" name="${safeAlt}" descr="${safeAlt}"/>` +
+    `<wp:cNvGraphicFramePr><a:graphicFrameLocks xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" noChangeAspect="1"/></wp:cNvGraphicFramePr>` +
+    `<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">` +
+    `<a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">` +
+    `<pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">` +
+    `<pic:nvPicPr><pic:cNvPr id="${docPrId}" name="${safeAlt}"/><pic:cNvPicPr/></pic:nvPicPr>` +
+    `<pic:blipFill><a:blip r:embed="${escapeXmlAttr(relId)}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>` +
+    `<pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr>` +
+    `</pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>`;
+
+  patches.push({ start: refEl.end, end: refEl.end, replacement: imgPara });
+  const nextXml = applyXmlPatches(xml, patches);
+  assertValidXml(nextXml);
+  return { xml: nextXml };
+}
+
+/**
+ * Surgically accepts or rejects all <w:ins> / <w:del> Track Changes in an XML part.
+ */
+export function patchResolveAllTrackChanges(
+  xml: string,
+  mode: 'accept' | 'reject',
+): { xml: string; count: number } {
+  const parsed = parseXml(xml);
+  if (!parsed.root) return { xml, count: 0 };
+
+  const targets: XmlElement[] = [];
+  const walk = (node: XmlElement) => {
+    for (const c of node.children) {
+      if (c.name === 'w:ins' || c.name === 'w:del') {
+        targets.push(c);
+      } else {
+        walk(c);
+      }
+    }
+  };
+  walk(parsed.root);
+  if (targets.length === 0) return { xml, count: 0 };
+
+  const patches: XmlPatch[] = [];
+  for (const el of targets) {
+    if (mode === 'accept') {
+      if (el.name === 'w:del') {
+        patches.push({ start: el.start, end: el.end, replacement: '' });
+      } else {
+        // Unwrap <w:ins> keeping inner runs verbatim
+        const inner = el.selfClosing ? '' : xml.slice(el.openTagEnd, el.closeTagStart);
+        patches.push({ start: el.start, end: el.end, replacement: inner });
+      }
+    } else {
+      if (el.name === 'w:ins') {
+        patches.push({ start: el.start, end: el.end, replacement: '' });
+      } else {
+        // Unwrap <w:del> and convert <w:delText ...> back to <w:t ...>
+        const inner = el.selfClosing
+          ? ''
+          : xml
+              .slice(el.openTagEnd, el.closeTagStart)
+              .replace(/<w:delText\b/g, '<w:t')
+              .replace(/<\/w:delText>/g, '</w:t>');
+        patches.push({ start: el.start, end: el.end, replacement: inner });
+      }
+    }
+  }
+
+  const nextXml = applyXmlPatches(xml, patches);
+  assertValidXml(nextXml);
+  return { xml: nextXml, count: targets.length };
 }

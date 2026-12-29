@@ -102,6 +102,7 @@ interface EditableParagraphProps {
   isHeaderFooter?: boolean;
   tableId?: string;
   rowIndex?: number;
+  colIndex?: number;
   canDeleteRow?: boolean;
   trackChanges: boolean;
   author: string;
@@ -123,6 +124,7 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
   isHeaderFooter = false,
   tableId,
   rowIndex,
+  colIndex,
   canDeleteRow,
   trackChanges,
   author,
@@ -201,6 +203,7 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
             isHeaderFooter,
             tableId,
             rowIndex,
+            colIndex,
             canDeleteRow,
           });
         }
@@ -423,7 +426,7 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
             const canDeleteRow = tbl.rows.length > 1 && !row.hasVerticalMerge;
             return (
               <tr key={row.id}>
-                {row.cells.map((cell) => {
+                {row.cells.map((cell, cIdx) => {
                   if (cell.vMergedContinuation) return null;
                   return (
                     <td
@@ -447,6 +450,7 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
                           inTableCell
                           tableId={tbl.id}
                           rowIndex={row.rowIndex}
+                          colIndex={cIdx}
                           canDeleteRow={canDeleteRow}
                           trackChanges={trackChanges}
                           author={author}

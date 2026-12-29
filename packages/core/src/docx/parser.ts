@@ -49,6 +49,8 @@ export interface ParseDocxOptions {
   installedFonts?: string[];
   /** Overridden XML strings (in-memory edited parts). */
   xmlOverrides?: Map<string, string>;
+  /** Newly added binary assets (e.g., inserted images). */
+  binaryAdditions?: Map<string, Uint8Array>;
 }
 
 const MIME_BY_EXT: Record<string, string> = {
@@ -95,6 +97,7 @@ function emuToPx(val: string | undefined): number | undefined {
 
 interface ParseContext {
   archive: SurgicalZipArchive;
+  binaryAdditions?: Map<string, Uint8Array>;
   docDefaults: ReturnType<typeof parseStylesXml>['docDefaults'];
   styles: ReturnType<typeof parseStylesXml>['styles'];
   numbering: NumberingInfo;
@@ -115,7 +118,7 @@ interface ParseContext {
 
 function ensureMediaAsset(ctx: ParseContext, mediaPath: string): MediaAsset | undefined {
   if (ctx.media[mediaPath]) return ctx.media[mediaPath];
-  const raw = ctx.archive.entries.get(mediaPath);
+  const raw = ctx.binaryAdditions?.get(mediaPath) ?? ctx.archive.entries.get(mediaPath);
   if (!raw) return undefined;
   const ext = mediaPath.split('.').pop()?.toLowerCase() ?? '';
   const mime = MIME_BY_EXT[ext];
@@ -551,6 +554,7 @@ export function parseDocxArchive(
 
   const ctx: ParseContext = {
     archive,
+    binaryAdditions: options.binaryAdditions,
     docDefaults,
     styles,
     numbering,
