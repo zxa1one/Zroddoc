@@ -2475,7 +2475,7 @@ body,
 
 .toast {
   position: fixed;
-  bottom: 20px;
+  bottom: 46px;
   left: 50%;
   transform: translateX(-50%);
   background: #111827;
@@ -2491,8 +2491,461 @@ body,
   gap: 8px;
 }
 
+.app-shell.reading-mode .toast {
+  bottom: 72px;
+}
+
 .toast.error {
   background: #991b1b;
+}
+
+/* ---------- Bottom Status Bar & Reading (Content-Only) Mode ---------- */
+.status-bar {
+  height: 32px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 14px;
+  background: rgba(248, 250, 252, 0.96);
+  border-top: 1px solid var(--border-subtle);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  user-select: none;
+  z-index: 25;
+}
+
+.status-bar-left {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.status-item {
+  white-space: nowrap;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.status-sep {
+  color: var(--border-strong);
+}
+
+.status-path {
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.status-bar-right {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-shrink: 0;
+}
+
+.status-reading-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(37, 99, 235, 0.32);
+  background: #eff6ff;
+  color: #1d4ed8;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.status-reading-btn:hover {
+  background: #dbeafe;
+  border-color: rgba(37, 99, 235, 0.5);
+}
+
+.status-zoom-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.status-zoom-btn {
+  width: 20px;
+  height: 20px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.status-zoom-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.zoom-slider {
+  width: 96px;
+  height: 4px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.status-pct-btn {
+  min-width: 40px;
+  height: 20px;
+  padding: 0 4px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 11.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
+.status-pct-btn:hover {
+  background: var(--bg-hover);
+}
+
+.canvas-viewport.read-only-mode {
+  background: #e5e7eb;
+  padding: 16px 32px 104px;
+}
+
+.canvas-viewport.read-only-mode .doc-paragraph-wrap:hover {
+  background: transparent !important;
+  box-shadow: none !important;
+}
+
+.canvas-viewport.read-only-mode .doc-paragraph-wrap.has-comment {
+  background: transparent;
+  border-right: none;
+}
+
+.canvas-viewport.read-only-mode .hf-band {
+  border-color: transparent;
+}
+
+.canvas-viewport.read-only-mode .doc-paragraph-wrap,
+.canvas-viewport.read-only-mode .doc-paragraph {
+  cursor: text !important;
+}
+
+.canvas-viewport.read-only-mode .hf-tag,
+.canvas-viewport.read-only-mode .comment-margin-badge,
+.canvas-viewport.read-only-mode .section-break-line,
+.canvas-viewport.read-only-mode .section-break-badge,
+.canvas-viewport.read-only-mode .row-actions-cell,
+.canvas-viewport.read-only-mode .table-col-resizer,
+.canvas-viewport.read-only-mode .empty-placeholder {
+  display: none !important;
+}
+
+.reading-float-bar {
+  position: fixed;
+  left: 50%;
+  bottom: 20px;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 12px;
+  border-radius: 999px;
+  background: rgba(17, 24, 39, 0.88);
+  color: #f8fafc;
+  backdrop-filter: blur(14px);
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.28);
+  opacity: 0.86;
+  transition: opacity 0.15s ease;
+  z-index: 60;
+  user-select: none;
+}
+
+.reading-float-bar:hover,
+.reading-float-bar:focus-within {
+  opacity: 1;
+}
+
+.reading-mode-tag {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #cbd5e1;
+  padding: 0 4px;
+  white-space: nowrap;
+}
+
+.reading-divider {
+  width: 1px;
+  height: 16px;
+  background: rgba(255, 255, 255, 0.18);
+}
+
+.reading-btn {
+  height: 26px;
+  min-width: 26px;
+  padding: 0 6px;
+  border: none;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  cursor: pointer;
+}
+
+.reading-btn.text {
+  padding: 0 10px;
+}
+
+.reading-btn:hover {
+  background: rgba(255, 255, 255, 0.22);
+}
+
+.reading-slider {
+  width: 120px;
+  accent-color: #60a5fa;
+}
+
+.reading-pct-btn {
+  min-width: 44px;
+  height: 26px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: #f8fafc;
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
+.reading-pct-btn:hover {
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.reading-exit-btn {
+  height: 26px;
+  padding: 0 11px;
+  border: none;
+  border-radius: 999px;
+  background: #2563eb;
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.reading-exit-btn:hover {
+  background: #1d4ed8;
+}
+
+/* ---------- Custom Path & Naming Save Dialog Modal ---------- */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(15, 23, 42, 0.36);
+  backdrop-filter: blur(4px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  z-index: 95;
+}
+
+.save-dialog-card {
+  width: min(560px, 100%);
+  background: #ffffff;
+  border: 1px solid var(--border-subtle);
+  border-radius: 14px;
+  box-shadow: 0 24px 60px rgba(15, 23, 42, 0.24);
+  overflow: hidden;
+}
+
+.save-dialog-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 18px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.save-dialog-header h3 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.save-dialog-header p {
+  margin: 3px 0 0;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.save-dialog-body {
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.save-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.save-field-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.save-name-row,
+.save-dir-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.save-text-input {
+  flex: 1;
+  min-width: 0;
+  height: 34px;
+  padding: 0 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  font-size: 13px;
+  color: var(--text-primary);
+  background: #ffffff;
+  outline: none;
+}
+
+.save-text-input:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.14);
+}
+
+.save-ext-badge {
+  height: 34px;
+  padding: 0 11px;
+  border-radius: 8px;
+  background: #f1f5f9;
+  border: 1px solid var(--border-subtle);
+  color: #334155;
+  font-size: 12.5px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.save-browse-btn {
+  height: 34px;
+  padding: 0 11px;
+  flex-shrink: 0;
+  border: 1px solid var(--border-strong);
+  background: #f8fafc;
+}
+
+.save-quick-dirs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.save-quick-chip {
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: #f8fafc;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.save-quick-chip:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.save-quick-chip.active {
+  background: #eff6ff;
+  border-color: rgba(37, 99, 235, 0.4);
+  color: #1d4ed8;
+  font-weight: 600;
+}
+
+.save-preview-box {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  background: #f0fdf4;
+  border: 1px solid rgba(22, 163, 74, 0.24);
+  color: #166534;
+  font-size: 12px;
+}
+
+.save-preview-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.save-dialog-error {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: #fef2f2;
+  border: 1px solid rgba(220, 38, 38, 0.24);
+  color: #b91c1c;
+  font-size: 12px;
+}
+
+.save-dialog-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 18px;
+  background: #f8fafc;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.save-shortcut-tip {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.save-dialog-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
 /* ---------- Clean Print / Export PDF Styling ---------- */
@@ -2502,6 +2955,9 @@ body,
   .toolbar,
   .tab-strip,
   .format-bar,
+  .status-bar,
+  .reading-float-bar,
+  .modal-backdrop,
   .sidebar-left,
   .sidebar-right,
   .find-bar,

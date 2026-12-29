@@ -9,6 +9,14 @@ export interface RecentFileItem {
   openedAt: string;
 }
 
+export interface SaveDefaultsPayload {
+  defaultDir: string;
+  currentFilePath: string | null;
+  suggestedBaseName: string;
+  extension: 'docx' | 'docm';
+  quickDirs: Array<{ label: string; path: string }>;
+}
+
 export interface IntactDesktopApi {
   getRecentFiles(): Promise<RecentFileItem[]>;
   getWorkspace(): Promise<WorkspaceStatePayload>;
@@ -39,6 +47,12 @@ export interface IntactDesktopApi {
   resetAll(): Promise<WorkspaceStatePayload>;
   save(): Promise<{ workspace: WorkspaceStatePayload; report: SaveVerificationReport } | null>;
   saveAs(): Promise<{ workspace: WorkspaceStatePayload; report: SaveVerificationReport } | null>;
+  getSaveDefaults(): Promise<SaveDefaultsPayload>;
+  chooseSaveDir(currentDir?: string): Promise<string | null>;
+  saveToCustomPath(
+    dirPath: string,
+    baseName: string,
+  ): Promise<{ workspace: WorkspaceStatePayload; report: SaveVerificationReport } | null>;
   pickAndInsertImage(
     targetId: string,
   ): Promise<{ changed: boolean; workspace: WorkspaceStatePayload } | null>;
@@ -68,6 +82,9 @@ const api: IntactDesktopApi = {
   resetAll: () => ipcRenderer.invoke('doc:reset-all'),
   save: () => ipcRenderer.invoke('doc:save'),
   saveAs: () => ipcRenderer.invoke('doc:save-as'),
+  getSaveDefaults: () => ipcRenderer.invoke('doc:get-save-defaults'),
+  chooseSaveDir: (currentDir) => ipcRenderer.invoke('doc:choose-save-dir', currentDir),
+  saveToCustomPath: (dirPath, baseName) => ipcRenderer.invoke('doc:save-to-custom-path', dirPath, baseName),
   pickAndInsertImage: (targetId) => ipcRenderer.invoke('doc:pick-and-insert-image', targetId),
   exportPdf: () => ipcRenderer.invoke('doc:export-pdf'),
   revealInFinder: (targetPath) => ipcRenderer.invoke('doc:reveal-in-finder', targetPath),

@@ -6,13 +6,15 @@ import type {
   ParagraphBlock,
 } from '@intact-office/core';
 import type { WorkspaceStatePayload } from '../electron/main.js';
-import type { RecentFileItem } from '../electron/preload.js';
+import type { RecentFileItem, SaveDefaultsPayload } from '../electron/preload.js';
 import { DocumentCanvas } from './components/DocumentCanvas';
 import { FindReplaceBar } from './components/FindReplaceBar';
 import { FormatBar, type ActiveSelectionContext } from './components/FormatBar';
 import { InspectorPanel } from './components/InspectorPanel';
 import { OutlineSidebar } from './components/OutlineSidebar';
 import { extractFormatPainterPayload, type FormatPainterPayload } from './components/richPaste';
+import { SaveDialogModal } from './components/SaveDialogModal';
+import { StatusBar } from './components/StatusBar';
 import { TabBar } from './components/TabBar';
 import { Toolbar } from './components/Toolbar';
 import { WelcomeScreen } from './components/WelcomeScreen';
@@ -76,7 +78,9 @@ export default function App() {
   const [pageCount, setPageCount] = useState(1);
   const [pageView, setPageView] = useState(true);
   const [showRuler, setShowRuler] = useState(true);
+  const [readingMode, setReadingMode] = useState(false);
   const [zoom, setZoom] = useState(1);
+  const [saveDialogDefaults, setSaveDialogDefaults] = useState<SaveDefaultsPayload | null>(null);
   const [showLeft, setShowLeft] = useState(true);
   const [showRight, setShowRight] = useState(true);
   const [showFind, setShowFind] = useState(false);
@@ -91,7 +95,14 @@ export default function App() {
   const [toast, setToast] = useState<ToastState | null>(null);
 
   const commitDraftRef = useRef<(() => Promise<void>) | null>(null);
+  const preReadingZoomRef = useRef<number>(1);
   const session = workspace.activeSession;
+
+  useEffect(() => {
+    if (!session && readingMode) {
+      setReadingMode(false);
+    }
+  }, [readingMode, session]);
 
   const registerCommitDraft = useCallback((fn: (() => Promise<void>) | null) => {
     commitDraftRef.current = fn;
@@ -298,10 +309,46 @@ export default function App() {
     [formatPainter, handleEdit, showToast],
   );
 
+  const handleToggleReadingMode = useCallback(async () => {
+    if (!session) return;
+    if (!readingMode) {
+      if (commitDraftRef.current) await commitDraftRef.current();
+      setActiveSelection(null);
+      setFormatPainter(null);
+      setShowFind(false);
+      preReadingZoomRef.current = zoom;
+      setReadingMode(true);
+    } else {
+      setReadingMode(false);
+      setZoom(preReadingZoomRef.current);
+    }
+  }, [readingMode, session, zoom]);
+
+  const handleFitReadingWidth = useCallback(() => {
+    if (!session) return;
+    const pageWidthPx = Math.max(200, Math.round(session.document.pageSetup.widthPt * (96 / 72)));
+    const avail = Math.max(320, window.innerWidth - 96);
+    const next = Math.max(1, Math.min(2.5, Math.floor((avail / pageWidthPx) * 20) / 20));
+    setZoom(next);
+  }, [session]);
+
   useEffect(() => {
     const onGlobalKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && formatPainter) {
-        setFormatPainter(null);
+      if (e.key === 'Escape') {
+        if (saveDialogDefaults) return;
+        if (readingMode) {
+          e.preventDefault();
+          void handleToggleReadingMode();
+          return;
+        }
+        if (formatPainter) {
+          setFormatPainter(null);
+          return;
+        }
+      }
+      if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'f' && session) {
+        e.preventDefault();
+        void handleToggleReadingMode();
         return;
       }
       if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'c' && syncedActiveSelection) {
@@ -319,7 +366,16 @@ export default function App() {
     };
     window.addEventListener('keydown', onGlobalKeyDown);
     return () => window.removeEventListener('keydown', onGlobalKeyDown);
-  }, [formatPainter, handleApplyFormatPainter, handleTriggerFormatPainter, syncedActiveSelection]);
+  }, [
+    formatPainter,
+    handleApplyFormatPainter,
+    handleToggleReadingMode,
+    handleTriggerFormatPainter,
+    readingMode,
+    saveDialogDefaults,
+    session,
+    syncedActiveSelection,
+  ]);
 
   const handleInsertImage = useCallback(
     async (targetId: string) => {
@@ -380,9 +436,46 @@ export default function App() {
     setPageView(v => !v);
   }, []);
 
-  const handleSave = useCallback(async () => {
+  const handleOpenSaveDialog = useCallback(
+    async (suggestCopyName = false) => {
+      try {
+        if (commitDraftRef.current) await commitDraftRef.current();
+        const defaults = await window.intactApi.getSaveDefaults();
+        const suggestedBaseName =
+          suggestCopyName && !defaults.suggestedBaseName.endsWith('-副本')
+            ? `${defaults.suggestedBaseName}-副本`
+            : defaults.suggestedBaseName;
+        setSaveDialogDefaults({ ...defaults, suggestedBaseName });
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      }
+    },
+    [showToast],
+  );
+
+  const handleConfirmCustomSave = useCallback(
+    async (dirPath: string, baseName: string): Promise<boolean> => {
+      if (commitDraftRef.current) await commitDraftRef.current();
+      const res = await window.intactApi.saveToCustomPath(dirPath, baseName);
+      if (!res) return false;
+      setWorkspace(res.workspace);
+      void refreshRecents();
+      const savedName = res.workspace.activeSession?.document.fileName ?? baseName;
+      showToast(
+        `已保存「${savedName}」：${res.report.untouchedEntries}/${res.report.totalEntries} 个原组件 SHA-256 逐字节一致`,
+      );
+      return true;
+    },
+    [refreshRecents, showToast],
+  );
+
+  const handleQuickSave = useCallback(async () => {
     try {
       if (commitDraftRef.current) await commitDraftRef.current();
+      if (!session?.filePath || session.isSample) {
+        await handleOpenSaveDialog(false);
+        return;
+      }
       const res = await window.intactApi.save();
       if (res) {
         setWorkspace(res.workspace);
@@ -394,23 +487,11 @@ export default function App() {
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), true);
     }
-  }, [refreshRecents, showToast]);
+  }, [handleOpenSaveDialog, refreshRecents, session?.filePath, session?.isSample, showToast]);
 
   const handleSaveAs = useCallback(async () => {
-    try {
-      if (commitDraftRef.current) await commitDraftRef.current();
-      const res = await window.intactApi.saveAs();
-      if (res) {
-        setWorkspace(res.workspace);
-        void refreshRecents();
-        showToast(
-          `已另存为无损副本：${res.report.untouchedEntries}/${res.report.totalEntries} 个原组件逐字节保留`,
-        );
-      }
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err), true);
-    }
-  }, [refreshRecents, showToast]);
+    await handleOpenSaveDialog(true);
+  }, [handleOpenSaveDialog]);
 
   useEffect(() => {
     const offMenu = window.intactApi.onMenuCommand((cmd) => {
@@ -431,7 +512,7 @@ export default function App() {
           void handleOpenSample();
           break;
         case 'save':
-          void handleSave();
+          void handleQuickSave();
           break;
         case 'save-as':
           void handleSaveAs();
@@ -454,14 +535,17 @@ export default function App() {
         case 'toggle-page-view':
           void togglePageView();
           break;
+        case 'toggle-reading-mode':
+          void handleToggleReadingMode();
+          break;
         case 'toggle-ruler':
           setShowRuler((v) => !v);
           break;
         case 'zoom-in':
-          setZoom((z) => Math.min(1.8, Math.round((z + 0.1) * 10) / 10));
+          setZoom((z) => Math.min(2.5, Math.round((z + 0.1) * 10) / 10));
           break;
         case 'zoom-out':
-          setZoom((z) => Math.max(0.6, Math.round((z - 0.1) * 10) / 10));
+          setZoom((z) => Math.max(0.5, Math.round((z - 0.1) * 10) / 10));
           break;
         case 'zoom-reset':
           setZoom(1);
@@ -481,9 +565,10 @@ export default function App() {
     handleNewTemplate,
     handleOpenDialog,
     handleOpenSample,
+    handleQuickSave,
     handleRedo,
-    handleSave,
     handleSaveAs,
+    handleToggleReadingMode,
     togglePageView,
     handleUndo,
   ]);
@@ -575,7 +660,7 @@ export default function App() {
 
   return (
     <div
-      className="app-shell"
+      className={`app-shell ${readingMode ? 'reading-mode' : ''}`}
       onDragOver={(e) => {
         e.preventDefault();
         if (!isDragging) setIsDragging(true);
@@ -586,44 +671,48 @@ export default function App() {
       }}
       onDrop={handleDrop}
     >
-      <Toolbar
-        fileName={session?.document.fileName ?? null}
-        isSample={Boolean(session?.isSample)}
-        isDirty={Boolean(session?.isDirty)}
-        canUndo={Boolean(session?.canUndo)}
-        canRedo={Boolean(session?.canRedo)}
-        trackChanges={trackChanges}
-        pageView={pageView}
-        zoom={zoom}
-        showLeft={showLeft}
-        showRight={showRight}
-        showFind={showFind}
-        onOpen={() => void handleOpenDialog()}
-        onSave={() => void handleSave()}
-        onSaveAs={() => void handleSaveAs()}
-        onUndo={() => void handleUndo()}
-        onRedo={() => void handleRedo()}
-        onToggleTrackChanges={() => setTrackChanges((v) => !v)}
-        onTogglePageView={() => void togglePageView()}
-        onZoomIn={() => setZoom((z) => Math.min(1.8, Math.round((z + 0.1) * 10) / 10))}
-        onZoomOut={() => setZoom((z) => Math.max(0.6, Math.round((z - 0.1) * 10) / 10))}
-        onZoomReset={() => setZoom(1)}
-        onToggleLeft={() => setShowLeft((v) => !v)}
-        onToggleRight={() => setShowRight((v) => !v)}
-        onToggleFind={() => setShowFind((v) => !v)}
-      />
+      {!readingMode && (
+        <Toolbar
+          fileName={session?.document.fileName ?? null}
+          isSample={Boolean(session?.isSample)}
+          isDirty={Boolean(session?.isDirty)}
+          canUndo={Boolean(session?.canUndo)}
+          canRedo={Boolean(session?.canRedo)}
+          trackChanges={trackChanges}
+          pageView={pageView}
+          zoom={zoom}
+          showLeft={showLeft}
+          showRight={showRight}
+          showFind={showFind}
+          onOpen={() => void handleOpenDialog()}
+          onSave={() => void handleOpenSaveDialog(false)}
+          onSaveAs={() => void handleSaveAs()}
+          onUndo={() => void handleUndo()}
+          onRedo={() => void handleRedo()}
+          onToggleTrackChanges={() => setTrackChanges((v) => !v)}
+          onTogglePageView={() => void togglePageView()}
+          onZoomIn={() => setZoom((z) => Math.min(2.5, Math.round((z + 0.1) * 10) / 10))}
+          onZoomOut={() => setZoom((z) => Math.max(0.5, Math.round((z - 0.1) * 10) / 10))}
+          onZoomReset={() => setZoom(1)}
+          onToggleLeft={() => setShowLeft((v) => !v)}
+          onToggleRight={() => setShowRight((v) => !v)}
+          onToggleFind={() => setShowFind((v) => !v)}
+        />
+      )}
 
-      <TabBar
-        tabs={workspace.tabs}
-        activeTabId={workspace.activeTabId}
-        onSwitchTab={(id) => void handleSwitchTab(id)}
-        onCloseTab={(id) => void handleCloseTab(id)}
-        onNewTemplate={(tpl) => void handleNewTemplate(tpl)}
-        onOpenSample={() => void handleOpenSample()}
-        onOpenDialog={() => void handleOpenDialog()}
-      />
+      {!readingMode && (
+        <TabBar
+          tabs={workspace.tabs}
+          activeTabId={workspace.activeTabId}
+          onSwitchTab={(id) => void handleSwitchTab(id)}
+          onCloseTab={(id) => void handleCloseTab(id)}
+          onNewTemplate={(tpl) => void handleNewTemplate(tpl)}
+          onOpenSample={() => void handleOpenSample()}
+          onOpenDialog={() => void handleOpenDialog()}
+        />
+      )}
 
-      {session && (
+      {session && !readingMode && (
         <FormatBar
           active={syncedActiveSelection}
           pageSetup={session.document.pageSetup}
@@ -647,7 +736,7 @@ export default function App() {
 
       {session ? (
         <div className="workspace">
-          {showLeft && (
+          {showLeft && !readingMode && (
             <OutlineSidebar
               pageCount={pageView ? pageCount : undefined}
               document={session.document}
@@ -660,7 +749,7 @@ export default function App() {
           )}
 
           <div style={{ flex: 1, minWidth: 0, display: 'flex', position: 'relative' }}>
-            {showFind && (
+            {showFind && !readingMode && (
               <FindReplaceBar
                 query={searchQuery}
                 replaceText={replaceText}
@@ -685,17 +774,18 @@ export default function App() {
               document={session.document}
               zoom={zoom}
               pageView={pageView || printing}
-              showRuler={showRuler && !printing}
-              formatPainterActive={Boolean(formatPainter)}
+              showRuler={showRuler && !printing && !readingMode}
+              readOnly={readingMode}
+              formatPainterActive={Boolean(formatPainter) && !readingMode}
               onApplyFormatPainter={handleApplyFormatPainter}
               trackChanges={trackChanges}
               author={author}
-              searchQuery={showFind ? searchQuery : ''}
+              searchQuery={showFind && !readingMode ? searchQuery : ''}
               caseSensitive={caseSensitive}
-              activeHighlightId={activeHighlightId}
-              activeSelection={syncedActiveSelection}
-              activeTargetId={syncedActiveSelection?.paragraph.id ?? null}
-              pendingCursor={pendingCursor}
+              activeHighlightId={readingMode ? null : activeHighlightId}
+              activeSelection={readingMode ? null : syncedActiveSelection}
+              activeTargetId={readingMode ? null : syncedActiveSelection?.paragraph.id ?? null}
+              pendingCursor={readingMode ? null : pendingCursor}
               onConsumePendingCursor={() => setPendingCursor(null)}
               onActiveChange={setActiveSelection}
               onSelectionChange={handleSelectionChange}
@@ -707,7 +797,7 @@ export default function App() {
             />
           </div>
 
-          {showRight && (
+          {showRight && !readingMode && (
             <InspectorPanel
               document={session.document}
               changes={session.changes}
@@ -732,6 +822,31 @@ export default function App() {
           onOpenSample={() => void handleOpenSample()}
           onNewTemplate={(tpl) => void handleNewTemplate(tpl)}
           onOpenRecent={(p) => void handleOpenPath(p)}
+        />
+      )}
+
+      {session && !printing && (
+        <StatusBar
+          readingMode={readingMode}
+          pageView={pageView}
+          pageCount={pageCount}
+          wordCount={session.document.stats.words}
+          filePath={session.filePath}
+          isSample={session.isSample}
+          zoom={zoom}
+          onZoomChange={setZoom}
+          onZoomReset={() => setZoom(1)}
+          onFitWidth={handleFitReadingWidth}
+          onToggleReadingMode={() => void handleToggleReadingMode()}
+        />
+      )}
+
+      {saveDialogDefaults && (
+        <SaveDialogModal
+          defaults={saveDialogDefaults}
+          onChooseDir={(cur) => window.intactApi.chooseSaveDir(cur)}
+          onConfirm={handleConfirmCustomSave}
+          onClose={() => setSaveDialogDefaults(null)}
         />
       )}
 

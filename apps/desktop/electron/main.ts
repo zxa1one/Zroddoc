@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { listSnapshots, openSnapshot, TabRecovery, type ParagraphDraft, type Snapshot } from './recovery.js';
+import { resolveCustomSaveTarget } from './saveTarget.js';
 import {
   createNewDocx,
   createSampleDocx,
@@ -187,6 +188,32 @@ function getRecentFilePath(): string {
   return path.join(app.getPath('userData'), 'recent-files.json');
 }
 
+function getSavePrefsPath(): string {
+  return path.join(app.getPath('userData'), 'save-preferences.json');
+}
+
+function loadLastSaveDir(): string | null {
+  try {
+    const raw = fs.readFileSync(getSavePrefsPath(), 'utf-8');
+    const parsed = JSON.parse(raw) as { lastSaveDir?: string };
+    if (parsed?.lastSaveDir && fs.existsSync(parsed.lastSaveDir) && fs.statSync(parsed.lastSaveDir).isDirectory()) {
+      return parsed.lastSaveDir;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function rememberLastSaveDir(dirPath: string): void {
+  try {
+    fs.mkdirSync(path.dirname(getSavePrefsPath()), { recursive: true });
+    fs.writeFileSync(getSavePrefsPath(), JSON.stringify({ lastSaveDir: dirPath }, null, 2), 'utf-8');
+  } catch {
+    // Non-fatal
+  }
+}
+
 function loadRecentFiles(): RecentItem[] {
   try {
     const raw = fs.readFileSync(getRecentFilePath(), 'utf-8');
@@ -351,6 +378,7 @@ function saveTabToPath(
   recordRecentFile(destPath);
 
   tab.session.markSaved(path.basename(destPath), bytes.byteLength);
+  rememberLastSaveDir(path.dirname(destPath));
   tab.recovery.clear();
   tab.recovery = newRecovery(tab.session);
   return { workspace: getWorkspacePayload(), report };
@@ -593,6 +621,7 @@ function buildAppMenu(): void {
       label: '视图',
       submenu: [
         { label: '切换分页纸张 / 连续卷轴视图', click: () => sendCmd('toggle-page-view') },
+        { label: '只看内容（专注阅读模式）', accelerator: 'CmdOrCtrl+Shift+F', click: () => sendCmd('toggle-reading-mode') },
         { label: '显示 / 隐藏标尺', click: () => sendCmd('toggle-ruler') },
         { type: 'separator' },
         { label: '放大视图', accelerator: 'CmdOrCtrl+=', click: () => sendCmd('zoom-in') },
@@ -721,6 +750,94 @@ function registerIpcHandlers(): void {
     const tab = getActiveTab();
     if (!tab) throw new Error('当前没有打开的文档');
     return await saveTabAs(tab);
+  });
+
+  ipcMain.handle('doc:get-save-defaults', () => {
+    const tab = getActiveTab();
+    if (!tab) throw new Error('当前没有打开的文档');
+    const doc = tab.session.getDocument();
+    const ext = doc.saveExtension;
+    const suggestedBaseName = doc.fileName.replace(/(?:\.doc[xm])+$/i, '');
+    const lastDir = loadLastSaveDir();
+    const desktopDir = app.getPath('desktop');
+    const docsDir = app.getPath('documents');
+    const downloadsDir = app.getPath('downloads');
+    const currentDir = tab.filePath && !tab.isSample ? path.dirname(tab.filePath) : null;
+    const defaultDir =
+      (currentDir && fs.existsSync(currentDir) ? currentDir : null) ??
+      lastDir ??
+      desktopDir;
+
+    const seen = new Set<string>();
+    const quickDirs: Array<{ label: string; path: string }> = [];
+    const pushDir = (label: string, dirPath: string | null) => {
+      if (!dirPath) return;
+      const resolved = path.resolve(dirPath);
+      if (seen.has(resolved) || !fs.existsSync(resolved)) return;
+      seen.add(resolved);
+      quickDirs.push({ label, path: resolved });
+    };
+    pushDir('原文件位置', currentDir);
+    pushDir('上次保存位置', lastDir);
+    pushDir('桌面', desktopDir);
+    pushDir('文稿', docsDir);
+    pushDir('下载', downloadsDir);
+
+    return {
+      defaultDir,
+      currentFilePath: tab.filePath && !tab.isSample ? tab.filePath : null,
+      suggestedBaseName,
+      extension: ext,
+      quickDirs,
+    };
+  });
+
+  ipcMain.handle('doc:choose-save-dir', async (_evt, currentDir?: string) => {
+    if (!mainWindow) return null;
+    const fallback = currentDir && fs.existsSync(currentDir) ? currentDir : app.getPath('desktop');
+    const picked = await dialog.showOpenDialog(mainWindow, {
+      title: '选择文档保存路径',
+      defaultPath: fallback,
+      properties: ['openDirectory', 'createDirectory'],
+    });
+    if (picked.canceled || picked.filePaths.length === 0) return null;
+    return picked.filePaths[0];
+  });
+
+  ipcMain.handle('doc:save-to-custom-path', async (_evt, dirInput: string, baseNameInput: string) => {
+    const tab = getActiveTab();
+    if (!tab) throw new Error('当前没有打开的文档');
+    const doc = tab.session.getDocument();
+    const { dirPath, fileName, fullPath } = resolveCustomSaveTarget(
+      dirInput,
+      baseNameInput,
+      doc.saveExtension,
+      os.homedir(),
+    );
+
+    if (fs.existsSync(dirPath)) {
+      if (!fs.statSync(dirPath).isDirectory()) {
+        throw new Error('所选保存路径不是文件夹，请重新选择');
+      }
+    } else {
+      fs.mkdirSync(dirPath, { recursive: true });
+    }
+
+    const sameAsCurrent =
+      Boolean(tab.filePath && !tab.isSample) && path.resolve(tab.filePath!) === path.resolve(fullPath);
+    if (!sameAsCurrent && fs.existsSync(fullPath) && mainWindow) {
+      const choice = await dialog.showMessageBox(mainWindow, {
+        type: 'warning',
+        message: `「${fileName}」已存在，要替换它吗？`,
+        detail: `目标路径已有同名文件，替换后将覆盖原内容：\n${fullPath}`,
+        buttons: ['取消', '替换'],
+        defaultId: 0,
+        cancelId: 0,
+      });
+      if (choice.response !== 1) return null;
+    }
+
+    return saveTabToPath(tab, fullPath);
   });
 
   ipcMain.handle('doc:pick-and-insert-image', async (_evt, targetId: string) => {

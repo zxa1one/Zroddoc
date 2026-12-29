@@ -148,15 +148,14 @@ export const Toolbar: React.FC<ToolbarProps> = ({
               <ZoomIn size={14} />
             </button>
             <div className="toolbar-divider" />
-            <button className="icon-btn" onClick={onSaveAs} title="另存为无损副本 (⌘⇧S)">
+            <button className="icon-btn" onClick={onSaveAs} title="另存为新副本（可自定义路径与名称，⌘⇧S）">
               <SaveAll size={14} />
               <span>另存副本</span>
             </button>
             <button
               className="icon-btn primary"
               onClick={onSave}
-              disabled={!isDirty && !isSample}
-              title="无损保存 (⌘S)"
+              title="自定义保存路径与文件名称（⌘S 快速原位保存）"
             >
               <Save size={14} />
               <span>保存</span>

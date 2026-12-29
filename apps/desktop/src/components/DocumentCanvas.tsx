@@ -42,6 +42,7 @@ interface DocumentCanvasProps {
   zoom: number;
   pageView: boolean;
   showRuler: boolean;
+  readOnly?: boolean;
   formatPainterActive: boolean;
   onApplyFormatPainter: (targetId: string, range?: { start: number; end: number }) => Promise<void>;
   onPageCount: (count: number) => void;
@@ -961,6 +962,7 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
   zoom,
   pageView,
   showRuler,
+  readOnly = false,
   formatPainterActive,
   onApplyFormatPainter,
   onPageCount,
@@ -1010,6 +1012,10 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
     [onRegisterCommitDraft],
   );
 
+  useEffect(() => {
+    if (readOnly) setSelectedImageKey(null);
+  }, [readOnly]);
+
   // Support macOS trackpad pinch-to-zoom (Ctrl + wheel in Chromium)
   useEffect(() => {
     const el = viewportRef.current;
@@ -1018,7 +1024,7 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
       if (!e.ctrlKey && !e.metaKey) return;
       e.preventDefault();
       const factor = -e.deltaY * 0.006;
-      const next = Math.max(0.6, Math.min(1.8, Math.round((zoomRef.current + factor) * 100) / 100));
+      const next = Math.max(0.5, Math.min(2.5, Math.round((zoomRef.current + factor) * 100) / 100));
       onZoomWheel(next);
     };
     el.addEventListener('wheel', onWheel, { passive: false });
@@ -1216,40 +1222,45 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
   }
   const clampedHfPage = Math.min(activeHfPage, Math.max(0, blockPages.length - 1));
 
-  const paragraph = (p: ParagraphBlock, measuring: boolean, props: Partial<EditableParagraphProps> = {}) => (
-    <EditableParagraph
-      key={props.isEditing ? `editor-${p.id}` : p.id}
-      p={p}
-      media={document.media}
-      isEditing={!measuring && activeTargetId === p.id}
-      isHighlighted={!measuring && activeHighlightId === p.id}
-      omitId={measuring}
-      trackChanges={trackChanges}
-      author={author}
-      searchQuery={measuring ? '' : searchQuery}
-      caseSensitive={caseSensitive}
-      selectedImageKey={measuring ? null : selectedImageKey}
-      pendingCursorOffset={pendingCursor?.targetId === p.id ? pendingCursor.offset : null}
-      onConsumePendingCursor={() => {
-        if (pendingCursor) setClicked({ id: pendingCursor.targetId, offset: pendingCursor.offset });
-        onConsumePendingCursor();
-      }}
-      onSelectImage={setSelectedImageKey}
-      formatPainterActive={formatPainterActive}
-      onApplyFormatPainter={onApplyFormatPainter}
-      onActivate={handleActivate}
-      onDeactivate={handleDeactivate}
-      onMoveFocus={handleMoveFocus}
-      onTableTab={handleTableTab}
-      onSelectionRangeChange={handleSelectionRangeChange}
-      historyVersion={historyVersion}
-      onRecoveryDraft={onRecoveryDraft}
-      onRegisterCommitDraft={registerCommitDraft}
-      onOpenExternalUrl={onOpenExternalUrl}
-      onEdit={onEdit}
-      {...props}
-    />
-  );
+  const paragraph = (p: ParagraphBlock, measuring: boolean, props: Partial<EditableParagraphProps> = {}) => {
+    const effectiveEditing = !readOnly && (props.isEditing ?? (!measuring && activeTargetId === p.id));
+    const effectiveActivate = readOnly ? () => {} : (props.onActivate ?? handleActivate);
+    const effectiveSelectImage = readOnly ? () => {} : (props.onSelectImage ?? setSelectedImageKey);
+    return (
+      <EditableParagraph
+        key={effectiveEditing ? `editor-${p.id}` : p.id}
+        p={p}
+        media={document.media}
+        isHighlighted={!measuring && activeHighlightId === p.id}
+        omitId={measuring}
+        trackChanges={trackChanges}
+        author={author}
+        searchQuery={measuring ? '' : searchQuery}
+        caseSensitive={caseSensitive}
+        selectedImageKey={readOnly || measuring ? null : selectedImageKey}
+        pendingCursorOffset={!readOnly && pendingCursor?.targetId === p.id ? pendingCursor.offset : null}
+        onConsumePendingCursor={() => {
+          if (pendingCursor) setClicked({ id: pendingCursor.targetId, offset: pendingCursor.offset });
+          onConsumePendingCursor();
+        }}
+        formatPainterActive={!readOnly && formatPainterActive}
+        onApplyFormatPainter={onApplyFormatPainter}
+        onDeactivate={handleDeactivate}
+        onMoveFocus={handleMoveFocus}
+        onTableTab={handleTableTab}
+        onSelectionRangeChange={handleSelectionRangeChange}
+        historyVersion={historyVersion}
+        onRecoveryDraft={onRecoveryDraft}
+        onRegisterCommitDraft={registerCommitDraft}
+        onOpenExternalUrl={onOpenExternalUrl}
+        onEdit={onEdit}
+        {...props}
+        isEditing={effectiveEditing}
+        onSelectImage={effectiveSelectImage}
+        onActivate={effectiveActivate}
+      />
+    );
+  };
 
   const renderTable = (tbl: TableBlock, measuring: boolean, first: boolean) => {
     const source = originals.get(tbl.id) as TableBlock;
@@ -1387,7 +1398,7 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
                     const borderLeft = cb?.left ?? (isFirstCol ? b?.left : b?.insideV) ?? `1px solid ${cell.borderColor ?? tbl.borderColor ?? '#cbd5e1'}`;
                     const borderRight = cb?.right ?? (isLastCol ? b?.right : b?.insideV) ?? `1px solid ${cell.borderColor ?? tbl.borderColor ?? '#cbd5e1'}`;
                     const boundaryIdx = cellGridEnd - 1;
-                    const canResizeRight = !measuring && boundaryIdx >= 0 && boundaryIdx < columns.length - 1;
+                    const canResizeRight = !readOnly && !measuring && boundaryIdx >= 0 && boundaryIdx < columns.length - 1;
 
                     return (
                       <td
@@ -1470,7 +1481,7 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
     if (!originals.has(block.id)) return null;
     if (block.type === 'table') return renderTable(block, measuring, part.first);
     const source = originals.get(block.id) as ParagraphBlock;
-    const editing = !measuring && activePart === part;
+    const editing = !readOnly && !measuring && activePart === part;
     return paragraph(editing ? source : block, measuring, {
       omitId: measuring || !part.first,
       isEditing: editing,
@@ -1524,10 +1535,12 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
   return (
     <main
       ref={viewportRef}
-      className={`canvas-viewport ${formatPainterActive ? 'format-painter-cursor' : ''}`}
-      onClick={() => handleDeactivate()}
+      className={`canvas-viewport ${formatPainterActive && !readOnly ? 'format-painter-cursor' : ''} ${readOnly ? 'read-only-mode' : ''}`}
+      onClick={() => {
+        if (!readOnly) handleDeactivate();
+      }}
     >
-      {showRuler && (
+      {showRuler && !readOnly && (
         <PageRuler
           pageSetup={document.pageSetup}
           zoom={zoom}
