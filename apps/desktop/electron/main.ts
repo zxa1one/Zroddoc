@@ -350,12 +350,7 @@ function saveTabToPath(
   tab.isSample = false;
   recordRecentFile(destPath);
 
-  const author = os.userInfo().username || 'IntactOffice';
-  tab.session = IntactDocxSession.fromBuffer(bytes, {
-    fileName: path.basename(destPath),
-    installedFonts,
-    author,
-  });
+  tab.session.markSaved(path.basename(destPath), bytes.byteLength);
   tab.recovery.clear();
   tab.recovery = newRecovery(tab.session);
   return { workspace: getWorkspacePayload(), report };

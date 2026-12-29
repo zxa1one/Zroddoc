@@ -279,7 +279,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
           <>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
               <span style={{ fontSize: 12, color: '#6b7280' }}>
-                {changes.length > 0 ? `本次会话共 ${changes.length} 处无损改动` : '尚未进行任何修改'}
+                {changes.length > 0 ? `${changes.length} 处未保存的改动` : '暂无编辑差异'}
               </span>
               {changes.length > 0 && (
                 <button className="small-btn" onClick={onResetAll}>

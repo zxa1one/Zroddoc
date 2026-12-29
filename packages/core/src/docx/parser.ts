@@ -766,13 +766,15 @@ export function parseDocxArchive(
     return score(a) - score(b) || a.name.localeCompare(b.name);
   });
 
-  const entryPaths = archive.originalOrder;
+  const entryPaths = [...new Set([
+    ...archive.originalOrder, ...(options.xmlOverrides?.keys() ?? []), ...(options.binaryAdditions?.keys() ?? []),
+  ])];
   const chartCount = entryPaths.filter((p) => /^word\/charts\/chart\d+\.xml$/i.test(p)).length;
   const smartArtCount = entryPaths.filter((p) => /^word\/diagrams\//i.test(p)).length;
   const hasMacros = entryPaths.some((p) => /vbaProject\.bin$/i.test(p));
   const hasStyles = archive.entries.has('word/styles.xml');
   const hasTheme = entryPaths.some((p) => /^word\/theme\//i.test(p));
-  const hasNumbering = archive.entries.has('word/numbering.xml');
+  const hasNumbering = entryPaths.includes('word/numbering.xml');
 
   const protectedFeatures: ProtectedFeatureItem[] = [];
   if (hasStyles) protectedFeatures.push({ key: 'styles', label: '原版样式表 (styles.xml)', count: 1, status: 'preserved' });
@@ -815,7 +817,7 @@ export function parseDocxArchive(
   }
 
   const compatibility: CompatibilityReport = {
-    totalZipEntries: archive.originalOrder.length,
+    totalZipEntries: entryPaths.length,
     fonts,
     missingWindowsFonts,
     protectedFeatures,

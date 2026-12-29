@@ -16,6 +16,7 @@ import {
   validateXmlWellFormed,
 } from '../xml/surgicalXml.js';
 import {
+  encodeUtf8,
   openSurgicalZip,
   readZipText,
   writeSurgicalZip,
@@ -65,15 +66,30 @@ function cloneMap(map: Map<string, string>): Map<string, string> {
   return new Map(map.entries());
 }
 
+// Binary additions are immutable, so snapshots can share the same byte arrays.
+function sameParts<T>(a: Map<string, T>, b: Map<string, T>): boolean {
+  if (a.size !== b.size) return false;
+  for (const [name, value] of a) if (b.get(name) !== value) return false;
+  return true;
+}
+
+function sharedPrefix(a: ChangeRecord[], b: ChangeRecord[]): number {
+  let i = 0;
+  while (i < a.length && a[i] === b[i]) i++;
+  return i;
+}
+
 export class IntactDocxSession {
   private readonly archive: SurgicalZipArchive;
-  private readonly fileName: string;
+  private fileName: string;
   private readonly installedFonts?: string[];
   private readonly defaultAuthor: string;
 
   private xmlOverrides = new Map<string, string>();
   private binaryAdditions = new Map<string, Uint8Array>();
   private changes: ChangeRecord[] = [];
+  private saved = this.snapshot();
+  private savedByteLength: number;
   private undoStack: HistorySnapshot[] = [];
   private redoStack: HistorySnapshot[] = [];
   private cachedDoc: DocxDocumentModel | null = null;
@@ -82,6 +98,7 @@ export class IntactDocxSession {
 
   private constructor(archive: SurgicalZipArchive, options: SessionOptions) {
     this.archive = archive;
+    this.savedByteLength = archive.originalByteLength;
     this.fileName = options.fileName ?? 'Untitled.docx';
     this.installedFonts = options.installedFonts;
     this.defaultAuthor = options.author ?? 'IntactOffice';
@@ -107,12 +124,38 @@ export class IntactDocxSession {
     return this.cachedDoc;
   }
 
+  /** Advance the save point only after a verified export has reached disk. */
+  markSaved(fileName: string, byteLength: number): void {
+    // Drop change records that can no longer be reached by undo or redo.
+    const history = [...this.undoStack, ...this.redoStack];
+    const common = history.reduce((n, item) =>
+      Math.min(n, sharedPrefix(this.changes, item.changes)), this.changes.length);
+    if (common) {
+      this.changes = this.changes.slice(common);
+      for (const item of history) item.changes = item.changes.slice(common);
+    }
+    this.saved = this.snapshot();
+    this.savedByteLength = byteLength;
+    this.fileName = fileName;
+    this.cachedDoc = null;
+  }
+
   getChanges(): ChangeRecord[] {
-    return [...this.changes];
+    if (!this.isDirty()) return [];
+    // Undo may cross the save point and a new edit may then fork the history.
+    const shared = sharedPrefix(this.saved.changes, this.changes);
+    const undone = this.saved.changes.slice(shared).reverse().map(change => ({
+      ...change,
+      targetLabel: `撤销 · ${change.targetLabel}`,
+      before: change.after,
+      after: change.before,
+    }));
+    return [...undone, ...this.changes.slice(shared)];
   }
 
   isDirty(): boolean {
-    return this.xmlOverrides.size > 0 || this.binaryAdditions.size > 0;
+    return !sameParts(this.xmlOverrides, this.saved.xmlOverrides)
+      || !sameParts(this.binaryAdditions, this.saved.binaryAdditions);
   }
 
   canUndo(): boolean {
@@ -128,12 +171,23 @@ export class IntactDocxSession {
     return readZipText(this.archive, partPath);
   };
 
-  private pushUndoSnapshot(): void {
-    this.undoStack.push({
+  private snapshot(): HistorySnapshot {
+    return {
       xmlOverrides: cloneMap(this.xmlOverrides),
-      binaryAdditions: new Map(this.binaryAdditions.entries()),
+      binaryAdditions: new Map(this.binaryAdditions),
       changes: [...this.changes],
-    });
+    };
+  }
+
+  private restore(snap: HistorySnapshot): void {
+    this.xmlOverrides = cloneMap(snap.xmlOverrides);
+    this.binaryAdditions = new Map(snap.binaryAdditions);
+    this.changes = [...snap.changes];
+    this.cachedDoc = null;
+  }
+
+  private pushUndoSnapshot(previous = this.snapshot()): void {
+    this.undoStack.push(previous);
     if (this.undoStack.length > 100) this.undoStack.shift();
     this.redoStack = [];
   }
@@ -141,40 +195,23 @@ export class IntactDocxSession {
   undo(): boolean {
     const snap = this.undoStack.pop();
     if (!snap) return false;
-    this.redoStack.push({
-      xmlOverrides: cloneMap(this.xmlOverrides),
-      binaryAdditions: new Map(this.binaryAdditions.entries()),
-      changes: [...this.changes],
-    });
-    this.xmlOverrides = snap.xmlOverrides;
-    this.binaryAdditions = snap.binaryAdditions;
-    this.changes = snap.changes;
-    this.cachedDoc = null;
+    this.redoStack.push(this.snapshot());
+    this.restore(snap);
     return true;
   }
 
   redo(): boolean {
     const snap = this.redoStack.pop();
     if (!snap) return false;
-    this.undoStack.push({
-      xmlOverrides: cloneMap(this.xmlOverrides),
-      binaryAdditions: new Map(this.binaryAdditions.entries()),
-      changes: [...this.changes],
-    });
-    this.xmlOverrides = snap.xmlOverrides;
-    this.binaryAdditions = snap.binaryAdditions;
-    this.changes = snap.changes;
-    this.cachedDoc = null;
+    this.undoStack.push(this.snapshot());
+    this.restore(snap);
     return true;
   }
 
   resetAllChanges(): void {
     if (!this.isDirty()) return;
     this.pushUndoSnapshot();
-    this.xmlOverrides = new Map();
-    this.binaryAdditions = new Map();
-    this.changes = [];
-    this.cachedDoc = null;
+    this.restore(this.saved);
   }
 
   private ensureContentTypeDefault(ext: string, contentType: string): void {
@@ -412,7 +449,7 @@ export class IntactDocxSession {
 
     if (op.type === 'formatParagraphLayout') {
       const target = resolveTargetElement(op.targetId, this.getCurrentXml);
-      this.pushUndoSnapshot();
+      const previous = this.snapshot();
 
       let listNumId: string | null | undefined;
       if (op.layout.listType === 'none') listNumId = null;
@@ -431,10 +468,11 @@ export class IntactDocxSession {
         listNumId,
       });
       if (!res.changed) {
-        this.undoStack.pop();
+        this.restore(previous);
         return { changed: false };
       }
 
+      this.pushUndoSnapshot(previous);
       this.xmlOverrides.set(target.partPath, res.xml);
       const summary = Object.entries(op.layout)
         .map(([k, v]) => `${k}=${String(v)}`)
@@ -959,7 +997,6 @@ export class IntactDocxSession {
       const matching = allParas.filter((p) => regex.test(p.plainText));
       if (matching.length === 0) return { changed: false, count: 0 };
 
-      this.pushUndoSnapshot();
       let totalReplacements = 0;
 
       for (const p of matching) {
@@ -972,11 +1009,13 @@ export class IntactDocxSession {
           author: op.author ?? this.defaultAuthor,
         });
         if (res.changed) {
+          if (!totalReplacements) this.pushUndoSnapshot();
           this.xmlOverrides.set(target.partPath, res.xml);
           totalReplacements += hits;
         }
       }
 
+      if (!totalReplacements) return { changed: false, count: 0 };
       const record: ChangeRecord = {
         id: `chg-${this.changeSeq++}`,
         targetId: 'document:all',
@@ -1032,15 +1071,25 @@ export class IntactDocxSession {
       const preview = new IntactDocxSession(this.archive, { fileName: this.fileName, author: this.defaultAuthor });
       preview.xmlOverrides = cloneMap(this.xmlOverrides);
       preview.binaryAdditions = new Map(this.binaryAdditions);
+      preview.saved = this.saved;
+      preview.savedByteLength = this.savedByteLength;
       preview.applyEdit(draft);
       return preview.exportAndVerify();
     }
 
     const outputBytes = writeSurgicalZip(this.archive, this.xmlOverrides, this.binaryAdditions);
-    const modifiedEntries = [
-      ...Array.from(this.xmlOverrides.keys()),
-      ...Array.from(this.binaryAdditions.keys()),
-    ].sort();
+    // Write against the original ZIP so undo can also remove parts added before
+    // a save. Report changes against the most recent successful save instead.
+    const outputPaths = new Set([
+      ...this.archive.originalOrder, ...this.xmlOverrides.keys(), ...this.binaryAdditions.keys(),
+    ]);
+    const candidates = new Set([
+      ...this.saved.xmlOverrides.keys(), ...this.saved.binaryAdditions.keys(),
+      ...this.xmlOverrides.keys(), ...this.binaryAdditions.keys(),
+    ]);
+    const modified = new Set([...candidates].filter(path =>
+      this.saved.xmlOverrides.get(path) !== this.xmlOverrides.get(path)
+      || this.saved.binaryAdditions.get(path) !== this.binaryAdditions.get(path)));
 
     let validZip = false;
     const validXmlParts: string[] = [];
@@ -1052,36 +1101,32 @@ export class IntactDocxSession {
       const reopened = openSurgicalZip(outputBytes);
       validZip = true;
 
-      for (const path of this.archive.originalOrder) {
-        const outBuf = reopened.entries.get(path);
-        if (!outBuf) {
+      for (const path of outputPaths) {
+        const outHash = reopened.originalHashes.get(path);
+        if (!outHash) {
           untouchedSha256Verified = false;
           xmlErrors.push(`Missing entry in output archive: ${path}`);
           continue;
         }
-        if (this.xmlOverrides.has(path)) {
-          const outXml = readZipText(reopened, path) ?? '';
-          const check = validateXmlWellFormed(outXml);
+        const xml = this.xmlOverrides.get(path);
+        if (xml !== undefined) {
+          const check = validateXmlWellFormed(readZipText(reopened, path) ?? '');
           if (check.ok) validXmlParts.push(path);
           else xmlErrors.push(`${path}: ${check.error}`);
-        } else {
-          untouchedEntries++;
-          const origHash = this.archive.originalHashes.get(path);
-          const outHash = sha256Hex(outBuf);
-          if (origHash !== outHash) {
-            untouchedSha256Verified = false;
-            xmlErrors.push(`Untouched entry SHA-256 mismatch: ${path}`);
-          }
+        }
+        if (!modified.has(path)) untouchedEntries++;
+        // Verify newly saved parts too, even when they're absent from the original ZIP.
+        const data = xml === undefined ? this.binaryAdditions.get(path) : encodeUtf8(xml);
+        const expected = data ? sha256Hex(data) : this.archive.originalHashes.get(path);
+        if (expected !== outHash) {
+          untouchedSha256Verified = false;
+          xmlErrors.push(`Entry SHA-256 mismatch: ${path}`);
         }
       }
-
-      // Also validate any newly created XML parts (e.g. word/numbering.xml)
-      for (const [path] of this.xmlOverrides.entries()) {
-        if (this.archive.entries.has(path)) continue;
-        const outXml = readZipText(reopened, path) ?? '';
-        const check = validateXmlWellFormed(outXml);
-        if (check.ok) validXmlParts.push(path);
-        else xmlErrors.push(`${path}: ${check.error}`);
+      for (const path of modified) {
+        if (!outputPaths.has(path) && reopened.entries.has(path)) {
+          xmlErrors.push(`Removed entry still present: ${path}`);
+        }
       }
     } catch (err) {
       validZip = false;
@@ -1089,24 +1134,19 @@ export class IntactDocxSession {
       xmlErrors.push(err instanceof Error ? err.message : String(err));
     }
 
-    const totalEntries =
-      this.archive.originalOrder.length +
-      Array.from(this.xmlOverrides.keys()).filter((k) => !this.archive.entries.has(k)).length +
-      Array.from(this.binaryAdditions.keys()).filter((k) => !this.archive.entries.has(k)).length;
-
     return {
       bytes: outputBytes,
       report: {
         validZip,
         validXmlParts,
         xmlErrors,
-        totalEntries,
+        totalEntries: outputPaths.size,
         untouchedEntries,
-        modifiedEntries,
+        modifiedEntries: [...modified].sort(),
         untouchedSha256Verified,
-        originalBytes: this.archive.originalByteLength,
+        originalBytes: this.savedByteLength,
         outputBytes: outputBytes.byteLength,
-        byteDelta: outputBytes.byteLength - this.archive.originalByteLength,
+        byteDelta: outputBytes.byteLength - this.savedByteLength,
       },
     };
   }

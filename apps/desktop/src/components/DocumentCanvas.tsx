@@ -24,6 +24,7 @@ interface DocumentCanvasProps {
   pendingCursor: { targetId: string; offset: number } | null;
   onConsumePendingCursor: () => void;
   onActiveChange: (ctx: ActiveSelectionContext | null) => void;
+  historyVersion: number;
   onRecoveryDraft: (draft: ParagraphDraft | null) => void;
   onRegisterCommitDraft: (fn: (() => Promise<void>) | null) => void;
   onZoomWheel: (nextZoom: number) => void;
@@ -125,6 +126,7 @@ interface EditableParagraphProps {
   onMoveFocus: (dir: 'prev' | 'next', fromId: string) => void;
   onTableTab: (tableId: string, rowIndex: number, colIndex: number, shift: boolean) => void;
   onSelectionRangeChange: (range: { start: number; end: number } | undefined) => void;
+  historyVersion: number;
   onRecoveryDraft: (draft: ParagraphDraft | null) => void;
   onRegisterCommitDraft: (fn: (() => Promise<void>) | null) => void;
   onOpenExternalUrl: (url: string) => void;
@@ -155,6 +157,7 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
   onMoveFocus,
   onTableTab,
   onSelectionRangeChange,
+  historyVersion,
   onRecoveryDraft,
   onRegisterCommitDraft,
   onOpenExternalUrl,
@@ -165,9 +168,11 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
   draftRef.current = draft;
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
-  useEffect(() => {
-    setDraft(p.plainText);
-  }, [p.plainText, isEditing]);
+  // Undo can commit and revert an in-progress draft in a single IPC call,
+  // leaving plainText unchanged while the textarea still contains the draft.
+  React.useLayoutEffect(() => {
+    if (isEditing) setDraft(p.plainText);
+  }, [p.plainText, isEditing, historyVersion]);
 
   useEffect(() => {
     if (isEditing && textareaRef.current) {
@@ -597,6 +602,7 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
   pendingCursor,
   onConsumePendingCursor,
   onActiveChange,
+  historyVersion,
   onRecoveryDraft,
   onRegisterCommitDraft,
   onZoomWheel,
@@ -836,6 +842,7 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
                             onMoveFocus={handleMoveFocus}
                             onTableTab={handleTableTab}
                             onSelectionRangeChange={handleSelectionRangeChange}
+                            historyVersion={historyVersion}
                             onRecoveryDraft={onRecoveryDraft}
                             onRegisterCommitDraft={onRegisterCommitDraft}
                             onOpenExternalUrl={onOpenExternalUrl}
@@ -944,6 +951,7 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
                       onMoveFocus={handleMoveFocus}
                       onTableTab={handleTableTab}
                       onSelectionRangeChange={handleSelectionRangeChange}
+                      historyVersion={historyVersion}
                       onRecoveryDraft={onRecoveryDraft}
                       onRegisterCommitDraft={onRegisterCommitDraft}
                       onOpenExternalUrl={onOpenExternalUrl}
@@ -976,6 +984,7 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
                     onMoveFocus={handleMoveFocus}
                     onTableTab={handleTableTab}
                     onSelectionRangeChange={handleSelectionRangeChange}
+                    historyVersion={historyVersion}
                     onRecoveryDraft={onRecoveryDraft}
                     onRegisterCommitDraft={onRegisterCommitDraft}
                     onOpenExternalUrl={onOpenExternalUrl}
@@ -1026,6 +1035,7 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
                       onMoveFocus={handleMoveFocus}
                       onTableTab={handleTableTab}
                       onSelectionRangeChange={handleSelectionRangeChange}
+                      historyVersion={historyVersion}
                       onRecoveryDraft={onRecoveryDraft}
                       onRegisterCommitDraft={onRegisterCommitDraft}
                       onOpenExternalUrl={onOpenExternalUrl}

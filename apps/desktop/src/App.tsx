@@ -66,6 +66,7 @@ export default function App() {
     activeTabId: null,
     activeSession: null,
   });
+  const [historyVersion, setHistoryVersion] = useState(0);
   const [recentFiles, setRecentFiles] = useState<RecentFileItem[]>([]);
   const [installedFonts, setInstalledFonts] = useState<string[]>([]);
   const [author, setAuthor] = useState('IntactOffice');
@@ -268,11 +269,13 @@ export default function App() {
   const handleUndo = useCallback(async () => {
     const ws = await window.intactApi.undo();
     setWorkspace(ws);
+    setHistoryVersion(v => v + 1);
   }, []);
 
   const handleRedo = useCallback(async () => {
     const ws = await window.intactApi.redo();
     setWorkspace(ws);
+    setHistoryVersion(v => v + 1);
   }, []);
 
   const handleResetAll = useCallback(async () => {
@@ -571,6 +574,7 @@ export default function App() {
 
             <DocumentCanvas
               key={session.tabId}
+              historyVersion={historyVersion}
               document={session.document}
               zoom={zoom}
               pageView={pageView}
