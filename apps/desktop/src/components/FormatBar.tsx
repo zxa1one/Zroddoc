@@ -39,6 +39,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import type { EditOperation, ParagraphBlock } from '@intact-office/core';
+import { getFormatAtSelection } from './richText';
 
 export interface ActiveSelectionContext {
   paragraph: ParagraphBlock;
@@ -49,6 +50,7 @@ export interface ActiveSelectionContext {
   colIndex?: number;
   canDeleteRow?: boolean;
   selectionRange?: { start: number; end: number };
+  caretOffset?: number;
 }
 
 interface FormatBarProps {
@@ -316,7 +318,9 @@ export const FormatBar: React.FC<FormatBarProps> = ({
     active?.selectionRange && active.selectionRange.end > active.selectionRange.start,
   );
 
-  const firstTextFmt = p?.segments.find((s) => s.kind === 'text')?.format ?? p?.defaultFormat;
+  const firstTextFmt = p
+    ? getFormatAtSelection(p, active?.selectionRange, active?.caretOffset)
+    : undefined;
   const currentFont = firstTextFmt?.eastAsiaFont ?? firstTextFmt?.fontFamily ?? '';
   const currentSize = firstTextFmt?.fontSizePt ?? p?.defaultFormat.fontSizePt ?? 11;
   const currentHeading = p?.outlineLevel !== undefined ? Math.min(4, p.outlineLevel + 1) : 0;

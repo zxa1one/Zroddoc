@@ -4,7 +4,6 @@ import type {
   DocxDocumentModel,
   EditOperation,
   ParagraphBlock,
-  RunFormat,
   TableBlock,
 } from '@intact-office/core';
 import type { ParagraphDraft } from '../../electron/recovery.js';
@@ -17,6 +16,22 @@ import {
   rowGroups,
   type Fragment,
 } from './pagination';
+import {
+  PT_TO_PX,
+  ensureTrailingSentinel,
+  extractPlainText,
+  getFormatAtSelection,
+  getSelectionOffsets,
+  insertLineBreakAtSelection,
+  insertPlainTextAtSelection,
+  insertTabAtSelection,
+  isCaretOnBoundaryLine,
+  paragraphStyleToCss,
+  renderRichParagraphInto,
+  runFormatToCss,
+  setSelectionOffsets,
+  stepOverAdjacentProtected,
+} from './richText';
 import type { ActiveSelectionContext } from './FormatBar';
 
 interface DocumentCanvasProps {
@@ -33,67 +48,17 @@ interface DocumentCanvasProps {
   pendingCursor: { targetId: string; offset: number } | null;
   onConsumePendingCursor: () => void;
   onActiveChange: (ctx: ActiveSelectionContext | null) => void;
+  onSelectionChange: (
+    targetId: string,
+    range: { start: number; end: number } | undefined,
+    caretOffset?: number,
+  ) => void;
   historyVersion: number;
   onRecoveryDraft: (draft: ParagraphDraft | null) => void;
   onRegisterCommitDraft: (fn: (() => Promise<void>) | null) => void;
   onZoomWheel: (nextZoom: number) => void;
   onOpenExternalUrl: (url: string) => void;
   onEdit: (op: EditOperation) => Promise<{ focusTargetId?: string; focusOffset?: number } | void>;
-}
-
-const PT_TO_PX = 96 / 72;
-
-function buildFontStack(fmt: RunFormat): string {
-  const parts: string[] = [];
-  if (fmt.fontFamily) parts.push(`"${fmt.fontFamily}"`);
-  if (fmt.eastAsiaFont && fmt.eastAsiaFont !== fmt.fontFamily) {
-    parts.push(`"${fmt.eastAsiaFont}"`);
-  }
-  const lower = `${fmt.fontFamily ?? ''} ${fmt.eastAsiaFont ?? ''}`.toLowerCase();
-  if (lower.includes('宋体') || lower.includes('simsun') || lower.includes('仿宋') || lower.includes('fangsong')) {
-    parts.push('"Songti SC"', '"STSong"', 'serif');
-  } else if (lower.includes('楷体') || lower.includes('kaiti')) {
-    parts.push('"Kaiti SC"', '"STKaiti"', 'serif');
-  } else if (lower.includes('times') || lower.includes('cambria') || lower.includes('georgia')) {
-    parts.push('"Times New Roman"', '"Songti SC"', 'serif');
-  } else if (lower.includes('consolas') || lower.includes('courier')) {
-    parts.push('"SF Mono"', 'Menlo', 'monospace');
-  } else {
-    parts.push('-apple-system', '"PingFang SC"', '"Hiragino Sans GB"', '"Helvetica Neue"', 'sans-serif');
-  }
-  return parts.join(', ');
-}
-
-function runFormatToCss(fmt: RunFormat): React.CSSProperties {
-  const deco: string[] = [];
-  if (fmt.underline) deco.push('underline');
-  if (fmt.strike) deco.push('line-through');
-
-  return {
-    fontFamily: buildFontStack(fmt),
-    fontSize: fmt.fontSizePt ? `${Math.round(fmt.fontSizePt * PT_TO_PX * 10) / 10}px` : undefined,
-    fontWeight: fmt.bold ? 700 : undefined,
-    fontStyle: fmt.italic ? 'italic' : undefined,
-    textDecoration: deco.length > 0 ? deco.join(' ') : undefined,
-    color: fmt.color,
-    backgroundColor: fmt.highlight,
-    verticalAlign: fmt.superscript ? 'super' : fmt.subscript ? 'sub' : undefined,
-  };
-}
-
-function paragraphStyleToCss(p: ParagraphBlock): React.CSSProperties {
-  const baseFmt = runFormatToCss(p.defaultFormat);
-  return {
-    ...baseFmt,
-    textAlign: p.align ?? 'left',
-    textIndent: p.indentFirstLinePt ? `${p.indentFirstLinePt * PT_TO_PX}px` : undefined,
-    paddingLeft: p.indentLeftPt ? `${p.indentLeftPt * PT_TO_PX}px` : undefined,
-    marginTop: p.spaceBeforePt ? `${p.spaceBeforePt * PT_TO_PX}px` : undefined,
-    marginBottom: p.spaceAfterPt !== undefined ? `${p.spaceAfterPt * PT_TO_PX}px` : '8px',
-    lineHeight: p.lineHeight ?? 1.5,
-    orphans: p.widowControl === false ? 1 : undefined,
-    widows: p.widowControl === false ? 1 : undefined,
-  };
 }
 
 function highlightQueryMatches(text: string, query: string, caseSensitive: boolean): React.ReactNode {
@@ -139,7 +104,11 @@ interface EditableParagraphProps {
   onDeactivate: (fromId?: string) => void;
   onMoveFocus: (dir: 'prev' | 'next', fromId: string) => void;
   onTableTab: (tableId: string, rowIndex: number, colIndex: number, shift: boolean) => void;
-  onSelectionRangeChange: (range: { start: number; end: number } | undefined) => void;
+  onSelectionRangeChange: (
+    targetId: string,
+    range: { start: number; end: number } | undefined,
+    caretOffset?: number,
+  ) => void;
   historyVersion: number;
   onRecoveryDraft: (draft: ParagraphDraft | null) => void;
   onRegisterCommitDraft: (fn: (() => Promise<void>) | null) => void;
@@ -180,47 +149,113 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
   onOpenExternalUrl,
   onEdit,
 }) => {
-  const [draft, setDraft] = useState(p.plainText);
-  const draftRef = useRef(draft);
-  draftRef.current = draft;
+  const editorRef = useRef<HTMLParagraphElement>(null);
+  const draftRef = useRef(p.plainText);
   const lastCommittedRef = useRef(p.plainText);
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const isComposingRef = useRef(false);
+  const wasEditingRef = useRef(false);
+  const savedSelectionRef = useRef<{ start: number; end: number } | null>(null);
+  const expectedProtectedCountRef = useRef(0);
+  const clickedLocalOffsetRef = useRef<number | undefined>(undefined);
+  const initialOffsetRef = useRef(initialOffset);
+  initialOffsetRef.current = initialOffset;
+  const pendingCursorOffsetRef = useRef(pendingCursorOffset);
+  pendingCursorOffsetRef.current = pendingCursorOffset;
+  const onConsumePendingCursorRef = useRef(onConsumePendingCursor);
+  onConsumePendingCursorRef.current = onConsumePendingCursor;
+  const onSelectionRangeChangeRef = useRef(onSelectionRangeChange);
+  onSelectionRangeChangeRef.current = onSelectionRangeChange;
 
-  // Undo can commit and revert an in-progress draft in a single IPC call,
-  // leaving plainText unchanged while the textarea still contains the draft.
-  React.useLayoutEffect(() => {
-    if (isEditing) {
-      setDraft(p.plainText);
-      lastCommittedRef.current = p.plainText;
-    }
-  }, [p.plainText, isEditing, historyVersion]);
-
-  useEffect(() => {
-    if (isEditing && textareaRef.current) {
-      const ta = textareaRef.current;
-      ta.style.height = '0px';
-      ta.style.height = `${Math.max(20, ta.scrollHeight)}px`;
-      const entering = document.activeElement !== ta;
-      if (entering) ta.focus({ preventScroll: initialOffset !== undefined });
-      const offset = pendingCursorOffset ?? (entering ? initialOffset : undefined);
-      if (offset !== undefined) {
-        const clamped = Math.max(0, Math.min(ta.value.length, offset));
-        ta.setSelectionRange(clamped, clamped);
-        if (ta.scrollHeight > ta.clientHeight && clamped > 0) {
-          // A continuation edits the original paragraph. Measure the prefix with
-          // the editor's own text metrics to bring the clicked line into view.
-          const prefix = ta.cloneNode(false) as HTMLTextAreaElement;
-          prefix.value = ta.value.slice(0, clamped);
-          Object.assign(prefix.style, { position: 'absolute', visibility: 'hidden',
-            width: `${ta.clientWidth}px`, height: '0px', overflow: 'hidden' });
-          ta.after(prefix);
-          ta.scrollTop = Math.max(0, prefix.scrollHeight - ta.clientHeight / 2);
-          prefix.remove();
+  const scrollCaretIntoView = useCallback((el: HTMLElement, range: Range | null) => {
+    if (!range || el.scrollHeight <= el.clientHeight) return;
+    let caretRect = range.getClientRects()[0] ?? range.getBoundingClientRect();
+    if (caretRect.height === 0 && caretRect.width === 0) {
+      const offsets = getSelectionOffsets(el);
+      if (offsets && offsets.start > 0) {
+        const probe = setSelectionOffsets(el, offsets.start - 1, offsets.start);
+        if (probe) {
+          caretRect = probe.getBoundingClientRect();
+          setSelectionOffsets(el, offsets.start, offsets.end);
         }
-        if (pendingCursorOffset !== null) onConsumePendingCursor();
       }
     }
-  }, [isEditing, draft, pendingCursorOffset, initialOffset, onConsumePendingCursor]);
+    const elRect = el.getBoundingClientRect();
+    if (caretRect.height > 0 && (caretRect.top < elRect.top || caretRect.bottom > elRect.bottom)) {
+      el.scrollTop = Math.max(0, el.scrollTop + (caretRect.top - elRect.top) - el.clientHeight / 2);
+    }
+  }, []);
+
+  // Project the paragraph's full styled runs, inline images, OMML math, and
+  // tracked changes imperatively into the contentEditable host whenever the
+  // model updates or edit mode starts (never fighting React reconciliation).
+  React.useLayoutEffect(() => {
+    const el = editorRef.current;
+    if (!isEditing || !el) {
+      wasEditingRef.current = false;
+      return;
+    }
+    if (isComposingRef.current) return;
+
+    const entering = !wasEditingRef.current;
+    wasEditingRef.current = true;
+
+    const hadFocus = document.activeElement === el;
+    const liveSel = entering ? null : getSelectionOffsets(el);
+    const pendingOff = pendingCursorOffsetRef.current;
+    const entryOffset = pendingOff ?? initialOffsetRef.current ?? clickedLocalOffsetRef.current;
+    clickedLocalOffsetRef.current = undefined;
+
+    const desiredSel =
+      pendingOff !== null
+        ? { start: pendingOff, end: pendingOff }
+        : entering && entryOffset !== undefined
+          ? { start: entryOffset, end: entryOffset }
+          : liveSel ?? savedSelectionRef.current ?? { start: p.plainText.length, end: p.plainText.length };
+
+    expectedProtectedCountRef.current = renderRichParagraphInto(el, p, media);
+    draftRef.current = p.plainText;
+    lastCommittedRef.current = p.plainText;
+
+    const activeEl = document.activeElement as HTMLElement | null;
+    const focusInFormatBarInput = Boolean(
+      activeEl?.closest('[data-format-bar="true"]') &&
+        (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA'),
+    );
+
+    if ((entering || hadFocus || !focusInFormatBarInput) && document.activeElement !== el) {
+      el.focus({ preventScroll: entryOffset !== undefined });
+    }
+
+    const range = setSelectionOffsets(el, desiredSel.start, desiredSel.end);
+    const restored = getSelectionOffsets(el) ?? {
+      start: Math.max(0, Math.min(p.plainText.length, desiredSel.start)),
+      end: Math.max(0, Math.min(p.plainText.length, desiredSel.end)),
+    };
+    savedSelectionRef.current = restored;
+    onSelectionRangeChangeRef.current(
+      p.id,
+      restored.start !== restored.end ? restored : undefined,
+      restored.start,
+    );
+
+    if (entering || pendingOff !== null) {
+      scrollCaretIntoView(el, range);
+    }
+    if (pendingOff !== null) onConsumePendingCursorRef.current();
+  }, [isEditing, p, media, historyVersion, scrollCaretIntoView]);
+
+  // Apply a pending cursor jump even if the target paragraph was already editing.
+  React.useLayoutEffect(() => {
+    const el = editorRef.current;
+    if (!isEditing || !el || pendingCursorOffset === null || isComposingRef.current) return;
+    if (document.activeElement !== el) el.focus({ preventScroll: true });
+    const range = setSelectionOffsets(el, pendingCursorOffset, pendingCursorOffset);
+    const restored = getSelectionOffsets(el) ?? { start: pendingCursorOffset, end: pendingCursorOffset };
+    savedSelectionRef.current = restored;
+    onSelectionRangeChangeRef.current(p.id, undefined, restored.start);
+    scrollCaretIntoView(el, range);
+    onConsumePendingCursorRef.current();
+  }, [isEditing, pendingCursorOffset, scrollCaretIntoView]);
 
   const commitTextOnly = useCallback(async () => {
     const latest = draftRef.current;
@@ -247,23 +282,56 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
     return () => onRegisterCommitDraft(null);
   }, [commitTextOnly, isEditing, onRegisterCommitDraft]);
 
+  useEffect(() => {
+    if (!isEditing) return;
+    const handleSelectionChange = () => {
+      const el = editorRef.current;
+      if (!el || isComposingRef.current) return;
+      const offsets = getSelectionOffsets(el);
+      if (!offsets) return;
+      savedSelectionRef.current = offsets;
+      onSelectionRangeChange(
+        p.id,
+        offsets.start !== offsets.end ? offsets : undefined,
+        offsets.start,
+      );
+    };
+    document.addEventListener('selectionchange', handleSelectionChange);
+    return () => document.removeEventListener('selectionchange', handleSelectionChange);
+  }, [isEditing, onSelectionRangeChange, p.id]);
+
+  const syncDraftFromDom = useCallback(() => {
+    const el = editorRef.current;
+    if (!el) return;
+    ensureTrailingSentinel(el);
+    const newText = extractPlainText(el);
+    draftRef.current = newText;
+    onRecoveryDraft(
+      newText === p.plainText
+        ? null
+        : { type: 'editParagraphText', targetId: p.id, newText, trackChanges, author },
+    );
+    const offsets = getSelectionOffsets(el);
+    if (offsets) {
+      savedSelectionRef.current = offsets;
+      onSelectionRangeChange(
+        p.id,
+        offsets.start !== offsets.end ? offsets : undefined,
+        offsets.start,
+      );
+    }
+    const currentProtected = el.querySelectorAll('[data-rich-noneditable="true"]').length;
+    if (currentProtected < expectedProtectedCountRef.current) {
+      void commitTextOnly();
+    }
+  }, [author, commitTextOnly, onRecoveryDraft, onSelectionRangeChange, p.id, p.plainText, trackChanges]);
+
   const commitAndExit = async () => {
     await commitTextOnly();
     onDeactivate(p.id);
   };
 
-  const syncSelection = () => {
-    const ta = textareaRef.current;
-    if (!ta) return;
-    if (ta.selectionStart !== ta.selectionEnd) {
-      onSelectionRangeChange({ start: ta.selectionStart, end: ta.selectionEnd });
-    } else {
-      onSelectionRangeChange(undefined);
-    }
-  };
-
   const pStyle = paragraphStyleToCss(p);
-  const nonTextVisualSegments = p.segments.filter((s) => s.kind === 'image' || (s.kind === 'protected' && s.category === 'equation'));
   const hasComment = Boolean(p.commentIds && p.commentIds.length > 0);
 
   const renderImageSegment = (
@@ -365,6 +433,21 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
         e.stopPropagation();
         onSelectImage(null);
         if (!isEditing) {
+          const node = e.currentTarget.querySelector('.doc-paragraph');
+          const range = node?.ownerDocument.caretRangeFromPoint(e.clientX, e.clientY);
+          if (node && range && node.contains(range.startContainer)) {
+            range.setStart(node, 0);
+            const prefix = range.cloneContents();
+            prefix
+              .querySelectorAll(
+                '.list-marker, .empty-placeholder, del, .protected-chip, .omml-locked-box, .footnote-ref-chip, .doc-image-box, .page-break-line',
+              )
+              .forEach((el) => el.remove());
+            prefix.querySelectorAll('br').forEach((br) => br.replaceWith('\n'));
+            clickedLocalOffsetRef.current = (prefix.textContent ?? '').replaceAll('\u2003\u2003', '\t').length;
+          } else {
+            clickedLocalOffsetRef.current = undefined;
+          }
           onActivate({
             paragraph: p,
             inTableCell,
@@ -385,31 +468,74 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
 
       {isEditing ? (
         <>
-          <textarea
-            ref={textareaRef}
-            rows={1}
-            className="inline-textarea"
+          <p
+            ref={editorRef}
+            className="doc-paragraph rich-editor"
+            contentEditable
+            suppressContentEditableWarning
+            spellCheck={false}
+            data-placeholder="（空段落，点击输入）"
             style={{
               ...pStyle,
               maxHeight: editorHeight,
               overflowY: editorHeight ? 'auto' : undefined,
-              marginTop: 0,
-              marginBottom: 0,
-              textIndent: 0,
-              paddingLeft: 0,
             }}
-            value={draft}
-            onChange={(e) => {
-              const newText = e.currentTarget.value;
-              draftRef.current = newText;
-              setDraft(newText);
-              onRecoveryDraft(newText === p.plainText ? null : {
-                type: 'editParagraphText', targetId: p.id, newText, trackChanges, author,
-              });
+            onClick={(e) => {
+              const target = e.target as HTMLElement | null;
+              const imgBox = target?.closest('[data-image-rel-id]') as HTMLElement | null;
+              if (imgBox) {
+                e.stopPropagation();
+                const relId = imgBox.getAttribute('data-image-rel-id');
+                if (relId) {
+                  void commitTextOnly().then(() => {
+                    onDeactivate(p.id);
+                    onSelectImage(`${p.id}::${relId}`);
+                  });
+                }
+                return;
+              }
+              const linkEl = target?.closest('[data-hyperlink]') as HTMLElement | null;
+              if (linkEl && (e.metaKey || e.ctrlKey)) {
+                e.stopPropagation();
+                const href = linkEl.getAttribute('data-hyperlink');
+                if (href) onOpenExternalUrl(href);
+              }
             }}
-            onSelect={syncSelection}
-            onKeyUp={syncSelection}
-            onMouseUp={syncSelection}
+            onCompositionStart={() => {
+              isComposingRef.current = true;
+            }}
+            onCompositionEnd={() => {
+              isComposingRef.current = false;
+              syncDraftFromDom();
+            }}
+            onBeforeInput={(e) => {
+              const inputType = (e.nativeEvent as InputEvent).inputType;
+              if (inputType === 'historyUndo' || inputType === 'historyRedo') {
+                e.preventDefault();
+                return;
+              }
+              if (inputType === 'formatBold' || inputType === 'formatItalic' || inputType === 'formatUnderline') {
+                e.preventDefault();
+                return;
+              }
+              if (inputType === 'insertParagraph' && !isComposingRef.current) {
+                e.preventDefault();
+              }
+            }}
+            onInput={() => {
+              if (!isComposingRef.current) {
+                syncDraftFromDom();
+              }
+            }}
+            onPaste={(e) => {
+              e.preventDefault();
+              const el = editorRef.current;
+              if (!el) return;
+              const plain = e.clipboardData.getData('text/plain');
+              if (insertPlainTextAtSelection(el, plain)) {
+                syncDraftFromDom();
+              }
+            }}
             onBlur={(e) => {
               const nextEl = e.relatedTarget as HTMLElement | null;
               if (nextEl?.closest('[data-format-bar="true"]')) {
@@ -419,13 +545,15 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
               void commitAndExit();
             }}
             onKeyDown={(e) => {
-              const ta = textareaRef.current;
+              const el = editorRef.current;
+              const composing = isComposingRef.current || e.nativeEvent.isComposing || e.keyCode === 229;
+              if (composing) return;
+
               if (e.key === 'Escape') {
                 e.preventDefault();
                 draftRef.current = p.plainText;
                 lastCommittedRef.current = p.plainText;
                 onRecoveryDraft(null);
-                setDraft(p.plainText);
                 onDeactivate(p.id);
                 return;
               }
@@ -434,62 +562,90 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
                 void commitAndExit();
                 return;
               }
-              // True Word Enter = split paragraph (Shift+Enter inserts line break)
-              if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && !isHeaderFooter) {
+              // Shift+Enter (or Enter inside header/footer) inserts an inline Word line break (<w:br/>)
+              if (e.key === 'Enter' && (e.shiftKey || isHeaderFooter)) {
                 e.preventDefault();
-                const offset = ta ? ta.selectionStart : draftRef.current.length;
+                if (el && insertLineBreakAtSelection(el)) {
+                  syncDraftFromDom();
+                }
+                return;
+              }
+              // True Word Enter = split paragraph preserving all inline run styles
+              if (e.key === 'Enter' && !e.shiftKey && !isHeaderFooter) {
+                e.preventDefault();
+                const sel = el ? getSelectionOffsets(el) : null;
+                const start = sel ? sel.start : draftRef.current.length;
+                const end = sel ? sel.end : start;
+                if (end > start) {
+                  draftRef.current = draftRef.current.slice(0, start) + draftRef.current.slice(end);
+                }
                 void commitTextOnly().then(() =>
-                  onEdit({ type: 'splitParagraph', targetId: p.id, offset }),
+                  onEdit({ type: 'splitParagraph', targetId: p.id, offset: start }),
                 );
                 return;
               }
-              // Backspace at very start of paragraph = merge into previous paragraph!
-              if (
-                e.key === 'Backspace' &&
-                !isHeaderFooter &&
-                ta &&
-                ta.selectionStart === 0 &&
-                ta.selectionEnd === 0
-              ) {
-                e.preventDefault();
-                void commitTextOnly().then(() =>
-                  onEdit({ type: 'mergeParagraphWithPrevious', targetId: p.id }),
-                );
-                return;
+              // Backspace at very start of paragraph = safe merge with previous adjacent paragraph
+              if (e.key === 'Backspace' && el) {
+                const sel = getSelectionOffsets(el);
+                if (!isHeaderFooter && sel && sel.start === 0 && sel.end === 0) {
+                  e.preventDefault();
+                  void commitTextOnly().then(() =>
+                    onEdit({ type: 'mergeParagraphWithPrevious', targetId: p.id }),
+                  );
+                  return;
+                }
+                if (stepOverAdjacentProtected(el, 'backward')) {
+                  e.preventDefault();
+                  return;
+                }
               }
-              // Tab / Shift+Tab inside table cell = navigate cells (auto-clones row on last cell!)
-              if (e.key === 'Tab' && inTableCell && tableId !== undefined && rowIndex !== undefined && colIndex !== undefined) {
-                e.preventDefault();
-                void commitTextOnly().then(() => onTableTab(tableId, rowIndex, colIndex, e.shiftKey));
-                return;
+              if (e.key === 'Delete' && el) {
+                if (stepOverAdjacentProtected(el, 'forward')) {
+                  e.preventDefault();
+                  return;
+                }
               }
-              // ArrowUp at offset 0 -> move to previous paragraph
-              if (e.key === 'ArrowUp' && !e.shiftKey && ta && ta.selectionStart === 0) {
+              // Tab / Shift+Tab inside table cell = navigate cells (auto-clones row on last cell)
+              if (e.key === 'Tab') {
+                if (inTableCell && tableId !== undefined && rowIndex !== undefined && colIndex !== undefined) {
+                  e.preventDefault();
+                  void commitTextOnly().then(() => onTableTab(tableId, rowIndex, colIndex, e.shiftKey));
+                  return;
+                }
+                if (!e.shiftKey && el) {
+                  e.preventDefault();
+                  if (insertTabAtSelection(el)) {
+                    syncDraftFromDom();
+                  }
+                  return;
+                }
+              }
+              // ArrowUp on first visual line -> move to previous paragraph
+              if (e.key === 'ArrowUp' && !e.shiftKey && !e.metaKey && !e.ctrlKey && el && isCaretOnBoundaryLine(el, 'first')) {
                 e.preventDefault();
                 void commitTextOnly().then(() => onMoveFocus('prev', p.id));
                 return;
               }
-              // ArrowDown at end -> move to next paragraph
-              if (e.key === 'ArrowDown' && !e.shiftKey && ta && ta.selectionStart === ta.value.length) {
+              // ArrowDown on last visual line -> move to next paragraph
+              if (e.key === 'ArrowDown' && !e.shiftKey && !e.metaKey && !e.ctrlKey && el && isCaretOnBoundaryLine(el, 'last')) {
                 e.preventDefault();
                 void commitTextOnly().then(() => onMoveFocus('next', p.id));
                 return;
               }
-              // Cmd+B / Cmd+I / Cmd+U inline formatting
+              // Cmd+B / Cmd+I / Cmd+U inline WYSIWYG formatting reflecting exact selection style
               if ((e.metaKey || e.ctrlKey) && ['b', 'i', 'u'].includes(e.key.toLowerCase())) {
                 e.preventDefault();
-                const range =
-                  ta && ta.selectionStart !== ta.selectionEnd
-                    ? { start: ta.selectionStart, end: ta.selectionEnd }
-                    : undefined;
+                const sel = el ? getSelectionOffsets(el) : savedSelectionRef.current;
+                const range = sel && sel.start !== sel.end ? sel : undefined;
                 const key = e.key.toLowerCase();
-                const firstFmt = p.segments.find((s) => s.kind === 'text')?.format ?? p.defaultFormat;
+                const activeFmt = getFormatAtSelection(p, range, sel?.start);
                 const format =
                   key === 'b'
-                    ? { bold: !firstFmt.bold }
+                    ? { bold: !activeFmt.bold }
                     : key === 'i'
-                      ? { italic: !firstFmt.italic }
-                      : { underline: !firstFmt.underline };
+                      ? { italic: !activeFmt.italic }
+                      : { underline: !activeFmt.underline };
+                if (sel) savedSelectionRef.current = sel;
                 void commitTextOnly().then(() =>
                   onEdit({ type: 'formatParagraph', targetId: p.id, format, range }),
                 );
@@ -497,28 +653,10 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
             }}
           />
 
-          {/* Keep images & OMML math visibly rendered right below the cursor while editing */}
-          {nonTextVisualSegments.length > 0 && (
-            <div className="editing-preserved-strip">
-              {nonTextVisualSegments.map((seg, idx) =>
-                seg.kind === 'image' ? (
-                  renderImageSegment(seg, idx)
-                ) : seg.kind === 'protected' && seg.mathHtml ? (
-                  <span
-                    key={idx}
-                    className="omml-locked-box"
-                    title="受保护微软 OMML 数学公式（原 XML 锁定不变）"
-                    dangerouslySetInnerHTML={{ __html: seg.mathHtml }}
-                  />
-                ) : null,
-              )}
-            </div>
-          )}
-
           {p.hasProtectedNodes && (
             <div className="inline-protected-hint">
               <Lock size={11} />
-              <span>受保护微软节点已锁定，修改文字绝不破坏原公式/图片/域代码</span>
+              <span>受保护微软节点已行内锁定，所见即所得修改绝不破坏原公式/图片/域代码</span>
             </div>
           )}
         </>
@@ -648,6 +786,7 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
   pendingCursor,
   onConsumePendingCursor,
   onActiveChange,
+  onSelectionChange,
   historyVersion,
   onRecoveryDraft,
   onRegisterCommitDraft,
@@ -660,7 +799,8 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
   const [activeHfPage, setActiveHfPage] = useState(0);
   const [selectedImageKey, setSelectedImageKey] = useState<string | null>(null);
   const viewportRef = useRef<HTMLElement>(null);
-  const activeCtxRef = useRef<ActiveSelectionContext | null>(null);
+  const activeTargetIdRef = useRef<string | null>(activeTargetId);
+  activeTargetIdRef.current = activeTargetId;
   const localCommitRef = useRef<(() => Promise<void>) | null>(null);
   const zoomRef = useRef(zoom);
   zoomRef.current = zoom;
@@ -721,14 +861,14 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
   const handleActivate = useCallback(
     (ctx: ActiveSelectionContext) => {
       if (
-        activeCtxRef.current &&
-        activeCtxRef.current.paragraph.id !== ctx.paragraph.id &&
+        activeTargetIdRef.current &&
+        activeTargetIdRef.current !== ctx.paragraph.id &&
         localCommitRef.current
       ) {
         void localCommitRef.current();
       }
       if (ctx.inTableCell || ctx.isHeaderFooter) setClicked(null);
-      activeCtxRef.current = ctx;
+      activeTargetIdRef.current = ctx.paragraph.id;
       onActiveChange(ctx);
     },
     [onActiveChange],
@@ -736,10 +876,10 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
 
   const handleDeactivate = useCallback(
     (fromId?: string) => {
-      if (fromId && activeCtxRef.current && activeCtxRef.current.paragraph.id !== fromId) {
+      if (fromId && activeTargetIdRef.current && activeTargetIdRef.current !== fromId) {
         return;
       }
-      activeCtxRef.current = null;
+      activeTargetIdRef.current = null;
       setClicked(null);
       setSelectedImageKey(null);
       onActiveChange(null);
@@ -802,13 +942,10 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
   );
 
   const handleSelectionRangeChange = useCallback(
-    (range: { start: number; end: number } | undefined) => {
-      if (!activeCtxRef.current) return;
-      const updated = { ...activeCtxRef.current, selectionRange: range };
-      activeCtxRef.current = updated;
-      onActiveChange(updated);
+    (targetId: string, range: { start: number; end: number } | undefined, caretOffset?: number) => {
+      onSelectionChange(targetId, range, caretOffset);
     },
-    [onActiveChange],
+    [onSelectionChange],
   );
 
   const visibleHeaders = expandHeaders ? document.headers : document.headers.slice(0, 1);
@@ -1023,7 +1160,7 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
         if (node && range && node.contains(range.startContainer)) {
           range.setStart(node, 0);
           const prefix = range.cloneContents();
-          prefix.querySelectorAll('.list-marker, .empty-placeholder, del, .protected-chip, .omml-locked-box, .footnote-ref-chip, .doc-image-box')
+          prefix.querySelectorAll('.list-marker, .empty-placeholder, del, .protected-chip, .omml-locked-box, .footnote-ref-chip, .doc-image-box, .page-break-line')
             .forEach(el => el.remove());
           prefix.querySelectorAll('br').forEach(br => br.replaceWith('\n'));
           offset += (prefix.textContent ?? '').replaceAll('\u2003\u2003', '\t').length;
@@ -1087,9 +1224,21 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
                     isHeaderFooter: true,
                     omitId: pageIdx !== 0,
                     isEditing: activeTargetId === p.id && clampedHfPage === pageIdx,
-                    onActivate: (ctx) => {
+                    initialOffset: clicked?.id === p.id ? clicked.offset : undefined,
+                    onActivate: (ctx, e) => {
+                      const node = e.currentTarget.querySelector('.doc-paragraph');
+                      const range = node?.ownerDocument.caretRangeFromPoint(e.clientX, e.clientY);
+                      let offset = p.plainText.length;
+                      if (node && range && node.contains(range.startContainer)) {
+                        range.setStart(node, 0);
+                        const prefix = range.cloneContents();
+                        prefix.querySelectorAll('.list-marker, .empty-placeholder, del, .protected-chip, .omml-locked-box, .footnote-ref-chip, .doc-image-box, .page-break-line').forEach(el => el.remove());
+                        prefix.querySelectorAll('br').forEach(br => br.replaceWith('\n'));
+                        offset = (prefix.textContent ?? '').replaceAll('\u2003\u2003', '\t').length;
+                      }
                       setActiveHfPage(pageIdx);
                       handleActivate(ctx);
+                      setClicked({ id: p.id, offset });
                     },
                   })),
                 )}
@@ -1128,9 +1277,21 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
                     isHeaderFooter: true,
                     omitId: pageIdx !== blockPages.length - 1,
                     isEditing: activeTargetId === p.id && clampedHfPage === pageIdx,
-                    onActivate: (ctx) => {
+                    initialOffset: clicked?.id === p.id ? clicked.offset : undefined,
+                    onActivate: (ctx, e) => {
+                      const node = e.currentTarget.querySelector('.doc-paragraph');
+                      const range = node?.ownerDocument.caretRangeFromPoint(e.clientX, e.clientY);
+                      let offset = p.plainText.length;
+                      if (node && range && node.contains(range.startContainer)) {
+                        range.setStart(node, 0);
+                        const prefix = range.cloneContents();
+                        prefix.querySelectorAll('.list-marker, .empty-placeholder, del, .protected-chip, .omml-locked-box, .footnote-ref-chip, .doc-image-box, .page-break-line').forEach(el => el.remove());
+                        prefix.querySelectorAll('br').forEach(br => br.replaceWith('\n'));
+                        offset = (prefix.textContent ?? '').replaceAll('\u2003\u2003', '\t').length;
+                      }
                       setActiveHfPage(pageIdx);
                       handleActivate(ctx);
+                      setClicked({ id: p.id, offset });
                     },
                   })),
                 )}

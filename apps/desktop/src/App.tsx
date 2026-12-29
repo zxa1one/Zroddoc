@@ -135,8 +135,25 @@ export default function App() {
     if (!activeSelection || !session) return null;
     const fresh = findParagraphContextById(session.document, activeSelection.paragraph.id);
     if (!fresh) return null;
-    return { ...fresh, selectionRange: activeSelection.selectionRange };
+    return {
+      ...fresh,
+      selectionRange: activeSelection.selectionRange,
+      caretOffset: activeSelection.caretOffset,
+    };
   }, [activeSelection, session]);
+
+  const handleSelectionChange = useCallback(
+    (targetId: string, range: { start: number; end: number } | undefined, caretOffset?: number) => {
+      setActiveSelection((prev) => {
+        if (!prev || prev.paragraph.id !== targetId) return prev;
+        const sameRange =
+          prev.selectionRange?.start === range?.start && prev.selectionRange?.end === range?.end;
+        if (sameRange && prev.caretOffset === caretOffset) return prev;
+        return { ...prev, selectionRange: range, caretOffset };
+      });
+    },
+    [],
+  );
 
   const handleOpenDialog = useCallback(async () => {
     try {
@@ -604,6 +621,7 @@ export default function App() {
               pendingCursor={pendingCursor}
               onConsumePendingCursor={() => setPendingCursor(null)}
               onActiveChange={setActiveSelection}
+              onSelectionChange={handleSelectionChange}
               onRecoveryDraft={(draft) => window.intactApi.setRecoveryDraft?.(session.tabId, draft)}
               onRegisterCommitDraft={registerCommitDraft}
               onZoomWheel={setZoom}

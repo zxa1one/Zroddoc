@@ -1114,6 +1114,7 @@ body,
   border-radius: 4px;
   transition: box-shadow 120ms ease;
   cursor: pointer;
+  text-indent: 0;
 }
 
 .doc-image-box.selected {
@@ -1175,6 +1176,7 @@ body,
   font-size: 10.5px;
   cursor: help;
   padding: 0 2px;
+  text-indent: 0;
 }
 
 /* ---------- Rich OMML Math Typography ---------- */
@@ -1192,6 +1194,7 @@ body,
   line-height: 1.25;
   vertical-align: middle;
   user-select: none;
+  text-indent: 0;
 }
 
 .omml-expr {
@@ -1431,6 +1434,7 @@ body,
   min-width: 1.5em;
   color: var(--text-secondary);
   user-select: none;
+  text-indent: 0;
 }
 
 .seg-ins {
@@ -1466,6 +1470,7 @@ body,
   font-weight: 500;
   vertical-align: baseline;
   user-select: none;
+  text-indent: 0;
 }
 
 .doc-inline-image {
@@ -1494,22 +1499,30 @@ body,
   border-top: 1px dashed #cbd5e1;
 }
 
-/* Inline Textarea (clean border-glow only; all formatting tools live in top FormatBar) */
-.inline-textarea {
-  width: 100%;
-  display: block;
-  border: none;
+/* WYSIWYG Rich-Text Paragraph Editor (zero layout shift vs read view) */
+.doc-paragraph.rich-editor {
   outline: none;
-  resize: none;
-  background: transparent;
-  padding: 0;
-  margin: 0;
-  font: inherit;
-  color: inherit;
-  line-height: inherit;
-  letter-spacing: inherit;
-  text-align: inherit;
-  overflow: hidden;
+  caret-color: var(--accent);
+  position: relative;
+}
+
+.doc-paragraph.rich-editor.is-empty::before {
+  content: attr(data-placeholder);
+  position: absolute;
+  opacity: 0.24;
+  font-size: 12px;
+  pointer-events: none;
+  user-select: none;
+}
+
+.rich-hyperlink {
+  color: #2563eb;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.rich-tab {
+  user-select: all;
 }
 
 .inline-protected-hint {
