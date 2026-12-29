@@ -1,5 +1,6 @@
 import React from 'react';
 import {
+  BookOpen,
   FileEdit,
   FolderOpen,
   PanelLeft,
@@ -7,6 +8,7 @@ import {
   Redo2,
   Save,
   SaveAll,
+  ScrollText,
   Search,
   Undo2,
   ZoomIn,
@@ -20,6 +22,7 @@ interface ToolbarProps {
   canUndo: boolean;
   canRedo: boolean;
   trackChanges: boolean;
+  pageView: boolean;
   zoom: number;
   showLeft: boolean;
   showRight: boolean;
@@ -30,6 +33,7 @@ interface ToolbarProps {
   onUndo: () => void;
   onRedo: () => void;
   onToggleTrackChanges: () => void;
+  onTogglePageView: () => void;
   onZoomIn: () => void;
   onZoomOut: () => void;
   onZoomReset: () => void;
@@ -45,6 +49,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   canUndo,
   canRedo,
   trackChanges,
+  pageView,
   zoom,
   showLeft,
   showRight,
@@ -55,6 +60,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   onUndo,
   onRedo,
   onToggleTrackChanges,
+  onTogglePageView,
   onZoomIn,
   onZoomOut,
   onZoomReset,
@@ -107,7 +113,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
           <div className="doc-title-pill" title={fileName}>
             {isDirty && <span className="dirty-dot" title="有未保存的无损修改" />}
             <span>{fileName}</span>
-            {isSample && <span className="badge-sample">示例</span>}
+            {isSample && <span className="badge-sample">模板/示例</span>}
           </div>
         ) : (
           <div className="doc-title-pill">IntactOffice</div>
@@ -118,6 +124,14 @@ export const Toolbar: React.FC<ToolbarProps> = ({
         {hasDoc && (
           <>
             <button
+              className={`icon-btn ${pageView ? 'active' : ''}`}
+              onClick={onTogglePageView}
+              title={pageView ? '当前：A4 分页纸张视图（点击切为连续卷轴）' : '当前：连续卷轴视图（点击切为 A4 分页纸张）'}
+            >
+              {pageView ? <BookOpen size={14} /> : <ScrollText size={14} />}
+              <span>{pageView ? '分页' : '连续'}</span>
+            </button>
+            <button
               className={`icon-btn ${showFind ? 'active' : ''}`}
               onClick={onToggleFind}
               title="查找与替换 (⌘F)"
@@ -127,7 +141,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             <button className="icon-btn" onClick={onZoomOut} title="缩小 (⌘-)">
               <ZoomOut size={14} />
             </button>
-            <button className="icon-btn zoom-label" onClick={onZoomReset} title="重置缩放 (⌘0)">
+            <button className="icon-btn zoom-label" onClick={onZoomReset} title="重置缩放 (⌘0) · 也支持触控板双指捏合缩放">
               {Math.round(zoom * 100)}%
             </button>
             <button className="icon-btn" onClick={onZoomIn} title="放大 (⌘+)">
@@ -150,7 +164,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             <button
               className={`icon-btn ${showRight ? 'active' : ''}`}
               onClick={onToggleRight}
-              title="切换 Diff 与兼容体检面板 (⌘⇧\)"
+              title="切换右侧体检 / 批注 / Diff 面板 (⌘⇧\)"
             >
               <PanelRight size={15} />
             </button>

@@ -1,6 +1,7 @@
 import type {
   CompatibilityReport,
   DocBlock,
+  DocxComment,
   DocxDocumentModel,
   FontAuditItem,
   HeaderFooterPart,
@@ -11,9 +12,11 @@ import type {
   ProtectedFeatureItem,
   RunFormat,
   TableBlock,
+  TableBorderSpec,
   TableCellModel,
   TableRowModel,
 } from '../types.js';
+import { renderOmmlToHtml } from './omml.js';
 import {
   collectDescendants,
   findChild,
@@ -104,6 +107,8 @@ interface ParseContext {
   listCounters: Map<string, number>;
   usedFonts: Set<string>;
   media: Record<string, MediaAsset>;
+  footnotes: Record<string, string>;
+  commentTargets: Map<string, string>;
   protectedCounts: {
     equations: number;
     fields: number;
@@ -223,12 +228,19 @@ function parseRunElement(
       hasProtected = true;
       ctx.protectedCounts.footnotes++;
       const noteId = getAttr(child, 'id') ?? '';
-      segments.push({ kind: 'protected', category: 'footnote', label: `脚注[${noteId}]` });
+      const fnText = ctx.footnotes[noteId];
+      segments.push({
+        kind: 'protected',
+        category: 'footnote',
+        label: `[${noteId}]`,
+        refId: noteId,
+        detail: fnText ? `脚注 [${noteId}]：${fnText}` : `脚注 [${noteId}]`,
+      });
     } else if (child.name === 'w:commentReference') {
       hasProtected = true;
       ctx.protectedCounts.comments++;
       const cid = getAttr(child, 'id') ?? '';
-      segments.push({ kind: 'protected', category: 'comment', label: `批注#${cid}` });
+      segments.push({ kind: 'protected', category: 'comment', label: `批注#${cid}`, refId: cid });
     } else if (child.name === 'w:fldChar') {
       if (getAttr(child, 'fldCharType') === 'begin') {
         hasProtected = true;
@@ -281,6 +293,7 @@ export function parseParagraphElement(
   let plainText = '';
   let hasProtected = false;
   const hasSectionBreak = Boolean(pPrEl && findChild(pPrEl, 'w:sectPr'));
+  const commentIds: string[] = [];
 
   const walkInline = (
     container: XmlElement,
@@ -289,8 +302,22 @@ export function parseParagraphElement(
   ) => {
     for (const child of container.children) {
       if (child.name === 'w:pPr') continue;
+      if (child.name === 'w:commentRangeStart') {
+        const cid = getAttr(child, 'id');
+        if (cid) {
+          if (!commentIds.includes(cid)) commentIds.push(cid);
+          if (!ctx.commentTargets.has(cid)) ctx.commentTargets.set(cid, id);
+        }
+        continue;
+      }
       if (child.name === 'w:r') {
         const res = parseRunElement(child, defaultFormat, rels, partPath, ctx, trackChange, hyperlink);
+        for (const s of res.segments) {
+          if (s.kind === 'protected' && s.category === 'comment' && s.refId) {
+            if (!commentIds.includes(s.refId)) commentIds.push(s.refId);
+            if (!ctx.commentTargets.has(s.refId)) ctx.commentTargets.set(s.refId, id);
+          }
+        }
         segments.push(...res.segments);
         plainText += res.plainText;
         if (res.hasProtected) hasProtected = true;
@@ -329,6 +356,7 @@ export function parseParagraphElement(
           kind: 'protected',
           category: 'equation',
           label: extractMathPreview(child),
+          mathHtml: renderOmmlToHtml(child),
         });
       } else if (child.name === 'w:sdt') {
         hasProtected = true;
@@ -367,10 +395,23 @@ export function parseParagraphElement(
     pageBreakBefore: pProps.pageBreakBefore,
     hasSectionBreak,
     hasProtectedNodes: hasProtected,
+    commentIds: commentIds.length > 0 ? commentIds : undefined,
     segments,
     plainText,
     defaultFormat,
   };
+}
+
+function parseBorderCss(borderEl: XmlElement | undefined): string | undefined {
+  if (!borderEl) return undefined;
+  const val = (getAttr(borderEl, 'val') ?? '').toLowerCase();
+  if (val === 'none' || val === 'nil') return 'none';
+  const szRaw = Number.parseFloat(getAttr(borderEl, 'sz') ?? '4');
+  // OOXML border sz is in 1/8 pt
+  const px = Number.isFinite(szRaw) ? Math.max(1, Math.round((szRaw / 8) * (96 / 72) * 10) / 10) : 1;
+  const color = normalizeHexColor(getAttr(borderEl, 'color')) ?? '#CBD5E1';
+  const style = val === 'dashed' ? 'dashed' : val === 'dotted' ? 'dotted' : val === 'double' ? 'double' : 'solid';
+  return `${px}px ${style} ${color}`;
 }
 
 function parseTableElement(
@@ -382,10 +423,26 @@ function parseTableElement(
 ): TableBlock {
   const tblPr = findChild(tblEl, 'w:tblPr');
   let tableBorderColor: string | undefined;
+  let borders: TableBorderSpec | undefined;
   if (tblPr) {
-    const borders = findChild(tblPr, 'w:tblBorders');
-    const top = borders ? findChild(borders, 'w:top') ?? findChild(borders, 'w:insideH') : undefined;
-    tableBorderColor = normalizeHexColor(top ? getAttr(top, 'color') : undefined);
+    const bordersEl = findChild(tblPr, 'w:tblBorders');
+    if (bordersEl) {
+      const top = findChild(bordersEl, 'w:top');
+      const bottom = findChild(bordersEl, 'w:bottom');
+      const left = findChild(bordersEl, 'w:left');
+      const right = findChild(bordersEl, 'w:right');
+      const insideH = findChild(bordersEl, 'w:insideH');
+      const insideV = findChild(bordersEl, 'w:insideV');
+      tableBorderColor = normalizeHexColor((top ?? insideH) ? getAttr((top ?? insideH)!, 'color') : undefined);
+      borders = {
+        top: parseBorderCss(top),
+        bottom: parseBorderCss(bottom),
+        left: parseBorderCss(left),
+        right: parseBorderCss(right),
+        insideH: parseBorderCss(insideH),
+        insideV: parseBorderCss(insideV),
+      };
+    }
   }
 
   const trEls = findChildren(tblEl, 'w:tr');
@@ -413,6 +470,16 @@ function parseTableElement(
       const shdEl = tcPr ? findChild(tcPr, 'w:shd') : undefined;
       const shadingColor = normalizeHexColor(shdEl ? getAttr(shdEl, 'fill') : undefined);
 
+      const tcBordersEl = tcPr ? findChild(tcPr, 'w:tcBorders') : undefined;
+      const cellBorders = tcBordersEl
+        ? {
+            top: parseBorderCss(findChild(tcBordersEl, 'w:top')),
+            bottom: parseBorderCss(findChild(tcBordersEl, 'w:bottom')),
+            left: parseBorderCss(findChild(tcBordersEl, 'w:left')),
+            right: parseBorderCss(findChild(tcBordersEl, 'w:right')),
+          }
+        : undefined;
+
       const tcW = tcPr ? findChild(tcPr, 'w:tcW') : undefined;
       const widthPt = tcW && getAttr(tcW, 'type') !== 'pct' ? twipsToPt(getAttr(tcW, 'w')) : undefined;
 
@@ -435,6 +502,7 @@ function parseTableElement(
         vMergedContinuation: isVMergeContinue,
         shadingColor,
         borderColor: tableBorderColor,
+        cellBorders,
         widthPt,
         verticalAlign,
         paragraphs: cellParagraphs,
@@ -480,6 +548,7 @@ function parseTableElement(
     id: tableId,
     partPath,
     borderColor: tableBorderColor,
+    borders,
     rows,
   };
 }
@@ -552,6 +621,23 @@ export function parseDocxArchive(
     getPartXml(archive, 'word/fontTable.xml', options.xmlOverrides),
   );
 
+  const footnotes: Record<string, string> = {};
+  const footnotesXml = getPartXml(archive, 'word/footnotes.xml', options.xmlOverrides);
+  if (footnotesXml) {
+    const parsedFn = parseXml(footnotesXml);
+    if (parsedFn.root) {
+      for (const fn of findChildren(parsedFn.root, 'w:footnote')) {
+        const id = getAttr(fn, 'id');
+        if (!id || id === '-1' || id === '0') continue;
+        const txt = collectDescendants(fn, (n) => n.name === 'w:t')
+          .map((t) => t.directText)
+          .join('')
+          .trim();
+        if (txt) footnotes[id] = txt;
+      }
+    }
+  }
+
   const ctx: ParseContext = {
     archive,
     binaryAdditions: options.binaryAdditions,
@@ -561,6 +647,8 @@ export function parseDocxArchive(
     listCounters: new Map(),
     usedFonts: new Set(fontTableNames),
     media: {},
+    footnotes,
+    commentTargets: new Map(),
     protectedCounts: {
       equations: 0,
       fields: 0,
@@ -739,6 +827,32 @@ export function parseDocxArchive(
         : '原文件样式、页眉页脚、公式与微软私有结构已全面锁定保护，保存后发给 Windows 微软 Word 零结构破坏。',
   };
 
+  // Parse native Word comments (word/comments.xml)
+  const comments: DocxComment[] = [];
+  const commentsXml = getPartXml(archive, 'word/comments.xml', options.xmlOverrides);
+  if (commentsXml) {
+    const parsedComments = parseXml(commentsXml);
+    if (parsedComments.root) {
+      for (const cEl of findChildren(parsedComments.root, 'w:comment')) {
+        const id = getAttr(cEl, 'id');
+        if (!id) continue;
+        const author = getAttr(cEl, 'author') ?? '未知作者';
+        const date = getAttr(cEl, 'date');
+        const text = collectDescendants(cEl, (n) => n.name === 'w:t')
+          .map((t) => t.directText)
+          .join('')
+          .trim();
+        comments.push({
+          id,
+          author,
+          date,
+          text,
+          targetParagraphId: ctx.commentTargets.get(id),
+        });
+      }
+    }
+  }
+
   return {
     fileName: options.fileName ?? 'Untitled.docx',
     pageSetup,
@@ -746,6 +860,8 @@ export function parseDocxArchive(
     footers,
     blocks,
     outline,
+    comments,
+    footnotes,
     media: ctx.media,
     compatibility,
     stats: countWordsAndChars(blocks),

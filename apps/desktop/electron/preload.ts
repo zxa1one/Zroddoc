@@ -1,6 +1,6 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
-import type { EditOperation, SaveVerificationReport } from '@intact-office/core';
-import type { SessionStatePayload } from './main.js';
+import type { DocxTemplateKind, EditOperation, SaveVerificationReport } from '@intact-office/core';
+import type { WorkspaceStatePayload } from './main.js';
 
 export interface RecentFileItem {
   path: string;
@@ -10,42 +10,55 @@ export interface RecentFileItem {
 
 export interface IntactDesktopApi {
   getRecentFiles(): Promise<RecentFileItem[]>;
-  getState(): Promise<SessionStatePayload | null>;
+  getWorkspace(): Promise<WorkspaceStatePayload>;
   getSystemInfo(): Promise<{
     username: string;
     hasOnlyOffice: boolean;
     installedFontCount: number;
     installedFonts: string[];
   }>;
-  openDialog(): Promise<SessionStatePayload | null>;
-  openPath(filePath: string): Promise<SessionStatePayload>;
-  openSample(): Promise<SessionStatePayload>;
+  openDialog(): Promise<WorkspaceStatePayload | null>;
+  openPath(filePath: string): Promise<WorkspaceStatePayload>;
+  openSample(): Promise<WorkspaceStatePayload>;
+  newFromTemplate(template: DocxTemplateKind): Promise<WorkspaceStatePayload>;
+  switchTab(tabId: string): Promise<WorkspaceStatePayload>;
+  closeTab(tabId?: string): Promise<WorkspaceStatePayload>;
   applyEdit(
     op: EditOperation,
-  ): Promise<{ changed: boolean; count?: number; state: SessionStatePayload }>;
-  undo(): Promise<SessionStatePayload | null>;
-  redo(): Promise<SessionStatePayload | null>;
-  resetAll(): Promise<SessionStatePayload | null>;
-  save(): Promise<{ state: SessionStatePayload; report: SaveVerificationReport } | null>;
-  saveAs(): Promise<{ state: SessionStatePayload; report: SaveVerificationReport } | null>;
+  ): Promise<{
+    changed: boolean;
+    count?: number;
+    focusTargetId?: string;
+    focusOffset?: number;
+    workspace: WorkspaceStatePayload;
+  }>;
+  undo(): Promise<WorkspaceStatePayload>;
+  redo(): Promise<WorkspaceStatePayload>;
+  resetAll(): Promise<WorkspaceStatePayload>;
+  save(): Promise<{ workspace: WorkspaceStatePayload; report: SaveVerificationReport } | null>;
+  saveAs(): Promise<{ workspace: WorkspaceStatePayload; report: SaveVerificationReport } | null>;
   pickAndInsertImage(
     targetId: string,
-  ): Promise<{ changed: boolean; state: SessionStatePayload } | null>;
+  ): Promise<{ changed: boolean; workspace: WorkspaceStatePayload } | null>;
   exportPdf(): Promise<{ pdfPath: string } | null>;
   revealInFinder(targetPath?: string): Promise<void>;
   openInOnlyOffice(targetPath?: string): Promise<boolean>;
+  openExternalUrl(url: string): Promise<boolean>;
   getPathForFile(file: File): string;
   onMenuCommand(cb: (cmd: string) => void): () => void;
-  onExternalOpened(cb: (state: SessionStatePayload) => void): () => void;
+  onExternalOpened(cb: (ws: WorkspaceStatePayload) => void): () => void;
 }
 
 const api: IntactDesktopApi = {
   getRecentFiles: () => ipcRenderer.invoke('doc:get-recent'),
-  getState: () => ipcRenderer.invoke('doc:get-state'),
+  getWorkspace: () => ipcRenderer.invoke('doc:get-workspace'),
   getSystemInfo: () => ipcRenderer.invoke('doc:get-system-info'),
   openDialog: () => ipcRenderer.invoke('doc:open-dialog'),
   openPath: (filePath) => ipcRenderer.invoke('doc:open-path', filePath),
   openSample: () => ipcRenderer.invoke('doc:open-sample'),
+  newFromTemplate: (template) => ipcRenderer.invoke('doc:new-template', template),
+  switchTab: (tabId) => ipcRenderer.invoke('doc:switch-tab', tabId),
+  closeTab: (tabId) => ipcRenderer.invoke('doc:close-tab', tabId),
   applyEdit: (op) => ipcRenderer.invoke('doc:apply-edit', op),
   undo: () => ipcRenderer.invoke('doc:undo'),
   redo: () => ipcRenderer.invoke('doc:redo'),
@@ -56,6 +69,7 @@ const api: IntactDesktopApi = {
   exportPdf: () => ipcRenderer.invoke('doc:export-pdf'),
   revealInFinder: (targetPath) => ipcRenderer.invoke('doc:reveal-in-finder', targetPath),
   openInOnlyOffice: (targetPath) => ipcRenderer.invoke('doc:open-in-onlyoffice', targetPath),
+  openExternalUrl: (url) => ipcRenderer.invoke('doc:open-external-url', url),
   getPathForFile: (file) => webUtils.getPathForFile(file),
   onMenuCommand: (cb) => {
     const listener = (_evt: Electron.IpcRendererEvent, cmd: string) => cb(cmd);
@@ -63,7 +77,7 @@ const api: IntactDesktopApi = {
     return () => ipcRenderer.removeListener('menu:command', listener);
   },
   onExternalOpened: (cb) => {
-    const listener = (_evt: Electron.IpcRendererEvent, state: SessionStatePayload) => cb(state);
+    const listener = (_evt: Electron.IpcRendererEvent, ws: WorkspaceStatePayload) => cb(ws);
     ipcRenderer.on('doc:external-opened', listener);
     return () => ipcRenderer.removeListener('doc:external-opened', listener);
   },

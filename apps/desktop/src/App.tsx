@@ -1,12 +1,18 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { DocxDocumentModel, EditOperation, ParagraphBlock } from '@intact-office/core';
-import type { SessionStatePayload } from '../electron/main.js';
+import type {
+  DocxDocumentModel,
+  DocxTemplateKind,
+  EditOperation,
+  ParagraphBlock,
+} from '@intact-office/core';
+import type { WorkspaceStatePayload } from '../electron/main.js';
 import type { RecentFileItem } from '../electron/preload.js';
 import { DocumentCanvas } from './components/DocumentCanvas';
 import { FindReplaceBar } from './components/FindReplaceBar';
 import { FormatBar, type ActiveSelectionContext } from './components/FormatBar';
 import { InspectorPanel } from './components/InspectorPanel';
 import { OutlineSidebar } from './components/OutlineSidebar';
+import { TabBar } from './components/TabBar';
 import { Toolbar } from './components/Toolbar';
 import { WelcomeScreen } from './components/WelcomeScreen';
 
@@ -15,35 +21,56 @@ interface ToastState {
   isError?: boolean;
 }
 
-function findParagraphById(doc: DocxDocumentModel, id: string): ParagraphBlock | null {
+function findParagraphContextById(
+  doc: DocxDocumentModel,
+  id: string,
+): ActiveSelectionContext | null {
   for (const b of doc.blocks) {
-    if (b.type === 'paragraph' && b.id === id) return b;
+    if (b.type === 'paragraph' && b.id === id) {
+      return { paragraph: b, inTableCell: false, isHeaderFooter: false };
+    }
     if (b.type === 'table') {
       for (const r of b.rows) {
-        for (const c of r.cells) {
-          const hit = c.paragraphs.find((p) => p.id === id);
-          if (hit) return hit;
+        const canDel = b.rows.length > 1 && !r.hasVerticalMerge;
+        for (let ci = 0; ci < r.cells.length; ci++) {
+          const hit = r.cells[ci].paragraphs.find((p) => p.id === id);
+          if (hit) {
+            return {
+              paragraph: hit,
+              inTableCell: true,
+              isHeaderFooter: false,
+              tableId: b.id,
+              rowIndex: r.rowIndex,
+              colIndex: ci,
+              canDeleteRow: canDel,
+            };
+          }
         }
       }
     }
   }
   for (const h of doc.headers) {
     const hit = h.paragraphs.find((p) => p.id === id);
-    if (hit) return hit;
+    if (hit) return { paragraph: hit, inTableCell: false, isHeaderFooter: true };
   }
   for (const f of doc.footers) {
     const hit = f.paragraphs.find((p) => p.id === id);
-    if (hit) return hit;
+    if (hit) return { paragraph: hit, inTableCell: false, isHeaderFooter: true };
   }
   return null;
 }
 
 export default function App() {
-  const [session, setSession] = useState<SessionStatePayload | null>(null);
+  const [workspace, setWorkspace] = useState<WorkspaceStatePayload>({
+    tabs: [],
+    activeTabId: null,
+    activeSession: null,
+  });
   const [recentFiles, setRecentFiles] = useState<RecentFileItem[]>([]);
   const [installedFonts, setInstalledFonts] = useState<string[]>([]);
   const [author, setAuthor] = useState('IntactOffice');
   const [trackChanges, setTrackChanges] = useState(false);
+  const [pageView, setPageView] = useState(true);
   const [zoom, setZoom] = useState(1);
   const [showLeft, setShowLeft] = useState(true);
   const [showRight, setShowRight] = useState(true);
@@ -53,10 +80,12 @@ export default function App() {
   const [caseSensitive, setCaseSensitive] = useState(false);
   const [activeHighlightId, setActiveHighlightId] = useState<string | null>(null);
   const [activeSelection, setActiveSelection] = useState<ActiveSelectionContext | null>(null);
+  const [pendingCursor, setPendingCursor] = useState<{ targetId: string; offset: number } | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [toast, setToast] = useState<ToastState | null>(null);
 
   const commitDraftRef = useRef<(() => Promise<void>) | null>(null);
+  const session = workspace.activeSession;
 
   const registerCommitDraft = useCallback((fn: (() => Promise<void>) | null) => {
     commitDraftRef.current = fn;
@@ -87,33 +116,30 @@ export default function App() {
       if (info?.username) setAuthor(info.username);
       if (info?.installedFonts) setInstalledFonts(info.installedFonts);
     });
-    void window.intactApi.getState().then((st) => {
-      if (st) setSession(st);
+    void window.intactApi.getWorkspace().then((ws) => {
+      if (ws) setWorkspace(ws);
     });
 
-    const offExternal = window.intactApi.onExternalOpened((st) => {
-      setSession(st);
+    const offExternal = window.intactApi.onExternalOpened((ws) => {
+      setWorkspace(ws);
       setActiveSelection(null);
       void refreshRecents();
     });
-    return () => {
-      offExternal();
-    };
+    return () => offExternal();
   }, [refreshRecents]);
 
-  // Keep activeSelection's paragraph snapshot synchronized with latest document state
   const syncedActiveSelection = useMemo<ActiveSelectionContext | null>(() => {
     if (!activeSelection || !session) return null;
-    const fresh = findParagraphById(session.document, activeSelection.paragraph.id);
+    const fresh = findParagraphContextById(session.document, activeSelection.paragraph.id);
     if (!fresh) return null;
-    return { ...activeSelection, paragraph: fresh };
+    return { ...fresh, selectionRange: activeSelection.selectionRange };
   }, [activeSelection, session]);
 
   const handleOpenDialog = useCallback(async () => {
     try {
-      const st = await window.intactApi.openDialog();
-      if (st) {
-        setSession(st);
+      const ws = await window.intactApi.openDialog();
+      if (ws) {
+        setWorkspace(ws);
         setActiveSelection(null);
         void refreshRecents();
       }
@@ -125,8 +151,8 @@ export default function App() {
   const handleOpenPath = useCallback(
     async (filePath: string) => {
       try {
-        const st = await window.intactApi.openPath(filePath);
-        setSession(st);
+        const ws = await window.intactApi.openPath(filePath);
+        setWorkspace(ws);
         setActiveSelection(null);
         void refreshRecents();
       } catch (err) {
@@ -138,23 +164,64 @@ export default function App() {
 
   const handleOpenSample = useCallback(async () => {
     try {
-      const st = await window.intactApi.openSample();
-      setSession(st);
+      const ws = await window.intactApi.openSample();
+      setWorkspace(ws);
       setActiveSelection(null);
-      showToast('已加载内置示例文档：点击任意段落或表格即可使用顶部 Word 工具栏编辑');
+      showToast('已打开内置示例文档（支持多标签页并行编辑）');
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), true);
     }
   }, [showToast]);
 
+  const handleNewTemplate = useCallback(
+    async (tpl: DocxTemplateKind) => {
+      try {
+        if (commitDraftRef.current) await commitDraftRef.current();
+        const ws = await window.intactApi.newFromTemplate(tpl);
+        setWorkspace(ws);
+        setActiveSelection(null);
+        const names = { blank: '空白 A4 文档', thesis: '学术论文模板（含三线表/公式/批注）', report: '项目汇报模板' };
+        showToast(`已新建：${names[tpl]}`);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      }
+    },
+    [showToast],
+  );
+
+  const handleSwitchTab = useCallback(async (tabId: string) => {
+    if (commitDraftRef.current) await commitDraftRef.current();
+    const ws = await window.intactApi.switchTab(tabId);
+    setWorkspace(ws);
+    setActiveSelection(null);
+  }, []);
+
+  const handleCloseTab = useCallback(async (tabId?: string) => {
+    if (commitDraftRef.current) await commitDraftRef.current();
+    const ws = await window.intactApi.closeTab(tabId);
+    setWorkspace(ws);
+    setActiveSelection(null);
+  }, []);
+
   const handleEdit = useCallback(
     async (op: EditOperation) => {
       try {
         const res = await window.intactApi.applyEdit(op);
-        setSession(res.state);
-        if (op.type === 'deleteParagraph' || op.type === 'deleteTableRow') {
+        setWorkspace(res.workspace);
+
+        if (op.type === 'deleteParagraph' || op.type === 'deleteTableRow' || op.type === 'deleteTableColumn') {
           setActiveSelection(null);
+        } else if (res.focusTargetId && res.workspace.activeSession) {
+          const nextCtx = findParagraphContextById(
+            res.workspace.activeSession.document,
+            res.focusTargetId,
+          );
+          if (nextCtx) {
+            setActiveSelection(nextCtx);
+            setPendingCursor({ targetId: res.focusTargetId, offset: res.focusOffset ?? 0 });
+          }
         }
+        return { focusTargetId: res.focusTargetId, focusOffset: res.focusOffset };
       } catch (err) {
         showToast(err instanceof Error ? err.message : String(err), true);
       }
@@ -164,9 +231,7 @@ export default function App() {
 
   const handleFormatBarOp = useCallback(
     async (op: EditOperation) => {
-      if (commitDraftRef.current) {
-        await commitDraftRef.current();
-      }
+      if (commitDraftRef.current) await commitDraftRef.current();
       await handleEdit(op);
     },
     [handleEdit],
@@ -178,7 +243,7 @@ export default function App() {
         if (commitDraftRef.current) await commitDraftRef.current();
         const res = await window.intactApi.pickAndInsertImage(targetId);
         if (res) {
-          setSession(res.state);
+          setWorkspace(res.workspace);
           showToast('已无损插入图片并注册到 Word 资源表');
         }
       } catch (err) {
@@ -201,22 +266,20 @@ export default function App() {
   }, [showToast]);
 
   const handleUndo = useCallback(async () => {
-    const st = await window.intactApi.undo();
-    if (st) setSession(st);
+    const ws = await window.intactApi.undo();
+    setWorkspace(ws);
   }, []);
 
   const handleRedo = useCallback(async () => {
-    const st = await window.intactApi.redo();
-    if (st) setSession(st);
+    const ws = await window.intactApi.redo();
+    setWorkspace(ws);
   }, []);
 
   const handleResetAll = useCallback(async () => {
-    const st = await window.intactApi.resetAll();
-    if (st) {
-      setSession(st);
-      setActiveSelection(null);
-      showToast('已还原全部未保存修改');
-    }
+    const ws = await window.intactApi.resetAll();
+    setWorkspace(ws);
+    setActiveSelection(null);
+    showToast('已还原全部未保存修改');
   }, [showToast]);
 
   const handleSave = useCallback(async () => {
@@ -224,10 +287,10 @@ export default function App() {
       if (commitDraftRef.current) await commitDraftRef.current();
       const res = await window.intactApi.save();
       if (res) {
-        setSession(res.state);
+        setWorkspace(res.workspace);
         void refreshRecents();
         showToast(
-          `无损保存成功：${res.report.untouchedEntries}/${res.report.totalEntries} 个内部组件 SHA-256 逐字节一致`,
+          `无损保存成功：${res.report.untouchedEntries}/${res.report.totalEntries} 个原组件 SHA-256 逐字节一致`,
         );
       }
     } catch (err) {
@@ -240,7 +303,7 @@ export default function App() {
       if (commitDraftRef.current) await commitDraftRef.current();
       const res = await window.intactApi.saveAs();
       if (res) {
-        setSession(res.state);
+        setWorkspace(res.workspace);
         void refreshRecents();
         showToast(
           `已另存为无损副本：${res.report.untouchedEntries}/${res.report.totalEntries} 个原组件逐字节保留`,
@@ -254,6 +317,15 @@ export default function App() {
   useEffect(() => {
     const offMenu = window.intactApi.onMenuCommand((cmd) => {
       switch (cmd) {
+        case 'new-blank':
+          void handleNewTemplate('blank');
+          break;
+        case 'new-thesis':
+          void handleNewTemplate('thesis');
+          break;
+        case 'new-report':
+          void handleNewTemplate('report');
+          break;
         case 'open':
           void handleOpenDialog();
           break;
@@ -269,6 +341,9 @@ export default function App() {
         case 'export-pdf':
           void handleExportPdf();
           break;
+        case 'close-tab':
+          void handleCloseTab();
+          break;
         case 'undo':
           void handleUndo();
           break;
@@ -278,11 +353,14 @@ export default function App() {
         case 'find':
           setShowFind((prev) => !prev);
           break;
+        case 'toggle-page-view':
+          setPageView((v) => !v);
+          break;
         case 'zoom-in':
-          setZoom((z) => Math.min(1.6, Math.round((z + 0.1) * 10) / 10));
+          setZoom((z) => Math.min(1.8, Math.round((z + 0.1) * 10) / 10));
           break;
         case 'zoom-out':
-          setZoom((z) => Math.max(0.7, Math.round((z - 0.1) * 10) / 10));
+          setZoom((z) => Math.max(0.6, Math.round((z - 0.1) * 10) / 10));
           break;
         case 'zoom-reset':
           setZoom(1);
@@ -296,7 +374,17 @@ export default function App() {
       }
     });
     return () => offMenu();
-  }, [handleExportPdf, handleOpenDialog, handleOpenSample, handleRedo, handleSave, handleSaveAs, handleUndo]);
+  }, [
+    handleCloseTab,
+    handleExportPdf,
+    handleNewTemplate,
+    handleOpenDialog,
+    handleOpenSample,
+    handleRedo,
+    handleSave,
+    handleSaveAs,
+    handleUndo,
+  ]);
 
   const matchCount = useMemo(() => {
     if (!session || !searchQuery) return 0;
@@ -334,7 +422,7 @@ export default function App() {
         trackChanges,
         author,
       });
-      setSession(res.state);
+      setWorkspace(res.workspace);
       showToast(
         res.count
           ? `已完成无损替换（共 ${res.count} 处${trackChanges ? '，已写入红线修订' : ''}）`
@@ -358,14 +446,29 @@ export default function App() {
     (e: React.DragEvent) => {
       e.preventDefault();
       setIsDragging(false);
-      const file = e.dataTransfer.files?.[0];
-      if (!file) return;
-      const droppedPath = window.intactApi.getPathForFile(file);
-      if (droppedPath) {
-        void handleOpenPath(droppedPath);
+      const files = Array.from(e.dataTransfer.files ?? []);
+      for (const file of files) {
+        const droppedPath = window.intactApi.getPathForFile(file);
+        if (droppedPath) void handleOpenPath(droppedPath);
       }
     },
     [handleOpenPath],
+  );
+
+  const handleAddComment = useCallback(
+    async (targetId: string, text: string) => {
+      await handleFormatBarOp({ type: 'addComment', targetId, text, author });
+      showToast('已写入微软 Word 原生批注');
+    },
+    [author, handleFormatBarOp, showToast],
+  );
+
+  const handleDeleteComment = useCallback(
+    async (commentId: string) => {
+      await handleFormatBarOp({ type: 'deleteComment', commentId });
+      showToast('已删除批注');
+    },
+    [handleFormatBarOp, showToast],
   );
 
   return (
@@ -388,6 +491,7 @@ export default function App() {
         canUndo={Boolean(session?.canUndo)}
         canRedo={Boolean(session?.canRedo)}
         trackChanges={trackChanges}
+        pageView={pageView}
         zoom={zoom}
         showLeft={showLeft}
         showRight={showRight}
@@ -398,12 +502,23 @@ export default function App() {
         onUndo={() => void handleUndo()}
         onRedo={() => void handleRedo()}
         onToggleTrackChanges={() => setTrackChanges((v) => !v)}
-        onZoomIn={() => setZoom((z) => Math.min(1.6, Math.round((z + 0.1) * 10) / 10))}
-        onZoomOut={() => setZoom((z) => Math.max(0.7, Math.round((z - 0.1) * 10) / 10))}
+        onTogglePageView={() => setPageView((v) => !v)}
+        onZoomIn={() => setZoom((z) => Math.min(1.8, Math.round((z + 0.1) * 10) / 10))}
+        onZoomOut={() => setZoom((z) => Math.max(0.6, Math.round((z - 0.1) * 10) / 10))}
         onZoomReset={() => setZoom(1)}
         onToggleLeft={() => setShowLeft((v) => !v)}
         onToggleRight={() => setShowRight((v) => !v)}
         onToggleFind={() => setShowFind((v) => !v)}
+      />
+
+      <TabBar
+        tabs={workspace.tabs}
+        activeTabId={workspace.activeTabId}
+        onSwitchTab={(id) => void handleSwitchTab(id)}
+        onCloseTab={(id) => void handleCloseTab(id)}
+        onNewTemplate={(tpl) => void handleNewTemplate(tpl)}
+        onOpenSample={() => void handleOpenSample()}
+        onOpenDialog={() => void handleOpenDialog()}
       />
 
       {session && (
@@ -457,14 +572,19 @@ export default function App() {
             <DocumentCanvas
               document={session.document}
               zoom={zoom}
+              pageView={pageView}
               trackChanges={trackChanges}
               author={author}
               searchQuery={showFind ? searchQuery : ''}
               caseSensitive={caseSensitive}
               activeHighlightId={activeHighlightId}
               activeTargetId={syncedActiveSelection?.paragraph.id ?? null}
+              pendingCursor={pendingCursor}
+              onConsumePendingCursor={() => setPendingCursor(null)}
               onActiveChange={setActiveSelection}
               onRegisterCommitDraft={registerCommitDraft}
+              onZoomWheel={setZoom}
+              onOpenExternalUrl={(url) => void window.intactApi.openExternalUrl(url)}
               onEdit={handleEdit}
             />
           </div>
@@ -473,10 +593,14 @@ export default function App() {
             <InspectorPanel
               document={session.document}
               changes={session.changes}
+              activeParagraphId={syncedActiveSelection?.paragraph.id ?? null}
+              author={author}
               lastSaveReport={session.lastSaveReport}
               lastSavedPath={session.lastSavedPath}
               hasOnlyOffice={session.hasOnlyOffice}
               onJumpToBlock={handleJumpToBlock}
+              onAddComment={handleAddComment}
+              onDeleteComment={handleDeleteComment}
               onResetAll={() => void handleResetAll()}
               onRevealInFinder={() => void window.intactApi.revealInFinder()}
               onOpenInOnlyOffice={() => void window.intactApi.openInOnlyOffice()}
@@ -488,13 +612,14 @@ export default function App() {
           recentFiles={recentFiles}
           onOpenDialog={() => void handleOpenDialog()}
           onOpenSample={() => void handleOpenSample()}
+          onNewTemplate={(tpl) => void handleNewTemplate(tpl)}
           onOpenRecent={(p) => void handleOpenPath(p)}
         />
       )}
 
       {isDragging && (
         <div className="drop-overlay">
-          <div className="drop-overlay-box">松开以无损打开 .docx 文档</div>
+          <div className="drop-overlay-box">松开以无损打开 .docx 文档（支持多文件拖入）</div>
         </div>
       )}
 

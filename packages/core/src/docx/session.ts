@@ -8,6 +8,7 @@ import type {
 import { sha256Hex } from '../utils/sha256.js';
 import {
   applyXmlPatches,
+  buildTextTag,
   escapeXmlAttr,
   findChildren,
   getAttr,
@@ -22,18 +23,29 @@ import {
 } from '../zip/surgicalZip.js';
 import { parseDocxArchive } from './parser.js';
 import {
+  patchApplyTablePreset,
+  patchAttachCommentToParagraph,
   patchCloneTableRow,
+  patchDeleteImage,
   patchDeleteParagraph,
+  patchDeleteTableColumn,
   patchDeleteTableRow,
+  patchInsertHyperlinkInParagraph,
   patchInsertImageAfter,
   patchInsertPageBreakAfter,
   patchInsertParagraphAfter,
   patchInsertTableAfter,
+  patchInsertTableColumn,
+  patchMergeParagraphWithPrevious,
   patchParagraphFormat,
   patchParagraphLayout,
   patchParagraphText,
+  patchRemoveCommentAnchors,
+  patchResizeImage,
   patchResolveAllTrackChanges,
   patchSetTableCellShading,
+  patchSetTableCellVerticalAlign,
+  patchSplitParagraph,
   resolveTargetElement,
 } from './patcher.js';
 
@@ -197,7 +209,7 @@ export class IntactDocxSession {
     this.xmlOverrides.set('[Content_Types].xml', nextCt);
   }
 
-  private ensureDocumentRelationship(typeUri: string, target: string): string {
+  private ensureDocumentRelationship(typeUri: string, target: string, targetMode?: 'External'): string {
     const relsPath = 'word/_rels/document.xml.rels';
     let relsXml =
       this.getCurrentXml(relsPath) ??
@@ -207,7 +219,10 @@ export class IntactDocxSession {
 
     const rels = findChildren(parsed.root, 'Relationship');
     const existing = rels.find(
-      (r) => getAttr(r, 'Type') === typeUri && getAttr(r, 'Target') === target,
+      (r) =>
+        getAttr(r, 'Type') === typeUri &&
+        getAttr(r, 'Target') === target &&
+        (getAttr(r, 'TargetMode') ?? undefined) === targetMode,
     );
     if (existing) return getAttr(existing, 'Id')!;
 
@@ -216,7 +231,8 @@ export class IntactDocxSession {
     while (usedIds.has(`rId${num}`)) num++;
     const newId = `rId${num}`;
 
-    const relTag = `<Relationship Id="${newId}" Type="${escapeXmlAttr(typeUri)}" Target="${escapeXmlAttr(target)}"/>`;
+    const modeAttr = targetMode ? ` TargetMode="${targetMode}"` : '';
+    const relTag = `<Relationship Id="${newId}" Type="${escapeXmlAttr(typeUri)}" Target="${escapeXmlAttr(target)}"${modeAttr}/>`;
     relsXml = parsed.root.selfClosing
       ? relsXml.replace(/\/>$/, `>${relTag}</Relationships>`)
       : applyXmlPatches(relsXml, [
@@ -224,6 +240,48 @@ export class IntactDocxSession {
         ]);
     this.xmlOverrides.set(relsPath, relsXml);
     return newId;
+  }
+
+  private appendWordComment(text: string, author: string): string {
+    const commentsPath = 'word/comments.xml';
+    let commentsXml = this.getCurrentXml(commentsPath);
+    const dateIso = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+    let nextId = 1;
+
+    if (!commentsXml) {
+      commentsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"></w:comments>`;
+      this.ensureContentTypeOverride(
+        '/word/comments.xml',
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml',
+      );
+      this.ensureDocumentRelationship(
+        'http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments',
+        'comments.xml',
+      );
+    } else {
+      const parsed = parseXml(commentsXml);
+      if (parsed.root) {
+        for (const c of findChildren(parsed.root, 'w:comment')) {
+          const id = Number.parseInt(getAttr(c, 'id') ?? '0', 10);
+          if (Number.isFinite(id) && id >= nextId) nextId = id + 1;
+        }
+      }
+    }
+
+    const parsed = parseXml(commentsXml);
+    if (!parsed.root) throw new Error('Invalid word/comments.xml');
+    const commentId = String(nextId);
+    const commentNode =
+      `<w:comment w:id="${commentId}" w:author="${escapeXmlAttr(author)}" w:date="${escapeXmlAttr(dateIso)}">` +
+      `<w:p><w:r>${buildTextTag('w:t', text)}</w:r></w:p></w:comment>`;
+
+    const nextCommentsXml = parsed.root.selfClosing
+      ? commentsXml.replace(/\/>$/, `>${commentNode}</w:comments>`)
+      : applyXmlPatches(commentsXml, [
+          { start: parsed.root.closeTagStart, end: parsed.root.closeTagStart, replacement: commentNode },
+        ]);
+    this.xmlOverrides.set(commentsPath, nextCommentsXml);
+    return commentId;
   }
 
   /**
@@ -293,7 +351,15 @@ export class IntactDocxSession {
     return targetId;
   }
 
-  applyEdit(op: EditOperation): { changed: boolean; change?: ChangeRecord; count?: number } {
+  applyEdit(
+    op: EditOperation,
+  ): {
+    changed: boolean;
+    change?: ChangeRecord;
+    count?: number;
+    focusTargetId?: string;
+    focusOffset?: number;
+  } {
     if (op.type === 'editParagraphText') {
       const target = resolveTargetElement(op.targetId, this.getCurrentXml);
       const res = patchParagraphText(target.xml, target.element, op.newText, {
@@ -537,6 +603,278 @@ export class IntactDocxSession {
         kind: op.type,
         before: '',
         after: op.text || '(空段落)',
+        timestamp: new Date().toISOString(),
+      };
+      this.changes.push(record);
+      this.cachedDoc = null;
+      return { changed: true, change: record };
+    }
+
+    if (op.type === 'splitParagraph') {
+      const target = resolveTargetElement(op.targetId, this.getCurrentXml);
+      const res = patchSplitParagraph(target.xml, target.element, op.offset);
+      this.pushUndoSnapshot();
+      this.xmlOverrides.set(target.partPath, res.xml);
+
+      // Compute newly created next paragraph ID
+      let nextTargetId: string | undefined;
+      const bodyM = /^body:p:(\d+)$/.exec(op.targetId);
+      if (bodyM) nextTargetId = `body:p:${Number(bodyM[1]) + 1}`;
+      const cellM = /^body:t:(\d+):r:(\d+):c:(\d+):p:(\d+)$/.exec(op.targetId);
+      if (cellM) nextTargetId = `body:t:${cellM[1]}:r:${cellM[2]}:c:${cellM[3]}:p:${Number(cellM[4]) + 1}`;
+
+      const record: ChangeRecord = {
+        id: `chg-${this.changeSeq++}`,
+        targetId: op.targetId,
+        targetLabel: `${this.formatTargetLabel(op.targetId)} 回车分段`,
+        kind: op.type,
+        before: res.leftText + res.rightText,
+        after: `${res.leftText} ↵ ${res.rightText}`,
+        timestamp: new Date().toISOString(),
+      };
+      this.changes.push(record);
+      this.cachedDoc = null;
+      return { changed: true, change: record, focusTargetId: nextTargetId, focusOffset: 0 };
+    }
+
+    if (op.type === 'mergeParagraphWithPrevious') {
+      const bodyM = /^body:p:(\d+)$/.exec(op.targetId);
+      const cellM = /^body:t:(\d+):r:(\d+):c:(\d+):p:(\d+)$/.exec(op.targetId);
+      let prevId: string | null = null;
+      if (bodyM && Number(bodyM[1]) > 0) prevId = `body:p:${Number(bodyM[1]) - 1}`;
+      else if (cellM && Number(cellM[4]) > 0) {
+        prevId = `body:t:${cellM[1]}:r:${cellM[2]}:c:${cellM[3]}:p:${Number(cellM[4]) - 1}`;
+      }
+      if (!prevId) return { changed: false };
+
+      const prevTarget = resolveTargetElement(prevId, this.getCurrentXml);
+      const curTarget = resolveTargetElement(op.targetId, this.getCurrentXml);
+      if (prevTarget.partPath !== curTarget.partPath) return { changed: false };
+
+      const res = patchMergeParagraphWithPrevious(curTarget.xml, prevTarget.element, curTarget.element);
+      this.pushUndoSnapshot();
+      this.xmlOverrides.set(curTarget.partPath, res.xml);
+      const record: ChangeRecord = {
+        id: `chg-${this.changeSeq++}`,
+        targetId: prevId,
+        targetLabel: `合并到 ${this.formatTargetLabel(prevId)}`,
+        kind: op.type,
+        before: this.formatTargetLabel(op.targetId),
+        after: '已无缝合并到上一段',
+        timestamp: new Date().toISOString(),
+      };
+      this.changes.push(record);
+      this.cachedDoc = null;
+      return { changed: true, change: record, focusTargetId: prevId, focusOffset: res.joinOffset };
+    }
+
+    if (op.type === 'insertTableColumn') {
+      const target = resolveTargetElement(op.tableId, this.getCurrentXml);
+      const res = patchInsertTableColumn(target.xml, target.element, op.afterColIndex);
+      this.pushUndoSnapshot();
+      this.xmlOverrides.set(target.partPath, res.xml);
+      const record: ChangeRecord = {
+        id: `chg-${this.changeSeq++}`,
+        targetId: op.tableId,
+        targetLabel: `${this.formatTargetLabel(op.tableId)} 第 ${op.afterColIndex + 1} 列后`,
+        kind: op.type,
+        before: '',
+        after: '克隆新增一列',
+        timestamp: new Date().toISOString(),
+      };
+      this.changes.push(record);
+      this.cachedDoc = null;
+      return { changed: true, change: record };
+    }
+
+    if (op.type === 'deleteTableColumn') {
+      const target = resolveTargetElement(op.tableId, this.getCurrentXml);
+      const res = patchDeleteTableColumn(target.xml, target.element, op.colIndex);
+      this.pushUndoSnapshot();
+      this.xmlOverrides.set(target.partPath, res.xml);
+      const record: ChangeRecord = {
+        id: `chg-${this.changeSeq++}`,
+        targetId: op.tableId,
+        targetLabel: `${this.formatTargetLabel(op.tableId)} 第 ${op.colIndex + 1} 列`,
+        kind: op.type,
+        before: `第 ${op.colIndex + 1} 列`,
+        after: '(已删除列)',
+        timestamp: new Date().toISOString(),
+      };
+      this.changes.push(record);
+      this.cachedDoc = null;
+      return { changed: true, change: record };
+    }
+
+    if (op.type === 'applyTablePreset') {
+      const target = resolveTargetElement(op.tableId, this.getCurrentXml);
+      const res = patchApplyTablePreset(target.xml, target.element, op.preset);
+      this.pushUndoSnapshot();
+      this.xmlOverrides.set(target.partPath, res.xml);
+      const labelMap = { 'three-line': '学术三线表', grid: '标准全框线', borderless: '无框线' };
+      const record: ChangeRecord = {
+        id: `chg-${this.changeSeq++}`,
+        targetId: op.tableId,
+        targetLabel: this.formatTargetLabel(op.tableId),
+        kind: op.type,
+        before: '原框线样式',
+        after: `应用表格样式：${labelMap[op.preset]}`,
+        timestamp: new Date().toISOString(),
+      };
+      this.changes.push(record);
+      this.cachedDoc = null;
+      return { changed: true, change: record };
+    }
+
+    if (op.type === 'setTableCellVerticalAlign') {
+      const target = resolveTargetElement(op.tableId, this.getCurrentXml);
+      const res = patchSetTableCellVerticalAlign(
+        target.xml,
+        target.element,
+        op.rowIndex,
+        op.colIndex,
+        op.vAlign,
+      );
+      this.pushUndoSnapshot();
+      this.xmlOverrides.set(target.partPath, res.xml);
+      const record: ChangeRecord = {
+        id: `chg-${this.changeSeq++}`,
+        targetId: `${op.tableId}:r:${op.rowIndex}:c:${op.colIndex}:p:0`,
+        targetLabel: `${this.formatTargetLabel(op.tableId)} 单元格`,
+        kind: op.type,
+        before: '原垂直对齐',
+        after: `垂直对齐 (${op.vAlign})`,
+        timestamp: new Date().toISOString(),
+      };
+      this.changes.push(record);
+      this.cachedDoc = null;
+      return { changed: true, change: record };
+    }
+
+    if (op.type === 'resizeImage') {
+      const target = resolveTargetElement(op.targetId, this.getCurrentXml);
+      const res = patchResizeImage(target.xml, target.element, op.relId, op.widthPx, op.heightPx);
+      if (!res.changed) return { changed: false };
+      this.pushUndoSnapshot();
+      this.xmlOverrides.set(target.partPath, res.xml);
+      const record: ChangeRecord = {
+        id: `chg-${this.changeSeq++}`,
+        targetId: op.targetId,
+        targetLabel: this.formatTargetLabel(op.targetId),
+        kind: op.type,
+        before: '原图片尺寸',
+        after: `调整图片至 ${Math.round(op.widthPx)}×${Math.round(op.heightPx)}px`,
+        timestamp: new Date().toISOString(),
+      };
+      this.changes.push(record);
+      this.cachedDoc = null;
+      return { changed: true, change: record };
+    }
+
+    if (op.type === 'deleteImage') {
+      const target = resolveTargetElement(op.targetId, this.getCurrentXml);
+      const res = patchDeleteImage(target.xml, target.element, op.relId);
+      if (!res.changed) return { changed: false };
+      this.pushUndoSnapshot();
+      this.xmlOverrides.set(target.partPath, res.xml);
+      const record: ChangeRecord = {
+        id: `chg-${this.changeSeq++}`,
+        targetId: op.targetId,
+        targetLabel: this.formatTargetLabel(op.targetId),
+        kind: op.type,
+        before: `图片 (${op.relId})`,
+        after: '(已移除图片引用)',
+        timestamp: new Date().toISOString(),
+      };
+      this.changes.push(record);
+      this.cachedDoc = null;
+      return { changed: true, change: record };
+    }
+
+    if (op.type === 'setHyperlink') {
+      const cleanUrl = op.url.trim();
+      if (!cleanUrl) return { changed: false };
+      const target = resolveTargetElement(op.targetId, this.getCurrentXml);
+      this.pushUndoSnapshot();
+      const relId = this.ensureDocumentRelationship(
+        'http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink',
+        cleanUrl,
+        'External',
+      );
+      const res = patchInsertHyperlinkInParagraph(
+        target.xml,
+        target.element,
+        relId,
+        (op.linkText ?? cleanUrl).trim() || cleanUrl,
+      );
+      this.xmlOverrides.set(target.partPath, res.xml);
+      const record: ChangeRecord = {
+        id: `chg-${this.changeSeq++}`,
+        targetId: op.targetId,
+        targetLabel: this.formatTargetLabel(op.targetId),
+        kind: op.type,
+        before: '',
+        after: `插入超链接 (${cleanUrl})`,
+        timestamp: new Date().toISOString(),
+      };
+      this.changes.push(record);
+      this.cachedDoc = null;
+      return { changed: true, change: record };
+    }
+
+    if (op.type === 'addComment') {
+      const commentText = op.text.trim();
+      if (!commentText) return { changed: false };
+      const target = resolveTargetElement(op.targetId, this.getCurrentXml);
+      this.pushUndoSnapshot();
+      const author = op.author?.trim() || this.defaultAuthor;
+      const commentId = this.appendWordComment(commentText, author);
+      const res = patchAttachCommentToParagraph(target.xml, target.element, commentId);
+      this.xmlOverrides.set(target.partPath, res.xml);
+      const record: ChangeRecord = {
+        id: `chg-${this.changeSeq++}`,
+        targetId: op.targetId,
+        targetLabel: `${this.formatTargetLabel(op.targetId)} 新增批注`,
+        kind: op.type,
+        before: '',
+        after: `${author}: ${commentText}`,
+        timestamp: new Date().toISOString(),
+      };
+      this.changes.push(record);
+      this.cachedDoc = null;
+      return { changed: true, change: record };
+    }
+
+    if (op.type === 'deleteComment') {
+      const commentsPath = 'word/comments.xml';
+      const commentsXml = this.getCurrentXml(commentsPath);
+      if (!commentsXml) return { changed: false };
+      const parsed = parseXml(commentsXml);
+      if (!parsed.root) return { changed: false };
+      const cNode = findChildren(parsed.root, 'w:comment').find(
+        (c) => getAttr(c, 'id') === op.commentId,
+      );
+      if (!cNode) return { changed: false };
+
+      this.pushUndoSnapshot();
+      const nextCommentsXml = applyXmlPatches(commentsXml, [
+        { start: cNode.start, end: cNode.end, replacement: '' },
+      ]);
+      this.xmlOverrides.set(commentsPath, nextCommentsXml);
+
+      const docXml = this.getCurrentXml('word/document.xml');
+      if (docXml) {
+        const cleaned = patchRemoveCommentAnchors(docXml, op.commentId);
+        this.xmlOverrides.set('word/document.xml', cleaned.xml);
+      }
+
+      const record: ChangeRecord = {
+        id: `chg-${this.changeSeq++}`,
+        targetId: 'document:all',
+        targetLabel: `批注 #${op.commentId}`,
+        kind: op.type,
+        before: `批注 #${op.commentId}`,
+        after: '(已删除批注)',
         timestamp: new Date().toISOString(),
       };
       this.changes.push(record);

@@ -5,8 +5,11 @@ import {
   ExternalLink,
   FolderSearch,
   GitCompare,
+  MessageSquare,
   RotateCcw,
+  Send,
   ShieldCheck,
+  Trash2,
 } from 'lucide-react';
 import type {
   ChangeRecord,
@@ -17,10 +20,14 @@ import type {
 interface InspectorPanelProps {
   document: DocxDocumentModel;
   changes: ChangeRecord[];
+  activeParagraphId: string | null;
+  author: string;
   lastSaveReport: SaveVerificationReport | null;
   lastSavedPath: string | null;
   hasOnlyOffice: boolean;
   onJumpToBlock: (blockId: string) => void;
+  onAddComment: (targetId: string, text: string) => Promise<void>;
+  onDeleteComment: (commentId: string) => Promise<void>;
   onResetAll: () => void;
   onRevealInFinder: () => void;
   onOpenInOnlyOffice: () => void;
@@ -29,16 +36,28 @@ interface InspectorPanelProps {
 export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   document,
   changes,
+  activeParagraphId,
+  author,
   lastSaveReport,
   lastSavedPath,
   hasOnlyOffice,
   onJumpToBlock,
+  onAddComment,
+  onDeleteComment,
   onResetAll,
   onRevealInFinder,
   onOpenInOnlyOffice,
 }) => {
-  const [tab, setTab] = useState<'compat' | 'changes'>('compat');
-  const { compatibility } = document;
+  const [tab, setTab] = useState<'compat' | 'comments' | 'changes'>('compat');
+  const [commentDraft, setCommentDraft] = useState('');
+  const { compatibility, comments } = document;
+
+  const submitComment = async () => {
+    const clean = commentDraft.trim();
+    if (!clean || !activeParagraphId) return;
+    await onAddComment(activeParagraphId, clean);
+    setCommentDraft('');
+  };
 
   return (
     <aside className="sidebar-right">
@@ -47,20 +66,27 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
           className={`inspector-tab ${tab === 'compat' ? 'active' : ''}`}
           onClick={() => setTab('compat')}
         >
-          <ShieldCheck size={14} />
-          <span>无损体检</span>
+          <ShieldCheck size={13} />
+          <span>体检</span>
+        </button>
+        <button
+          className={`inspector-tab ${tab === 'comments' ? 'active' : ''}`}
+          onClick={() => setTab('comments')}
+        >
+          <MessageSquare size={13} />
+          <span>批注 ({comments.length})</span>
         </button>
         <button
           className={`inspector-tab ${tab === 'changes' ? 'active' : ''}`}
           onClick={() => setTab('changes')}
         >
-          <GitCompare size={14} />
-          <span>改动 Diff ({changes.length})</span>
+          <GitCompare size={13} />
+          <span>Diff ({changes.length})</span>
         </button>
       </div>
 
       <div className="inspector-body">
-        {tab === 'compat' ? (
+        {tab === 'compat' && (
           <>
             {lastSaveReport && (
               <div className="verify-banner">
@@ -71,7 +97,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 <div>
                   共 <strong>{lastSaveReport.totalEntries}</strong> 个 OOXML 内部组件：
                   <strong>{lastSaveReport.untouchedEntries}</strong> 个未改组件 SHA-256 逐字节一致，仅外科手术更新了{' '}
-                  <strong>{lastSaveReport.modifiedEntries.length}</strong> 个 XML。
+                  <strong>{lastSaveReport.modifiedEntries.length}</strong> 个条目。
                 </div>
                 {lastSavedPath && (
                   <div className="verify-banner-actions">
@@ -161,7 +187,95 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               )}
             </div>
           </>
-        ) : (
+        )}
+
+        {tab === 'comments' && (
+          <>
+            <div className="card">
+              <h3 className="card-title">
+                <span>新增 Word 原生批注</span>
+                <span className="pill-neutral">{author}</span>
+              </h3>
+              {activeParagraphId ? (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  <textarea
+                    className="comment-compose"
+                    rows={2}
+                    placeholder="给当前选中段落添加微软 Word 原生批注（写入 word/comments.xml）…"
+                    value={commentDraft}
+                    onChange={(e) => setCommentDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                        e.preventDefault();
+                        void submitComment();
+                      }
+                    }}
+                  />
+                  <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                    <button
+                      className="small-btn"
+                      style={{
+                        background: commentDraft.trim() ? '#2563eb' : undefined,
+                        color: commentDraft.trim() ? '#ffffff' : undefined,
+                        borderColor: commentDraft.trim() ? '#2563eb' : undefined,
+                      }}
+                      disabled={!commentDraft.trim()}
+                      onClick={() => void submitComment()}
+                    >
+                      <Send size={12} />
+                      <span>写入批注</span>
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div style={{ fontSize: 12, color: '#6b7280' }}>
+                  先点击正文或表格里的任意一段，即可为该段添加原生 Word 批注。
+                </div>
+              )}
+            </div>
+
+            {comments.length === 0 ? (
+              <div className="card" style={{ fontSize: 12, color: '#6b7280', lineHeight: 1.6 }}>
+                当前文档没有 Word 批注。收到别人发来的带批注文档时，所有批注会在这里完整展示，点击可定位原文。
+              </div>
+            ) : (
+              comments.map((c) => (
+                <div
+                  key={c.id}
+                  className="change-card"
+                  onClick={() => {
+                    if (c.targetParagraphId) onJumpToBlock(c.targetParagraphId);
+                  }}
+                >
+                  <div className="change-meta">
+                    <span>
+                      💬 {c.author} <span style={{ color: '#9ca3af', fontWeight: 400 }}>#{c.id}</span>
+                    </span>
+                    <button
+                      className="small-btn"
+                      style={{ height: 22, padding: '0 5px', border: 'none' }}
+                      title="删除此批注"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void onDeleteComment(c.id);
+                      }}
+                    >
+                      <Trash2 size={12} color="#9ca3af" />
+                    </button>
+                  </div>
+                  <div style={{ fontSize: 12.5, color: '#1f2937', lineHeight: 1.55 }}>{c.text}</div>
+                  {c.date && (
+                    <div style={{ fontSize: 10.5, color: '#9ca3af', marginTop: 4 }}>
+                      {c.date.replace('T', ' ').replace('Z', '')}
+                    </div>
+                  )}
+                </div>
+              ))
+            )}
+          </>
+        )}
+
+        {tab === 'changes' && (
           <>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
               <span style={{ fontSize: 12, color: '#6b7280' }}>

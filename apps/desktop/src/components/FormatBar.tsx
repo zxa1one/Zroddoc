@@ -4,22 +4,27 @@ import {
   AlignJustify,
   AlignLeft,
   AlignRight,
+  AlignVerticalJustifyCenter,
   AArrowDown,
   AArrowUp,
   Bold,
   CheckCheck,
   ChevronDown,
+  Columns2,
   CopyPlus,
   Eraser,
   FileDown,
   FileEdit,
+  Grid3x3,
   Highlighter,
   ImagePlus,
   IndentDecrease,
   IndentIncrease,
   Italic,
+  Link2,
   List,
   ListOrdered,
+  Minus,
   PaintBucket,
   Palette,
   Plus,
@@ -236,9 +241,13 @@ export const FormatBar: React.FC<FormatBarProps> = ({
   onFormatOp,
 }) => {
   const [ribbonTab, setRibbonTab] = useState<'home' | 'insert' | 'review'>('home');
-  const [openMenu, setOpenMenu] = useState<'font' | 'color' | 'highlight' | 'table' | 'shading' | null>(null);
+  const [openMenu, setOpenMenu] = useState<
+    'font' | 'color' | 'highlight' | 'table' | 'shading' | 'link' | 'tblPreset' | null
+  >(null);
   const [fontSearch, setFontSearch] = useState('');
   const [hoverTable, setHoverTable] = useState<{ r: number; c: number }>({ r: 3, c: 3 });
+  const [linkUrl, setLinkUrl] = useState('https://');
+  const [linkText, setLinkText] = useState('');
   const barRef = useRef<HTMLDivElement>(null);
   const fontSearchRef = useRef<HTMLInputElement>(null);
 
@@ -884,6 +893,57 @@ export const FormatBar: React.FC<FormatBarProps> = ({
             <span>插入图片</span>
           </button>
 
+          {/* Insert Hyperlink */}
+          <div className="fmt-popover-anchor">
+            <button
+              className={`fmt-btn text-btn ${openMenu === 'link' ? 'active' : ''}`}
+              disabled={disabled}
+              onMouseDown={keepFocus}
+              onClick={() => setOpenMenu((m) => (m === 'link' ? null : 'link'))}
+              title="在当前段落插入 Word 原生可点击超链接"
+            >
+              <Link2 size={14} />
+              <span>超链接</span>
+            </button>
+            {openMenu === 'link' && (
+              <div className="fmt-color-popover" style={{ minWidth: 240 }}>
+                <div className="fmt-popover-title">插入外部超链接</div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  <input
+                    className="find-input"
+                    placeholder="显示文字（如：项目主页）"
+                    value={linkText}
+                    onChange={(e) => setLinkText(e.target.value)}
+                  />
+                  <input
+                    className="find-input"
+                    placeholder="https://..."
+                    value={linkUrl}
+                    onChange={(e) => setLinkUrl(e.target.value)}
+                  />
+                  <button
+                    className="small-btn"
+                    style={{ background: '#2563eb', color: '#fff', borderColor: '#2563eb', justifyContent: 'center' }}
+                    onClick={() => {
+                      if (!p || !linkUrl.trim()) return;
+                      void onFormatOp({
+                        type: 'setHyperlink',
+                        targetId: p.id,
+                        url: linkUrl.trim(),
+                        linkText: linkText.trim() || linkUrl.trim(),
+                      });
+                      setLinkText('');
+                      setLinkUrl('https://');
+                      setOpenMenu(null);
+                    }}
+                  >
+                    确认插入链接
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
           <div className="fmt-divider" />
 
           {/* Table context tools */}
@@ -902,7 +962,118 @@ export const FormatBar: React.FC<FormatBarProps> = ({
             title="在当前表格行下方克隆一行（继承列宽与边框）"
           >
             <CopyPlus size={14} />
-            <span>克隆表格行</span>
+            <span>插行</span>
+          </button>
+
+          <button
+            className="fmt-btn text-btn"
+            disabled={!active?.inTableCell || active.tableId === undefined || active.colIndex === undefined}
+            onMouseDown={keepFocus}
+            onClick={() => {
+              if (!active?.tableId || active.colIndex === undefined) return;
+              void onFormatOp({
+                type: 'insertTableColumn',
+                tableId: active.tableId,
+                afterColIndex: active.colIndex,
+              });
+            }}
+            title="在当前列右侧插入新列（克隆列样式）"
+          >
+            <Columns2 size={14} />
+            <span>插列</span>
+          </button>
+
+          <button
+            className="fmt-btn text-btn danger"
+            disabled={!active?.inTableCell || active.tableId === undefined || active.colIndex === undefined}
+            onMouseDown={keepFocus}
+            onClick={() => {
+              if (!active?.tableId || active.colIndex === undefined) return;
+              void onFormatOp({
+                type: 'deleteTableColumn',
+                tableId: active.tableId,
+                colIndex: active.colIndex,
+              });
+            }}
+            title="删除当前列"
+          >
+            <Minus size={13} />
+            <span>删列</span>
+          </button>
+
+          {/* Three-line / Grid / Borderless table preset */}
+          <div className="fmt-popover-anchor">
+            <button
+              className={`fmt-btn text-btn ${openMenu === 'tblPreset' ? 'active' : ''}`}
+              disabled={!active?.inTableCell || !active.tableId}
+              onMouseDown={keepFocus}
+              onClick={() => setOpenMenu((m) => (m === 'tblPreset' ? null : 'tblPreset'))}
+              title="一键应用学术三线表 / 标准全框线 / 无框线"
+            >
+              <Grid3x3 size={14} />
+              <span>三线表/框线</span>
+            </button>
+            {openMenu === 'tblPreset' && (
+              <div className="fmt-color-popover" style={{ minWidth: 160 }} onMouseDown={keepFocus}>
+                <div className="fmt-popover-title">表格框线预设</div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                  <button
+                    className="small-btn"
+                    onClick={() => {
+                      if (!active?.tableId) return;
+                      void onFormatOp({ type: 'applyTablePreset', tableId: active.tableId, preset: 'three-line' });
+                      setOpenMenu(null);
+                    }}
+                  >
+                    🎓 学术三线表（论文标准）
+                  </button>
+                  <button
+                    className="small-btn"
+                    onClick={() => {
+                      if (!active?.tableId) return;
+                      void onFormatOp({ type: 'applyTablePreset', tableId: active.tableId, preset: 'grid' });
+                      setOpenMenu(null);
+                    }}
+                  >
+                    ▦ 标准全框线表格
+                  </button>
+                  <button
+                    className="small-btn"
+                    onClick={() => {
+                      if (!active?.tableId) return;
+                      void onFormatOp({ type: 'applyTablePreset', tableId: active.tableId, preset: 'borderless' });
+                      setOpenMenu(null);
+                    }}
+                  >
+                    ◻ 无框线布局表格
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
+          <button
+            className="fmt-btn"
+            disabled={
+              !active?.inTableCell ||
+              !active.tableId ||
+              active.rowIndex === undefined ||
+              active.colIndex === undefined
+            }
+            onMouseDown={keepFocus}
+            onClick={() => {
+              if (!active?.tableId || active.rowIndex === undefined || active.colIndex === undefined) return;
+              void onFormatOp({
+                type: 'setTableCellVerticalAlign',
+                tableId: active.tableId,
+                rowIndex: active.rowIndex,
+                colIndex: active.colIndex,
+                vAlign: 'center',
+              });
+            }}
+            title="当前单元格垂直居中"
+          >
+            <AlignVerticalJustifyCenter size={14} />
           </button>
 
           <div className="fmt-popover-anchor">

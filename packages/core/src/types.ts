@@ -46,6 +46,12 @@ export type ParagraphSegment =
         | 'contentControl'
         | 'other';
       label: string;
+      /** Rich rendered HTML for protected equations (OMML) */
+      mathHtml?: string;
+      /** Footnote / comment id for hover preview */
+      refId?: string;
+      /** Preview tooltip text (e.g. footnote body) */
+      detail?: string;
     }
   | {
       kind: 'break';
@@ -69,9 +75,19 @@ export interface ParagraphBlock {
   pageBreakBefore?: boolean;
   hasSectionBreak?: boolean;
   hasProtectedNodes?: boolean;
+  commentIds?: string[];
   segments: ParagraphSegment[];
   plainText: string;
   defaultFormat: RunFormat;
+}
+
+export interface TableBorderSpec {
+  top?: string;
+  bottom?: string;
+  left?: string;
+  right?: string;
+  insideH?: string;
+  insideV?: string;
 }
 
 export interface TableCellModel {
@@ -81,6 +97,7 @@ export interface TableCellModel {
   vMergedContinuation: boolean;
   shadingColor?: string;
   borderColor?: string;
+  cellBorders?: { top?: string; bottom?: string; left?: string; right?: string };
   widthPt?: number;
   verticalAlign?: 'top' | 'center' | 'bottom';
   paragraphs: ParagraphBlock[];
@@ -99,7 +116,16 @@ export interface TableBlock {
   id: string;
   partPath: string;
   borderColor?: string;
+  borders?: TableBorderSpec;
   rows: TableRowModel[];
+}
+
+export interface DocxComment {
+  id: string;
+  author: string;
+  date?: string;
+  text: string;
+  targetParagraphId?: string;
 }
 
 export type DocBlock = ParagraphBlock | TableBlock;
@@ -180,6 +206,8 @@ export interface DocxDocumentModel {
   footers: HeaderFooterPart[];
   blocks: DocBlock[];
   outline: OutlineItem[];
+  comments: DocxComment[];
+  footnotes: Record<string, string>;
   media: Record<string, MediaAsset>;
   compatibility: CompatibilityReport;
   stats: {
@@ -239,6 +267,15 @@ export type EditOperation =
       text: string;
     }
   | {
+      type: 'splitParagraph';
+      targetId: string;
+      offset: number;
+    }
+  | {
+      type: 'mergeParagraphWithPrevious';
+      targetId: string;
+    }
+  | {
       type: 'insertPageBreakAfter';
       targetId: string;
     }
@@ -249,6 +286,28 @@ export type EditOperation =
       cols: number;
     }
   | {
+      type: 'insertTableColumn';
+      tableId: string;
+      afterColIndex: number;
+    }
+  | {
+      type: 'deleteTableColumn';
+      tableId: string;
+      colIndex: number;
+    }
+  | {
+      type: 'applyTablePreset';
+      tableId: string;
+      preset: 'grid' | 'three-line' | 'borderless';
+    }
+  | {
+      type: 'setTableCellVerticalAlign';
+      tableId: string;
+      rowIndex: number;
+      colIndex: number;
+      vAlign: 'top' | 'center' | 'bottom';
+    }
+  | {
       type: 'insertImageAfter';
       targetId: string;
       bytes: Uint8Array;
@@ -256,6 +315,34 @@ export type EditOperation =
       widthPx: number;
       heightPx: number;
       alt?: string;
+    }
+  | {
+      type: 'resizeImage';
+      targetId: string;
+      relId: string;
+      widthPx: number;
+      heightPx: number;
+    }
+  | {
+      type: 'deleteImage';
+      targetId: string;
+      relId: string;
+    }
+  | {
+      type: 'setHyperlink';
+      targetId: string;
+      url: string;
+      linkText?: string;
+    }
+  | {
+      type: 'addComment';
+      targetId: string;
+      text: string;
+      author?: string;
+    }
+  | {
+      type: 'deleteComment';
+      commentId: string;
     }
   | {
       type: 'setTableCellShading';

@@ -3,15 +3,18 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  createNewDocx,
   createSampleDocx,
   IntactDocxSession,
   type ChangeRecord,
   type DocxDocumentModel,
+  type DocxTemplateKind,
   type EditOperation,
   type SaveVerificationReport,
 } from '@intact-office/core';
 
 export interface SessionStatePayload {
+  tabId: string;
   filePath: string | null;
   isSample: boolean;
   document: DocxDocumentModel;
@@ -24,6 +27,29 @@ export interface SessionStatePayload {
   hasOnlyOffice: boolean;
 }
 
+export interface TabSummary {
+  tabId: string;
+  fileName: string;
+  filePath: string | null;
+  isDirty: boolean;
+  isSample: boolean;
+}
+
+export interface WorkspaceStatePayload {
+  tabs: TabSummary[];
+  activeTabId: string | null;
+  activeSession: SessionStatePayload | null;
+}
+
+interface OpenTab {
+  tabId: string;
+  session: IntactDocxSession;
+  filePath: string | null;
+  isSample: boolean;
+  lastSaveReport: SaveVerificationReport | null;
+  lastSavedPath: string | null;
+}
+
 interface RecentItem {
   path: string;
   name: string;
@@ -31,12 +57,12 @@ interface RecentItem {
 }
 
 let mainWindow: BrowserWindow | null = null;
-let activeSession: IntactDocxSession | null = null;
-let activeFilePath: string | null = null;
-let activeIsSample = false;
-let lastSaveReport: SaveVerificationReport | null = null;
-let lastSavedPath: string | null = null;
+const openTabs = new Map<string, OpenTab>();
+const tabOrder: string[] = [];
+let activeTabId: string | null = null;
+let tabSeq = 1;
 let pendingOpenPath: string | null = null;
+let forceQuitConfirmed = false;
 
 const hasOnlyOffice = fs.existsSync('/Applications/ONLYOFFICE.app');
 
@@ -89,6 +115,38 @@ function collectInstalledMacFonts(): string[] {
 
 const installedFonts = collectInstalledMacFonts();
 
+function getRecoveryDir(): string {
+  return path.join(app.getPath('userData'), 'recovery');
+}
+
+function clearRecoverySnapshot(tabId: string): void {
+  try {
+    const p = path.join(getRecoveryDir(), `${tabId}.docx`);
+    if (fs.existsSync(p)) fs.unlinkSync(p);
+  } catch {
+    // Non-fatal
+  }
+}
+
+function writeRecoverySnapshots(): void {
+  try {
+    const dir = getRecoveryDir();
+    for (const tab of openTabs.values()) {
+      if (!tab.session.isDirty()) {
+        clearRecoverySnapshot(tab.tabId);
+        continue;
+      }
+      fs.mkdirSync(dir, { recursive: true });
+      const { bytes, report } = tab.session.exportAndVerify();
+      if (report.validZip && report.xmlErrors.length === 0) {
+        fs.writeFileSync(path.join(dir, `${tab.tabId}.docx`), bytes);
+      }
+    }
+  } catch {
+    // Non-fatal background recovery snapshot
+  }
+}
+
 function getRecentFilePath(): string {
   return path.join(app.getPath('userData'), 'recent-files.json');
 }
@@ -97,7 +155,7 @@ function loadRecentFiles(): RecentItem[] {
   try {
     const raw = fs.readFileSync(getRecentFilePath(), 'utf-8');
     const list = JSON.parse(raw) as RecentItem[];
-    return list.filter((item) => item?.path && fs.existsSync(item.path)).slice(0, 12);
+    return list.filter((item) => item?.path && fs.existsSync(item.path)).slice(0, 14);
   } catch {
     return [];
   }
@@ -112,57 +170,118 @@ function recordRecentFile(filePath: string): void {
   });
   try {
     fs.mkdirSync(path.dirname(getRecentFilePath()), { recursive: true });
-    fs.writeFileSync(getRecentFilePath(), JSON.stringify(existing.slice(0, 12), null, 2), 'utf-8');
+    fs.writeFileSync(getRecentFilePath(), JSON.stringify(existing.slice(0, 14), null, 2), 'utf-8');
   } catch {
     // Non-fatal
   }
 }
 
-function getStatePayload(): SessionStatePayload | null {
-  if (!activeSession) return null;
+function getActiveTab(): OpenTab | null {
+  if (!activeTabId) return null;
+  return openTabs.get(activeTabId) ?? null;
+}
+
+function toSessionPayload(tab: OpenTab): SessionStatePayload {
   return {
-    filePath: activeFilePath,
-    isSample: activeIsSample,
-    document: activeSession.getDocument(),
-    changes: activeSession.getChanges(),
-    isDirty: activeSession.isDirty(),
-    canUndo: activeSession.canUndo(),
-    canRedo: activeSession.canRedo(),
-    lastSaveReport,
-    lastSavedPath,
+    tabId: tab.tabId,
+    filePath: tab.filePath,
+    isSample: tab.isSample,
+    document: tab.session.getDocument(),
+    changes: tab.session.getChanges(),
+    isDirty: tab.session.isDirty(),
+    canUndo: tab.session.canUndo(),
+    canRedo: tab.session.canRedo(),
+    lastSaveReport: tab.lastSaveReport,
+    lastSavedPath: tab.lastSavedPath,
     hasOnlyOffice,
   };
 }
 
-function openDocxFromPath(filePath: string): SessionStatePayload {
+function getWorkspacePayload(): WorkspaceStatePayload {
+  const tabs: TabSummary[] = [];
+  for (const id of tabOrder) {
+    const tab = openTabs.get(id);
+    if (!tab) continue;
+    tabs.push({
+      tabId: tab.tabId,
+      fileName: tab.session.getDocument().fileName,
+      filePath: tab.filePath,
+      isDirty: tab.session.isDirty(),
+      isSample: tab.isSample,
+    });
+  }
+  const active = getActiveTab();
+  return {
+    tabs,
+    activeTabId: active?.tabId ?? null,
+    activeSession: active ? toSessionPayload(active) : null,
+  };
+}
+
+function addTab(
+  session: IntactDocxSession,
+  filePath: string | null,
+  isSample: boolean,
+): WorkspaceStatePayload {
+  const tabId = `tab-${tabSeq++}`;
+  openTabs.set(tabId, {
+    tabId,
+    session,
+    filePath,
+    isSample,
+    lastSaveReport: null,
+    lastSavedPath: null,
+  });
+  tabOrder.push(tabId);
+  activeTabId = tabId;
+  return getWorkspacePayload();
+}
+
+function openDocxFromPath(filePath: string): WorkspaceStatePayload {
+  // Reuse existing tab if this file is already open
+  for (const tab of openTabs.values()) {
+    if (tab.filePath === filePath) {
+      activeTabId = tab.tabId;
+      return getWorkspacePayload();
+    }
+  }
+
   const bytes = new Uint8Array(fs.readFileSync(filePath));
   const author = os.userInfo().username || 'IntactOffice';
-  activeSession = IntactDocxSession.fromBuffer(bytes, {
+  const session = IntactDocxSession.fromBuffer(bytes, {
     fileName: path.basename(filePath),
     installedFonts,
     author,
   });
-  activeFilePath = filePath;
-  activeIsSample = false;
-  lastSaveReport = null;
-  lastSavedPath = null;
   recordRecentFile(filePath);
-  return getStatePayload()!;
+  return addTab(session, filePath, false);
 }
 
-function openSampleDocx(): SessionStatePayload {
+function openSampleDocx(): WorkspaceStatePayload {
   const bytes = createSampleDocx();
   const author = os.userInfo().username || 'IntactOffice';
-  activeSession = IntactDocxSession.fromBuffer(bytes, {
+  const session = IntactDocxSession.fromBuffer(bytes, {
     fileName: 'IntactOffice-示例评审报告.docx',
     installedFonts,
     author,
   });
-  activeFilePath = null;
-  activeIsSample = true;
-  lastSaveReport = null;
-  lastSavedPath = null;
-  return getStatePayload()!;
+  return addTab(session, null, true);
+}
+
+function createNewFromTemplate(template: DocxTemplateKind): WorkspaceStatePayload {
+  const bytes = createNewDocx(template);
+  const author = os.userInfo().username || 'IntactOffice';
+  const nameMap: Record<DocxTemplateKind, string> = {
+    blank: `未命名文档-${tabSeq}.docx`,
+    thesis: `学术论文模板-${tabSeq}.docx`,
+    report: `项目汇报模板-${tabSeq}.docx`,
+  };
+  const session = IntactDocxSession.fromBuffer(bytes, {
+    fileName: nameMap[template],
+    installedFonts,
+    author,
+  });
+  return addTab(session, null, true);
 }
 
 function atomicWriteFile(destPath: string, data: Uint8Array): void {
@@ -172,35 +291,100 @@ function atomicWriteFile(destPath: string, data: Uint8Array): void {
   fs.renameSync(tmpPath, destPath);
 }
 
-function saveToPath(destPath: string): { state: SessionStatePayload; report: SaveVerificationReport } {
-  if (!activeSession) throw new Error('当前没有打开的文档');
-  const { bytes, report } = activeSession.exportAndVerify();
+function saveTabToPath(
+  tab: OpenTab,
+  destPath: string,
+): { workspace: WorkspaceStatePayload; report: SaveVerificationReport } {
+  const { bytes, report } = tab.session.exportAndVerify();
   if (!report.validZip || !report.untouchedSha256Verified || report.xmlErrors.length > 0) {
     throw new Error(`无损校验未通过，已中止写入以保护原文件：\n${report.xmlErrors.join('\n')}`);
   }
   atomicWriteFile(destPath, bytes);
-  lastSaveReport = report;
-  lastSavedPath = destPath;
-  activeFilePath = destPath;
-  activeIsSample = false;
+  clearRecoverySnapshot(tab.tabId);
+  tab.lastSaveReport = report;
+  tab.lastSavedPath = destPath;
+  tab.filePath = destPath;
+  tab.isSample = false;
   recordRecentFile(destPath);
 
-  // Re-open saved buffer cleanly so next edits diff against the newly saved baseline
   const author = os.userInfo().username || 'IntactOffice';
-  activeSession = IntactDocxSession.fromBuffer(bytes, {
+  tab.session = IntactDocxSession.fromBuffer(bytes, {
     fileName: path.basename(destPath),
     installedFonts,
     author,
   });
-  return { state: getStatePayload()!, report };
+  return { workspace: getWorkspacePayload(), report };
+}
+
+async function saveTabAs(
+  tab: OpenTab,
+): Promise<{ workspace: WorkspaceStatePayload; report: SaveVerificationReport } | null> {
+  if (!mainWindow) return null;
+  const doc = tab.session.getDocument();
+  const baseName = doc.fileName.replace(/\.docx$/i, '');
+  const defaultPath = tab.filePath
+    ? path.join(path.dirname(tab.filePath), `${baseName}-已无损修改.docx`)
+    : path.join(app.getPath('desktop'), `${baseName}.docx`);
+
+  const res = await dialog.showSaveDialog(mainWindow, {
+    title: '另存为无损 Word 文档',
+    defaultPath,
+    filters: [{ name: 'Word 文档', extensions: ['docx'] }],
+  });
+  if (res.canceled || !res.filePath) return null;
+  const finalPath = res.filePath.toLowerCase().endsWith('.docx') ? res.filePath : `${res.filePath}.docx`;
+  return saveTabToPath(tab, finalPath);
+}
+
+async function saveTabDefault(
+  tab: OpenTab,
+): Promise<{ workspace: WorkspaceStatePayload; report: SaveVerificationReport } | null> {
+  if (tab.filePath && !tab.isSample) {
+    return saveTabToPath(tab, tab.filePath);
+  }
+  return await saveTabAs(tab);
+}
+
+async function confirmAndCloseTab(tabId: string): Promise<WorkspaceStatePayload> {
+  const tab = openTabs.get(tabId);
+  if (!tab) return getWorkspacePayload();
+
+  if (tab.session.isDirty() && mainWindow) {
+    const fileName = tab.session.getDocument().fileName;
+    const choice = await dialog.showMessageBox(mainWindow, {
+      type: 'warning',
+      buttons: ['无损保存并关闭', '不保存直接关闭', '取消'],
+      defaultId: 0,
+      cancelId: 2,
+      message: `「${fileName}」有未保存的修改`,
+      detail: '如果不保存，当前标签页中的编辑内容将会丢失。',
+    });
+    if (choice.response === 2) {
+      return getWorkspacePayload();
+    }
+    if (choice.response === 0) {
+      const saved = await saveTabDefault(tab);
+      if (!saved) return getWorkspacePayload(); // user cancelled Save As
+    }
+  }
+
+  clearRecoverySnapshot(tabId);
+  openTabs.delete(tabId);
+  const idx = tabOrder.indexOf(tabId);
+  if (idx !== -1) tabOrder.splice(idx, 1);
+
+  if (activeTabId === tabId) {
+    activeTabId = tabOrder[Math.max(0, idx - 1)] ?? tabOrder[0] ?? null;
+  }
+  return getWorkspacePayload();
 }
 
 function createWindow(): void {
   mainWindow = new BrowserWindow({
-    width: 1360,
-    height: 880,
-    minWidth: 960,
-    minHeight: 620,
+    width: 1400,
+    height: 900,
+    minWidth: 1000,
+    minHeight: 640,
     title: 'IntactOffice',
     titleBarStyle: 'hiddenInset',
     trafficLightPosition: { x: 16, y: 15 },
@@ -223,13 +407,39 @@ function createWindow(): void {
   mainWindow.webContents.on('did-finish-load', () => {
     if (pendingOpenPath && fs.existsSync(pendingOpenPath)) {
       try {
-        const state = openDocxFromPath(pendingOpenPath);
-        mainWindow?.webContents.send('doc:external-opened', state);
+        const ws = openDocxFromPath(pendingOpenPath);
+        mainWindow?.webContents.send('doc:external-opened', ws);
       } catch {
         // Ignore invalid pending file
       }
       pendingOpenPath = null;
     }
+  });
+
+  // Unsaved-changes guard on window close
+  mainWindow.on('close', (e) => {
+    if (forceQuitConfirmed) return;
+    const dirtyTabs = Array.from(openTabs.values()).filter((t) => t.session.isDirty());
+    if (dirtyTabs.length === 0) return;
+
+    e.preventDefault();
+    const names = dirtyTabs.map((t) => `· ${t.session.getDocument().fileName}`).join('\n');
+    void dialog
+      .showMessageBox(mainWindow!, {
+        type: 'warning',
+        buttons: ['返回保存', '放弃全部修改并退出'],
+        defaultId: 0,
+        cancelId: 0,
+        message: `还有 ${dirtyTabs.length} 个文档未保存`,
+        detail: `${names}\n\n为防止丢失修改，建议返回逐个无损保存。`,
+      })
+      .then((res) => {
+        if (res.response === 1) {
+          for (const t of dirtyTabs) clearRecoverySnapshot(t.tabId);
+          forceQuitConfirmed = true;
+          mainWindow?.close();
+        }
+      });
   });
 
   mainWindow.on('closed', () => {
@@ -258,6 +468,10 @@ function buildAppMenu(): void {
     {
       label: '文件',
       submenu: [
+        { label: '新建空白 Word 文档', accelerator: 'CmdOrCtrl+N', click: () => sendCmd('new-blank') },
+        { label: '新建学术论文模板', click: () => sendCmd('new-thesis') },
+        { label: '新建项目汇报模板', click: () => sendCmd('new-report') },
+        { type: 'separator' },
         { label: '打开 .docx 文件…', accelerator: 'CmdOrCtrl+O', click: () => sendCmd('open') },
         { label: '打开内置示例文档', click: () => sendCmd('open-sample') },
         { type: 'separator' },
@@ -265,7 +479,7 @@ function buildAppMenu(): void {
         { label: '另存为无损副本…', accelerator: 'CmdOrCtrl+Shift+S', click: () => sendCmd('save-as') },
         { label: '导出 PDF…', accelerator: 'CmdOrCtrl+P', click: () => sendCmd('export-pdf') },
         { type: 'separator' },
-        { role: 'close', label: '关闭窗口' },
+        { label: '关闭当前标签页', accelerator: 'CmdOrCtrl+W', click: () => sendCmd('close-tab') },
       ],
     },
     {
@@ -285,6 +499,8 @@ function buildAppMenu(): void {
     {
       label: '视图',
       submenu: [
+        { label: '切换分页纸张 / 连续卷轴视图', click: () => sendCmd('toggle-page-view') },
+        { type: 'separator' },
         { label: '放大视图', accelerator: 'CmdOrCtrl+=', click: () => sendCmd('zoom-in') },
         { label: '缩小视图', accelerator: 'CmdOrCtrl+-', click: () => sendCmd('zoom-out') },
         { label: '实际大小 (100%)', accelerator: 'CmdOrCtrl+0', click: () => sendCmd('zoom-reset') },
@@ -310,7 +526,7 @@ function buildAppMenu(): void {
 
 function registerIpcHandlers(): void {
   ipcMain.handle('doc:get-recent', () => loadRecentFiles());
-  ipcMain.handle('doc:get-state', () => getStatePayload());
+  ipcMain.handle('doc:get-workspace', () => getWorkspacePayload());
   ipcMain.handle('doc:get-system-info', () => ({
     username: os.userInfo().username || 'IntactOffice',
     hasOnlyOffice,
@@ -322,58 +538,83 @@ function registerIpcHandlers(): void {
     if (!mainWindow) return null;
     const result = await dialog.showOpenDialog(mainWindow, {
       title: '选择 Word (.docx) 文档',
-      properties: ['openFile'],
-      filters: [{ name: 'Word 文档', extensions: ['docx'] }],
+      properties: ['openFile', 'multiSelections'],
+      filters: [{ name: 'Word 文档', extensions: ['docx', 'docm'] }],
     });
     if (result.canceled || result.filePaths.length === 0) return null;
-    return openDocxFromPath(result.filePaths[0]);
+    let ws = getWorkspacePayload();
+    for (const p of result.filePaths) {
+      ws = openDocxFromPath(p);
+    }
+    return ws;
   });
 
   ipcMain.handle('doc:open-path', (_evt, filePath: string) => {
-    if (!filePath || !filePath.toLowerCase().endsWith('.docx')) {
-      throw new Error('v0.1 目前支持 .docx 格式文件（v0.2 将支持 .xlsx）');
+    if (!filePath || !/\.(docx|docm)$/i.test(filePath)) {
+      throw new Error('v0.1 支持 .docx / .docm（带宏文档也会原样保留 VBA 宏）');
     }
     return openDocxFromPath(filePath);
   });
 
   ipcMain.handle('doc:open-sample', () => openSampleDocx());
+  ipcMain.handle('doc:new-template', (_evt, template: DocxTemplateKind) =>
+    createNewFromTemplate(template),
+  );
+
+  ipcMain.handle('doc:switch-tab', (_evt, tabId: string) => {
+    if (openTabs.has(tabId)) activeTabId = tabId;
+    return getWorkspacePayload();
+  });
+
+  ipcMain.handle('doc:close-tab', async (_evt, tabId?: string) => {
+    const id = tabId ?? activeTabId;
+    if (!id) return getWorkspacePayload();
+    return await confirmAndCloseTab(id);
+  });
 
   ipcMain.handle('doc:apply-edit', (_evt, op: EditOperation) => {
-    if (!activeSession) throw new Error('当前没有打开的文档');
-    const result = activeSession.applyEdit(op);
-    return { ...result, state: getStatePayload()! };
+    const tab = getActiveTab();
+    if (!tab) throw new Error('当前没有打开的文档');
+    const result = tab.session.applyEdit(op);
+    return { ...result, workspace: getWorkspacePayload() };
   });
 
   ipcMain.handle('doc:undo', () => {
-    if (!activeSession) return null;
-    activeSession.undo();
-    return getStatePayload();
+    const tab = getActiveTab();
+    if (tab) tab.session.undo();
+    return getWorkspacePayload();
   });
 
   ipcMain.handle('doc:redo', () => {
-    if (!activeSession) return null;
-    activeSession.redo();
-    return getStatePayload();
+    const tab = getActiveTab();
+    if (tab) tab.session.redo();
+    return getWorkspacePayload();
   });
 
   ipcMain.handle('doc:reset-all', () => {
-    if (!activeSession) return null;
-    activeSession.resetAllChanges();
-    return getStatePayload();
+    const tab = getActiveTab();
+    if (tab) {
+      tab.session.resetAllChanges();
+      clearRecoverySnapshot(tab.tabId);
+    }
+    return getWorkspacePayload();
   });
 
   ipcMain.handle('doc:save', async () => {
-    if (!activeSession) throw new Error('当前没有打开的文档');
-    if (activeFilePath && !activeIsSample) {
-      return saveToPath(activeFilePath);
-    }
-    return await handleSaveAs();
+    const tab = getActiveTab();
+    if (!tab) throw new Error('当前没有打开的文档');
+    return await saveTabDefault(tab);
   });
 
-  ipcMain.handle('doc:save-as', async () => handleSaveAs());
+  ipcMain.handle('doc:save-as', async () => {
+    const tab = getActiveTab();
+    if (!tab) throw new Error('当前没有打开的文档');
+    return await saveTabAs(tab);
+  });
 
   ipcMain.handle('doc:pick-and-insert-image', async (_evt, targetId: string) => {
-    if (!activeSession || !mainWindow) return null;
+    const tab = getActiveTab();
+    if (!tab || !mainWindow) return null;
     const picked = await dialog.showOpenDialog(mainWindow, {
       title: '选择要无损插入的图片',
       properties: ['openFile'],
@@ -392,7 +633,7 @@ function registerIpcHandlers(): void {
       | 'webp'
       | 'gif';
 
-    const res = activeSession.applyEdit({
+    const res = tab.session.applyEdit({
       type: 'insertImageAfter',
       targetId,
       bytes: new Uint8Array(buf),
@@ -401,15 +642,16 @@ function registerIpcHandlers(): void {
       heightPx: size.height || 240,
       alt: path.basename(imgPath),
     });
-    return { ...res, state: getStatePayload()! };
+    return { ...res, workspace: getWorkspacePayload() };
   });
 
   ipcMain.handle('doc:export-pdf', async () => {
-    if (!activeSession || !mainWindow) return null;
-    const doc = activeSession.getDocument();
-    const baseName = doc.fileName.replace(/\.docx$/i, '');
-    const defaultPath = activeFilePath
-      ? path.join(path.dirname(activeFilePath), `${baseName}.pdf`)
+    const tab = getActiveTab();
+    if (!tab || !mainWindow) return null;
+    const doc = tab.session.getDocument();
+    const baseName = doc.fileName.replace(/\.(docx|docm)$/i, '');
+    const defaultPath = tab.filePath
+      ? path.join(path.dirname(tab.filePath), `${baseName}.pdf`)
       : path.join(app.getPath('desktop'), `${baseName}.pdf`);
 
     const saveRes = await dialog.showSaveDialog(mainWindow, {
@@ -434,12 +676,14 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle('doc:reveal-in-finder', (_evt, targetPath?: string) => {
-    const p = targetPath || lastSavedPath || activeFilePath;
+    const tab = getActiveTab();
+    const p = targetPath || tab?.lastSavedPath || tab?.filePath;
     if (p && fs.existsSync(p)) shell.showItemInFolder(p);
   });
 
   ipcMain.handle('doc:open-in-onlyoffice', async (_evt, targetPath?: string) => {
-    const p = targetPath || lastSavedPath || activeFilePath;
+    const tab = getActiveTab();
+    const p = targetPath || tab?.lastSavedPath || tab?.filePath;
     if (!p || !fs.existsSync(p)) return false;
     const { execFile } = await import('node:child_process');
     return new Promise<boolean>((resolve) => {
@@ -448,33 +692,23 @@ function registerIpcHandlers(): void {
       });
     });
   });
-}
 
-async function handleSaveAs(): Promise<{ state: SessionStatePayload; report: SaveVerificationReport } | null> {
-  if (!activeSession || !mainWindow) return null;
-  const doc = activeSession.getDocument();
-  const baseName = doc.fileName.replace(/\.docx$/i, '');
-  const defaultPath = activeFilePath
-    ? path.join(path.dirname(activeFilePath), `${baseName}-已无损修改.docx`)
-    : path.join(app.getPath('desktop'), `${baseName}.docx`);
-
-  const res = await dialog.showSaveDialog(mainWindow, {
-    title: '另存为无损 Word 文档',
-    defaultPath,
-    filters: [{ name: 'Word 文档', extensions: ['docx'] }],
+  ipcMain.handle('doc:open-external-url', async (_evt, url: string) => {
+    if (/^(https?:|mailto:)/i.test(url)) {
+      await shell.openExternal(url);
+      return true;
+    }
+    return false;
   });
-  if (res.canceled || !res.filePath) return null;
-  const finalPath = res.filePath.toLowerCase().endsWith('.docx') ? res.filePath : `${res.filePath}.docx`;
-  return saveToPath(finalPath);
 }
 
 app.on('open-file', (event, filePath) => {
   event.preventDefault();
-  if (!filePath.toLowerCase().endsWith('.docx')) return;
+  if (!/\.(docx|docm)$/i.test(filePath)) return;
   if (mainWindow && !mainWindow.isDestroyed()) {
     try {
-      const state = openDocxFromPath(filePath);
-      mainWindow.webContents.send('doc:external-opened', state);
+      const ws = openDocxFromPath(filePath);
+      mainWindow.webContents.send('doc:external-opened', ws);
       mainWindow.show();
     } catch {
       // Ignore
@@ -488,6 +722,10 @@ app.whenReady().then(() => {
   buildAppMenu();
   registerIpcHandlers();
   createWindow();
+
+  // Periodic background crash-recovery snapshots every 30s
+  const recoveryInterval = setInterval(writeRecoverySnapshots, 30_000);
+  app.on('will-quit', () => clearInterval(recoveryInterval));
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();

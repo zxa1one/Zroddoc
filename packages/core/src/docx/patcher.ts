@@ -1192,3 +1192,449 @@ export function patchResolveAllTrackChanges(
   assertValidXml(nextXml);
   return { xml: nextXml, count: targets.length };
 }
+
+/**
+ * Splits a paragraph at character `offset` (like pressing Enter in Word).
+ * Clones <w:pPr> (stripping <w:sectPr> and <w:pageBreakBefore>, and demoting
+ * Headings to Normal when splitting at the very end of a heading).
+ */
+export function patchSplitParagraph(
+  xml: string,
+  pEl: XmlElement,
+  offset: number,
+): { xml: string; leftText: string; rightText: string } {
+  const { plainText } = collectEditableSlots(pEl, xml);
+  const clamped = Math.max(0, Math.min(plainText.length, Math.floor(offset)));
+  const leftText = plainText.slice(0, clamped);
+  const rightText = plainText.slice(clamped);
+
+  // First update the current paragraph's text to leftText cleanly
+  const firstRes = patchParagraphText(xml, pEl, leftText);
+  const delta = firstRes.xml.length - xml.length;
+  const newEnd = pEl.end + delta;
+
+  // Build cloned <w:pPr> for the new second paragraph
+  const pPr = findChild(pEl, 'w:pPr');
+  let pPrXml = '';
+  if (pPr) {
+    const rawPPr = xml.slice(pPr.start, pPr.end);
+    const parsedPPr = parseXml(rawPPr);
+    if (parsedPPr.root) {
+      const stripPatches: XmlPatch[] = [];
+      const sect = findChild(parsedPPr.root, 'w:sectPr');
+      const pb = findChild(parsedPPr.root, 'w:pageBreakBefore');
+      if (sect) stripPatches.push({ start: sect.start, end: sect.end, replacement: '' });
+      if (pb) stripPatches.push({ start: pb.start, end: pb.end, replacement: '' });
+      // Splitting at the end of a Heading starts a Normal body paragraph like real Word
+      const pStyle = findChild(parsedPPr.root, 'w:pStyle');
+      if (rightText.length === 0 && pStyle && /^(Heading|标题)\d+$/i.test(getAttr(pStyle, 'val') ?? '')) {
+        stripPatches.push({
+          start: pStyle.start,
+          end: pStyle.end,
+          replacement: '<w:pStyle w:val="Normal"/>',
+        });
+        const ol = findChild(parsedPPr.root, 'w:outlineLvl');
+        if (ol) stripPatches.push({ start: ol.start, end: ol.end, replacement: '' });
+      }
+      pPrXml = applyXmlPatches(rawPPr, stripPatches);
+    }
+  }
+
+  const rPrXml = getParagraphDefaultRPrXml(pEl, xml);
+  const runXml = rightText.length > 0 ? `<w:r>${rPrXml}${buildRunContentWithLineBreaks(rightText, 'w:t')}</w:r>` : '';
+  const secondPXml = `<w:p>${pPrXml}${runXml}</w:p>`;
+
+  const nextXml = applyXmlPatches(firstRes.xml, [{ start: newEnd, end: newEnd, replacement: secondPXml }]);
+  assertValidXml(nextXml);
+  return { xml: nextXml, leftText, rightText };
+}
+
+/**
+ * Merges `currentP` into `prevP` (like pressing Backspace at offset 0 in Word).
+ * Preserves all runs of both paragraphs and guards against deleting a <w:sectPr>.
+ */
+export function patchMergeParagraphWithPrevious(
+  xml: string,
+  prevP: XmlElement,
+  currentP: XmlElement,
+): { xml: string; joinOffset: number } {
+  const prevSlots = collectEditableSlots(prevP, xml);
+  const joinOffset = prevSlots.plainText.length;
+
+  // Extract all non-pPr children of currentP verbatim (runs, hyperlinks, equations, images)
+  const pPrCur = findChild(currentP, 'w:pPr');
+  const hasSectPr = Boolean(pPrCur && findChild(pPrCur, 'w:sectPr'));
+  const innerStart = pPrCur ? pPrCur.end : currentP.openTagEnd;
+  const movedXml = currentP.selfClosing ? '' : xml.slice(innerStart, currentP.closeTagStart);
+
+  const patches: XmlPatch[] = [];
+  if (movedXml) {
+    if (prevP.selfClosing) {
+      patches.push({
+        start: prevP.start,
+        end: prevP.end,
+        replacement: `<${prevP.name}${prevP.rawAttrs}>${movedXml}</${prevP.name}>`,
+      });
+    } else {
+      patches.push({ start: prevP.closeTagStart, end: prevP.closeTagStart, replacement: movedXml });
+    }
+  }
+
+  if (hasSectPr && pPrCur) {
+    // Keep section break shell intact
+    patches.push({
+      start: currentP.start,
+      end: currentP.end,
+      replacement: `<w:p>${xml.slice(pPrCur.start, pPrCur.end)}</w:p>`,
+    });
+  } else {
+    patches.push({ start: currentP.start, end: currentP.end, replacement: '' });
+  }
+
+  const nextXml = applyXmlPatches(xml, patches);
+  assertValidXml(nextXml);
+  return { xml: nextXml, joinOffset };
+}
+
+/**
+ * Inserts a new column across every row of a table, cloning adjacent cell formatting.
+ */
+export function patchInsertTableColumn(
+  xml: string,
+  tblEl: XmlElement,
+  afterColIndex: number,
+): { xml: string } {
+  const hasGridSpan = collectDescendants(tblEl, (n) => n.name === 'w:gridSpan').length > 0;
+  if (hasGridSpan) {
+    throw new Error('该表格包含横向合并单元格 (gridSpan)，为防止破坏列网格已锁定列结构');
+  }
+
+  const patches: XmlPatch[] = [];
+  const tblGrid = findChild(tblEl, 'w:tblGrid');
+  if (tblGrid) {
+    const cols = findChildren(tblGrid, 'w:gridCol');
+    const refCol = cols[Math.min(afterColIndex, cols.length - 1)];
+    if (refCol) {
+      patches.push({
+        start: refCol.end,
+        end: refCol.end,
+        replacement: xml.slice(refCol.start, refCol.end),
+      });
+    }
+  }
+
+  const rows = findChildren(tblEl, 'w:tr');
+  for (const row of rows) {
+    const cells = findChildren(row, 'w:tc');
+    const refCell = cells[Math.min(afterColIndex, cells.length - 1)];
+    if (!refCell) continue;
+    const tcPr = findChild(refCell, 'w:tcPr');
+    const tcPrXml = tcPr ? xml.slice(tcPr.start, tcPr.end) : '';
+    const firstP = findChild(refCell, 'w:p');
+    const pPr = firstP ? findChild(firstP, 'w:pPr') : undefined;
+    const pPrXml = pPr ? xml.slice(pPr.start, pPr.end) : '';
+    patches.push({
+      start: refCell.end,
+      end: refCell.end,
+      replacement: `<w:tc>${tcPrXml}<w:p>${pPrXml}</w:p></w:tc>`,
+    });
+  }
+
+  const nextXml = applyXmlPatches(xml, patches);
+  assertValidXml(nextXml);
+  return { xml: nextXml };
+}
+
+/**
+ * Safely deletes a table column (guards single-column tables and gridSpan merges).
+ */
+export function patchDeleteTableColumn(
+  xml: string,
+  tblEl: XmlElement,
+  colIndex: number,
+): { xml: string } {
+  const hasGridSpan = collectDescendants(tblEl, (n) => n.name === 'w:gridSpan').length > 0;
+  if (hasGridSpan) {
+    throw new Error('该表格包含横向合并单元格 (gridSpan)，为防止破坏列网格已禁止直接删列');
+  }
+
+  const rows = findChildren(tblEl, 'w:tr');
+  if (rows.length === 0) throw new Error('Empty table');
+  const firstRowCols = findChildren(rows[0], 'w:tc');
+  if (firstRowCols.length <= 1) throw new Error('表格仅剩 1 列，不能继续删除');
+
+  const patches: XmlPatch[] = [];
+  const tblGrid = findChild(tblEl, 'w:tblGrid');
+  if (tblGrid) {
+    const gridCols = findChildren(tblGrid, 'w:gridCol');
+    const targetGridCol = gridCols[colIndex];
+    if (targetGridCol) patches.push({ start: targetGridCol.start, end: targetGridCol.end, replacement: '' });
+  }
+
+  for (const row of rows) {
+    const cells = findChildren(row, 'w:tc');
+    const target = cells[colIndex];
+    if (target) patches.push({ start: target.start, end: target.end, replacement: '' });
+  }
+
+  const nextXml = applyXmlPatches(xml, patches);
+  assertValidXml(nextXml);
+  return { xml: nextXml };
+}
+
+/**
+ * Applies a standard Word table border preset:
+ * - 'three-line': Academic Chinese three-line table (1.5pt top/bottom, 0.75pt header bottom, no vertical lines)
+ * - 'grid': Clean all-borders grid
+ * - 'borderless': No borders
+ */
+export function patchApplyTablePreset(
+  xml: string,
+  tblEl: XmlElement,
+  preset: 'grid' | 'three-line' | 'borderless',
+): { xml: string } {
+  const bordersXml =
+    preset === 'three-line'
+      ? `<w:tblBorders><w:top w:val="single" w:sz="12" w:space="0" w:color="000000"/><w:bottom w:val="single" w:sz="12" w:space="0" w:color="000000"/><w:left w:val="none" w:sz="0" w:space="0" w:color="auto"/><w:right w:val="none" w:sz="0" w:space="0" w:color="auto"/><w:insideH w:val="none" w:sz="0" w:space="0" w:color="auto"/><w:insideV w:val="none" w:sz="0" w:space="0" w:color="auto"/></w:tblBorders>`
+      : preset === 'borderless'
+        ? `<w:tblBorders><w:top w:val="none" w:sz="0" w:space="0" w:color="auto"/><w:bottom w:val="none" w:sz="0" w:space="0" w:color="auto"/><w:left w:val="none" w:sz="0" w:space="0" w:color="auto"/><w:right w:val="none" w:sz="0" w:space="0" w:color="auto"/><w:insideH w:val="none" w:sz="0" w:space="0" w:color="auto"/><w:insideV w:val="none" w:sz="0" w:space="0" w:color="auto"/></w:tblBorders>`
+        : `<w:tblBorders><w:top w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/><w:bottom w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/><w:left w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/><w:right w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/><w:insideH w:val="single" w:sz="4" w:space="0" w:color="E2E8F0"/><w:insideV w:val="single" w:sz="4" w:space="0" w:color="E2E8F0"/></w:tblBorders>`;
+
+  const patches: XmlPatch[] = [];
+  const tblPr = findChild(tblEl, 'w:tblPr');
+  if (tblPr) {
+    const existingBorders = findChild(tblPr, 'w:tblBorders');
+    if (existingBorders) {
+      patches.push({ start: existingBorders.start, end: existingBorders.end, replacement: bordersXml });
+    } else if (tblPr.selfClosing) {
+      patches.push({ start: tblPr.start, end: tblPr.end, replacement: `<w:tblPr>${bordersXml}</w:tblPr>` });
+    } else {
+      patches.push({ start: tblPr.closeTagStart, end: tblPr.closeTagStart, replacement: bordersXml });
+    }
+  } else {
+    patches.push({ start: tblEl.openTagEnd, end: tblEl.openTagEnd, replacement: `<w:tblPr>${bordersXml}</w:tblPr>` });
+  }
+
+  // Update header row cell borders & shading for three-line / reset for grid
+  const rows = findChildren(tblEl, 'w:tr');
+  if (rows.length > 0) {
+    const headerCells = findChildren(rows[0], 'w:tc');
+    for (const tc of headerCells) {
+      const tcPr = findChild(tc, 'w:tcPr');
+      const headerBottomXml =
+        preset === 'three-line'
+          ? '<w:tcBorders><w:bottom w:val="single" w:sz="6" w:space="0" w:color="000000"/></w:tcBorders>'
+          : '';
+      if (tcPr) {
+        const rawTcPr = xml.slice(tcPr.start, tcPr.end);
+        const parsedTcPr = parseXml(rawTcPr);
+        if (parsedTcPr.root) {
+          const innerPatches: XmlPatch[] = [];
+          const existingTcBorders = findChild(parsedTcPr.root, 'w:tcBorders');
+          if (existingTcBorders) {
+            innerPatches.push({
+              start: existingTcBorders.start,
+              end: existingTcBorders.end,
+              replacement: headerBottomXml,
+            });
+          } else if (headerBottomXml && !parsedTcPr.root.selfClosing) {
+            innerPatches.push({
+              start: parsedTcPr.root.closeTagStart,
+              end: parsedTcPr.root.closeTagStart,
+              replacement: headerBottomXml,
+            });
+          }
+          if (preset === 'three-line') {
+            const shd = findChild(parsedTcPr.root, 'w:shd');
+            if (shd) {
+              innerPatches.push({
+                start: shd.start,
+                end: shd.end,
+                replacement: '<w:shd w:val="clear" w:color="auto" w:fill="auto"/>',
+              });
+            }
+          }
+          if (innerPatches.length > 0) {
+            patches.push({
+              start: tcPr.start,
+              end: tcPr.end,
+              replacement: applyXmlPatches(rawTcPr, innerPatches),
+            });
+          }
+        }
+      } else if (headerBottomXml) {
+        patches.push({
+          start: tc.openTagEnd,
+          end: tc.openTagEnd,
+          replacement: `<w:tcPr>${headerBottomXml}</w:tcPr>`,
+        });
+      }
+    }
+  }
+
+  const nextXml = applyXmlPatches(xml, patches);
+  assertValidXml(nextXml);
+  return { xml: nextXml };
+}
+
+export function patchSetTableCellVerticalAlign(
+  xml: string,
+  tblEl: XmlElement,
+  rowIndex: number,
+  colIndex: number,
+  vAlign: 'top' | 'center' | 'bottom',
+): { xml: string } {
+  const tr = findChildren(tblEl, 'w:tr')[rowIndex];
+  if (!tr) throw new Error(`Row ${rowIndex} not found`);
+  const tc = findChildren(tr, 'w:tc')[colIndex];
+  if (!tc) throw new Error(`Cell (${rowIndex},${colIndex}) not found`);
+
+  const vAlignTag = `<w:vAlign w:val="${vAlign}"/>`;
+  const tcPr = findChild(tc, 'w:tcPr');
+  let nextXml: string;
+  if (tcPr) {
+    const raw = xml.slice(tcPr.start, tcPr.end);
+    const parsed = parseXml(raw);
+    if (!parsed.root) return { xml };
+    const existing = findChild(parsed.root, 'w:vAlign');
+    const updated = existing
+      ? applyXmlPatches(raw, [{ start: existing.start, end: existing.end, replacement: vAlignTag }])
+      : parsed.root.selfClosing
+        ? `<w:tcPr>${vAlignTag}</w:tcPr>`
+        : applyXmlPatches(raw, [{ start: parsed.root.closeTagStart, end: parsed.root.closeTagStart, replacement: vAlignTag }]);
+    nextXml = applyXmlPatches(xml, [{ start: tcPr.start, end: tcPr.end, replacement: updated }]);
+  } else {
+    nextXml = applyXmlPatches(xml, [
+      { start: tc.openTagEnd, end: tc.openTagEnd, replacement: `<w:tcPr>${vAlignTag}</w:tcPr>` },
+    ]);
+  }
+  assertValidXml(nextXml);
+  return { xml: nextXml };
+}
+
+export function patchResizeImage(
+  xml: string,
+  pEl: XmlElement,
+  relId: string,
+  widthPx: number,
+  heightPx: number,
+): { xml: string; changed: boolean } {
+  const drawings = collectDescendants(pEl, (n) => n.name === 'w:drawing');
+  const cx = Math.max(16, Math.round(widthPx)) * 9525;
+  const cy = Math.max(16, Math.round(heightPx)) * 9525;
+  const patches: XmlPatch[] = [];
+
+  for (const d of drawings) {
+    const blip = collectDescendants(d, (n) => n.localName === 'blip')[0];
+    const id = blip ? getAttr(blip, 'embed') ?? getAttr(blip, 'link') : undefined;
+    if (id !== relId) continue;
+
+    for (const ext of collectDescendants(d, (n) => n.localName === 'extent' || n.localName === 'ext')) {
+      if (ext.attrs.cx === undefined || ext.attrs.cy === undefined) continue;
+      const attrs = { ...ext.attrs, cx: String(cx), cy: String(cy) };
+      const attrStr = Object.entries(attrs)
+        .map(([k, v]) => `${k}="${escapeXmlAttr(v)}"`)
+        .join(' ');
+      patches.push({
+        start: ext.start,
+        end: ext.end,
+        replacement: ext.selfClosing ? `<${ext.name} ${attrStr}/>` : `<${ext.name} ${attrStr}>${xml.slice(ext.openTagEnd, ext.closeTagStart)}</${ext.name}>`,
+      });
+    }
+  }
+
+  if (patches.length === 0) return { xml, changed: false };
+  const nextXml = applyXmlPatches(xml, patches);
+  assertValidXml(nextXml);
+  return { xml: nextXml, changed: true };
+}
+
+export function patchDeleteImage(
+  xml: string,
+  pEl: XmlElement,
+  relId: string,
+): { xml: string; changed: boolean } {
+  const runs = collectDescendants(pEl, (n) => n.name === 'w:r');
+  for (const r of runs) {
+    const drawing = findChild(r, 'w:drawing');
+    if (!drawing) continue;
+    const blip = collectDescendants(drawing, (n) => n.localName === 'blip')[0];
+    const id = blip ? getAttr(blip, 'embed') ?? getAttr(blip, 'link') : undefined;
+    if (id !== relId) continue;
+
+    // Remove only the <w:drawing> (or the whole <w:r> if it holds nothing else)
+    const onlyDrawing = r.children.every((c) => c.name === 'w:rPr' || c.name === 'w:drawing');
+    const target = onlyDrawing ? r : drawing;
+    const nextXml = applyXmlPatches(xml, [{ start: target.start, end: target.end, replacement: '' }]);
+    assertValidXml(nextXml);
+    return { xml: nextXml, changed: true };
+  }
+  return { xml, changed: false };
+}
+
+export function patchInsertHyperlinkInParagraph(
+  xml: string,
+  pEl: XmlElement,
+  relId: string,
+  linkText: string,
+): { xml: string } {
+  const hlXml = `<w:hyperlink r:id="${escapeXmlAttr(relId)}" w:history="1"><w:r><w:rPr><w:color w:val="2563EB"/><w:u w:val="single"/></w:rPr>${buildTextTag('w:t', linkText)}</w:r></w:hyperlink>`;
+  const patch: XmlPatch = pEl.selfClosing
+    ? { start: pEl.start, end: pEl.end, replacement: `<${pEl.name}${pEl.rawAttrs}>${hlXml}</${pEl.name}>` }
+    : { start: pEl.closeTagStart, end: pEl.closeTagStart, replacement: hlXml };
+  const nextXml = applyXmlPatches(xml, [patch]);
+  assertValidXml(nextXml);
+  return { xml: nextXml };
+}
+
+export function patchAttachCommentToParagraph(
+  xml: string,
+  pEl: XmlElement,
+  commentId: string,
+): { xml: string } {
+  const pPr = findChild(pEl, 'w:pPr');
+  const startPos = pPr ? pPr.end : pEl.openTagEnd;
+  const startTag = `<w:commentRangeStart w:id="${escapeXmlAttr(commentId)}"/>`;
+  const endTag = `<w:commentRangeEnd w:id="${escapeXmlAttr(commentId)}"/><w:r><w:commentReference w:id="${escapeXmlAttr(commentId)}"/></w:r>`;
+
+  if (pEl.selfClosing) {
+    const nextXml = applyXmlPatches(xml, [
+      {
+        start: pEl.start,
+        end: pEl.end,
+        replacement: `<${pEl.name}${pEl.rawAttrs}>${startTag}${endTag}</${pEl.name}>`,
+      },
+    ]);
+    assertValidXml(nextXml);
+    return { xml: nextXml };
+  }
+
+  const nextXml = applyXmlPatches(xml, [
+    { start: startPos, end: startPos, replacement: startTag },
+    { start: pEl.closeTagStart, end: pEl.closeTagStart, replacement: endTag },
+  ]);
+  assertValidXml(nextXml);
+  return { xml: nextXml };
+}
+
+export function patchRemoveCommentAnchors(xml: string, commentId: string): { xml: string } {
+  const parsed = parseXml(xml);
+  if (!parsed.root) return { xml };
+  const patches: XmlPatch[] = [];
+
+  const nodes = collectDescendants(
+    parsed.root,
+    (n) =>
+      (n.name === 'w:commentRangeStart' ||
+        n.name === 'w:commentRangeEnd' ||
+        n.name === 'w:commentReference') &&
+      getAttr(n, 'id') === commentId,
+  );
+  for (const n of nodes) {
+    patches.push({ start: n.start, end: n.end, replacement: '' });
+  }
+  if (patches.length === 0) return { xml };
+  const nextXml = applyXmlPatches(xml, patches);
+  assertValidXml(nextXml);
+  return { xml: nextXml };
+}
