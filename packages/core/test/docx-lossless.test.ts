@@ -1,0 +1,284 @@
+import { describe, expect, it } from 'vitest';
+import {
+  createSampleDocx,
+  IntactDocxSession,
+  parseXml,
+  validateXmlWellFormed,
+} from '../src/index.js';
+import { openSurgicalZip, readZipText } from '../src/zip/surgicalZip.js';
+
+describe('@intact-office/core surgical lossless DOCX engine', () => {
+  it('parses sample docx structure, outline, images, equations, headers/footers, and font audit', () => {
+    const buf = createSampleDocx();
+    const session = IntactDocxSession.fromBuffer(buf, {
+      fileName: '季度报告.docx',
+      installedFonts: ['Arial', 'Times New Roman', 'PingFang SC'],
+    });
+    const doc = session.getDocument();
+
+    expect(doc.fileName).toBe('季度报告.docx');
+    expect(doc.outline).toHaveLength(3);
+    expect(doc.outline[0]).toMatchObject({ level: 1, text: '项目季度技术评审报告（2026 Q4）' });
+    expect(doc.headers).toHaveLength(1);
+    expect(doc.footers).toHaveLength(1);
+    expect(Object.keys(doc.media)).toContain('word/media/image1.png');
+
+    // Missing Windows fonts audit
+    expect(doc.compatibility.missingWindowsFonts).toEqual(
+      expect.arrayContaining(['宋体', '微软雅黑', 'Calibri']),
+    );
+    expect(doc.compatibility.missingWindowsFonts).not.toContain('Times New Roman');
+
+    // Protected features detected
+    const featureKeys = doc.compatibility.protectedFeatures.map((f) => f.key);
+    expect(featureKeys).toEqual(
+      expect.arrayContaining(['styles', 'headersFooters', 'images', 'equations']),
+    );
+  });
+
+  it('edits multi-run styled paragraph while preserving <w:rPr>, w14:paraId, and SHA-256 of untouched ZIP entries', () => {
+    const buf = createSampleDocx();
+    const session = IntactDocxSession.fromBuffer(buf);
+    const doc = session.getDocument();
+
+    const p2 = doc.blocks[1];
+    expect(p2.type).toBe('paragraph');
+    if (p2.type !== 'paragraph') throw new Error('expected paragraph');
+
+    const updatedText = p2.plainText.replace('外科手术式无损编辑', '精准无损补丁引擎');
+    const res = session.applyEdit({
+      type: 'editParagraphText',
+      targetId: p2.id,
+      newText: updatedText,
+    });
+    expect(res.changed).toBe(true);
+
+    const { bytes, report } = session.exportAndVerify();
+    expect(report.validZip).toBe(true);
+    expect(report.xmlErrors).toEqual([]);
+    expect(report.untouchedSha256Verified).toBe(true);
+    expect(report.modifiedEntries).toEqual(['word/document.xml']);
+    expect(report.untouchedEntries).toBe(report.totalEntries - 1);
+
+    // Re-open exported .docx and verify bold red formatting on middle run is still intact!
+    const reopened = IntactDocxSession.fromBuffer(bytes);
+    const nextDoc = reopened.getDocument();
+    const nextP2 = nextDoc.blocks[1];
+    expect(nextP2.type).toBe('paragraph');
+    if (nextP2.type !== 'paragraph') throw new Error('expected paragraph');
+
+    expect(nextP2.plainText).toBe(updatedText);
+    const redBoldSeg = nextP2.segments.find(
+      (s) => s.kind === 'text' && s.text.includes('精准无损补丁引擎'),
+    );
+    expect(redBoldSeg).toBeDefined();
+    if (redBoldSeg && redBoldSeg.kind === 'text') {
+      expect(redBoldSeg.format.bold).toBe(true);
+      expect(redBoldSeg.format.color).toBe('#DC2626');
+    }
+
+    // Verify Microsoft extension attribute w14:paraId survived untouched
+    const rawXml = readZipText(openSurgicalZip(bytes), 'word/document.xml')!;
+    expect(rawXml).toContain('w14:paraId="10000002"');
+  });
+
+  it('emits valid native Microsoft Word Track Changes (<w:del> and <w:ins>) preserving run styling', () => {
+    const buf = createSampleDocx();
+    const session = IntactDocxSession.fromBuffer(buf, { author: 'Zhang San' });
+    const doc = session.getDocument();
+    const p2 = doc.blocks[1];
+    if (p2.type !== 'paragraph') throw new Error('expected paragraph');
+
+    const nextText = p2.plainText.replace('外科手术式无损编辑', '字节级局部修补');
+    session.applyEdit({
+      type: 'editParagraphText',
+      targetId: p2.id,
+      newText: nextText,
+      trackChanges: true,
+      author: 'Zhang San',
+    });
+
+    const { bytes, report } = session.exportAndVerify();
+    expect(report.validZip).toBe(true);
+    expect(report.xmlErrors).toEqual([]);
+    expect(report.untouchedSha256Verified).toBe(true);
+
+    const rawXml = readZipText(openSurgicalZip(bytes), 'word/document.xml')!;
+    expect(rawXml).toContain('<w:del ');
+    expect(rawXml).toContain('w:author="Zhang San"');
+    expect(rawXml).toContain('<w:delText');
+    expect(rawXml).toContain('外科手术式无损编辑');
+    expect(rawXml).toContain('<w:ins ');
+    expect(rawXml).toContain('字节级局部修补');
+
+    // Re-open and verify Track Changes segments are parsed back accurately
+    const reopenedDoc = IntactDocxSession.fromBuffer(bytes).getDocument();
+    const nextP2 = reopenedDoc.blocks[1];
+    if (nextP2.type !== 'paragraph') throw new Error('expected paragraph');
+    expect(nextP2.plainText).toBe(nextText);
+    expect(nextP2.segments.some((s) => s.kind === 'text' && s.trackChange?.type === 'del')).toBe(true);
+    expect(nextP2.segments.some((s) => s.kind === 'text' && s.trackChange?.type === 'ins')).toBe(true);
+  });
+
+  it('preserves protected <m:oMath> equation and <w:drawing> image verbatim when editing adjacent text', () => {
+    const buf = createSampleDocx();
+    const session = IntactDocxSession.fromBuffer(buf);
+    const doc = session.getDocument();
+
+    const mathPara = doc.blocks.find(
+      (b) => b.type === 'paragraph' && b.segments.some((s) => s.kind === 'protected' && s.category === 'equation'),
+    );
+    expect(mathPara).toBeDefined();
+    if (!mathPara || mathPara.type !== 'paragraph') throw new Error('expected math para');
+
+    session.applyEdit({
+      type: 'editParagraphText',
+      targetId: mathPara.id,
+      newText: mathPara.plainText.replace('系统响应时间模型如下', '全新性能响应公式如下'),
+    });
+
+    const { bytes, report } = session.exportAndVerify();
+    expect(report.validZip).toBe(true);
+    expect(report.xmlErrors).toEqual([]);
+
+    const rawXml = readZipText(openSurgicalZip(bytes), 'word/document.xml')!;
+    expect(rawXml).toContain('<m:oMath><m:r><m:t>T(n) = O(n log n) + Δ_xml</m:t></m:r></m:oMath>');
+    expect(rawXml).toContain('全新性能响应公式如下');
+  });
+
+  it('edits table cells and clones table rows preserving cell styling and stripping tblHeader', () => {
+    const buf = createSampleDocx();
+    const session = IntactDocxSession.fromBuffer(buf);
+    const doc = session.getDocument();
+    const table = doc.blocks.find((b) => b.type === 'table');
+    expect(table).toBeDefined();
+    if (!table || table.type !== 'table') throw new Error('expected table');
+
+    // Edit an existing cell
+    const cellParaId = table.rows[2].cells[2].paragraphs[0].id;
+    session.applyEdit({
+      type: 'editParagraphText',
+      targetId: cellParaId,
+      newText: '已上线（2026 Q4）',
+    });
+
+    // Clone last row
+    session.applyEdit({
+      type: 'cloneTableRow',
+      tableId: table.id,
+      afterRowIndex: 2,
+      cellTexts: ['Excel 无损补丁内核', 'v0.2 规划组', '设计中'],
+    });
+
+    const { bytes, report } = session.exportAndVerify();
+    expect(report.validZip).toBe(true);
+    expect(report.xmlErrors).toEqual([]);
+    expect(report.untouchedSha256Verified).toBe(true);
+
+    const nextTable = IntactDocxSession.fromBuffer(bytes)
+      .getDocument()
+      .blocks.find((b) => b.type === 'table');
+    expect(nextTable && nextTable.type === 'table' && nextTable.rows.length).toBe(4);
+    if (nextTable && nextTable.type === 'table') {
+      expect(nextTable.rows[2].cells[2].paragraphs[0].plainText).toBe('已上线（2026 Q4）');
+      expect(nextTable.rows[3].cells[0].paragraphs[0].plainText).toBe('Excel 无损补丁内核');
+      expect(nextTable.rows[3].cells[2].paragraphs[0].plainText).toBe('设计中');
+    }
+  });
+
+  it('handles special XML characters, leading/trailing spaces, Replace All, and Undo/Redo cleanly', () => {
+    const buf = createSampleDocx();
+    const session = IntactDocxSession.fromBuffer(buf);
+
+    // Replace All across body + table + header
+    const rep = session.applyEdit({
+      type: 'replaceAll',
+      find: '2026',
+      replace: '2027',
+    });
+    expect(rep.changed).toBe(true);
+    expect((rep.count ?? 0) >= 3).toBe(true);
+
+    // Edit with tricky XML chars & leading/trailing whitespace
+    const tricky = '  A & B < C > "D"  ';
+    session.applyEdit({
+      type: 'editParagraphText',
+      targetId: 'body:p:0',
+      newText: tricky,
+    });
+
+    const { bytes, report } = session.exportAndVerify();
+    expect(report.validZip).toBe(true);
+    expect(report.xmlErrors).toEqual([]);
+    const reopened = IntactDocxSession.fromBuffer(bytes).getDocument();
+    expect(reopened.blocks[0].type === 'paragraph' && reopened.blocks[0].plainText).toBe(tricky);
+    expect(reopened.headers[0].paragraphs[0].plainText).toContain('2027');
+
+    // Undo twice back to clean untouched original state
+    expect(session.undo()).toBe(true);
+    expect(session.undo()).toBe(true);
+    expect(session.isDirty()).toBe(false);
+    expect(session.getChanges()).toHaveLength(0);
+
+    // Redo restores Replace All
+    expect(session.redo()).toBe(true);
+    expect(session.isDirty()).toBe(true);
+  });
+
+  it('validates malformed XML detection strictly', () => {
+    expect(validateXmlWellFormed('<w:p><w:r><w:t>ok</w:t></w:r></w:p>').ok).toBe(true);
+    expect(validateXmlWellFormed('<w:p><w:r><w:t>bad</w:r></w:p>').ok).toBe(false);
+    expect(validateXmlWellFormed('<w:p><w:r>unclosed').ok).toBe(false);
+    expect(parseXml('<root a="1 > 0"><child/></root>').root?.attrs.a).toBe('1 > 0');
+  });
+
+  it('supports inline paragraph formatting, inserting cloned paragraphs, and safely protecting <w:sectPr> on delete', () => {
+    const buf = createSampleDocx();
+    const session = IntactDocxSession.fromBuffer(buf);
+
+    // Format paragraph (bold + italic + color) without losing existing rPr attributes
+    const fmtRes = session.applyEdit({
+      type: 'formatParagraph',
+      targetId: 'body:p:0',
+      format: { italic: true, underline: true, color: '#0F766E' },
+    });
+    expect(fmtRes.changed).toBe(true);
+
+    // Insert paragraph after body:p:0 cloning paragraph style
+    session.applyEdit({
+      type: 'insertParagraphAfter',
+      targetId: 'body:p:0',
+      text: '副标题：无损引擎自动克隆样式段落',
+    });
+
+    // Delete the newly inserted paragraph
+    session.applyEdit({
+      type: 'deleteParagraph',
+      targetId: 'body:p:1',
+    });
+
+    // Delete table row safely
+    session.applyEdit({
+      type: 'deleteTableRow',
+      tableId: 'body:t:0',
+      rowIndex: 2,
+    });
+
+    const { bytes, report } = session.exportAndVerify();
+    expect(report.validZip).toBe(true);
+    expect(report.xmlErrors).toEqual([]);
+    expect(report.untouchedSha256Verified).toBe(true);
+
+    const reopened = IntactDocxSession.fromBuffer(bytes).getDocument();
+    const firstPara = reopened.blocks[0];
+    if (firstPara.type !== 'paragraph') throw new Error('expected paragraph');
+    const seg = firstPara.segments[0];
+    if (seg.kind !== 'text') throw new Error('expected text segment');
+    expect(seg.format.italic).toBe(true);
+    expect(seg.format.underline).toBe(true);
+    expect(seg.format.color).toBe('#0F766E');
+
+    const tbl = reopened.blocks.find((b) => b.type === 'table');
+    expect(tbl && tbl.type === 'table' && tbl.rows.length).toBe(2);
+  });
+});

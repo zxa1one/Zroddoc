@@ -1,0 +1,749 @@
+import type {
+  CompatibilityReport,
+  DocBlock,
+  DocxDocumentModel,
+  FontAuditItem,
+  HeaderFooterPart,
+  MediaAsset,
+  OutlineItem,
+  ParagraphBlock,
+  ParagraphSegment,
+  ProtectedFeatureItem,
+  RunFormat,
+  TableBlock,
+  TableCellModel,
+  TableRowModel,
+} from '../types.js';
+import {
+  collectDescendants,
+  findChild,
+  findChildren,
+  getAttr,
+  parseXml,
+  type XmlElement,
+} from '../xml/surgicalXml.js';
+import {
+  bytesToBase64,
+  readZipText,
+  type SurgicalZipArchive,
+} from '../zip/surgicalZip.js';
+import {
+  matchWindowsStandardFont,
+  mergeRunFormats,
+  normalizeHexColor,
+  parseFontTableNames,
+  parseNumberingXml,
+  parsePageSetup,
+  parseParagraphProperties,
+  parseRelationshipsXml,
+  parseRunProperties,
+  parseStylesXml,
+  resolveStyleChain,
+  twipsToPt,
+  type NumberingInfo,
+  type RelationshipMap,
+} from './styles.js';
+
+export interface ParseDocxOptions {
+  fileName?: string;
+  installedFonts?: string[];
+  /** Overridden XML strings (in-memory edited parts). */
+  xmlOverrides?: Map<string, string>;
+}
+
+const MIME_BY_EXT: Record<string, string> = {
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  gif: 'image/gif',
+  webp: 'image/webp',
+  svg: 'image/svg+xml',
+  bmp: 'image/bmp',
+};
+
+function resolveMediaPath(partPath: string, target: string): string {
+  if (target.startsWith('/')) return target.slice(1);
+  const dir = partPath.includes('/') ? partPath.slice(0, partPath.lastIndexOf('/') + 1) : '';
+  const combined = dir + target;
+  const parts: string[] = [];
+  for (const seg of combined.split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') parts.pop();
+    else parts.push(seg);
+  }
+  return parts.join('/');
+}
+
+function getRelsPathForPart(partPath: string): string {
+  const slash = partPath.lastIndexOf('/');
+  if (slash === -1) return `_rels/${partPath}.rels`;
+  return `${partPath.slice(0, slash)}/_rels/${partPath.slice(slash + 1)}.rels`;
+}
+
+function extractMathPreview(mathEl: XmlElement): string {
+  const texts = collectDescendants(mathEl, (n) => n.localName === 't').map((n) => n.directText);
+  const joined = texts.join('').trim();
+  return joined ? `公式: ${joined.slice(0, 48)}` : '数学公式 (OMML)';
+}
+
+function emuToPx(val: string | undefined): number | undefined {
+  if (!val) return undefined;
+  const n = Number.parseFloat(val);
+  if (!Number.isFinite(n) || n <= 0) return undefined;
+  return Math.round(n / 9525);
+}
+
+interface ParseContext {
+  archive: SurgicalZipArchive;
+  docDefaults: ReturnType<typeof parseStylesXml>['docDefaults'];
+  styles: ReturnType<typeof parseStylesXml>['styles'];
+  numbering: NumberingInfo;
+  listCounters: Map<string, number>;
+  usedFonts: Set<string>;
+  media: Record<string, MediaAsset>;
+  protectedCounts: {
+    equations: number;
+    fields: number;
+    drawings: number;
+    comments: number;
+    footnotes: number;
+    contentControls: number;
+    images: number;
+    trackChanges: number;
+  };
+}
+
+function ensureMediaAsset(ctx: ParseContext, mediaPath: string): MediaAsset | undefined {
+  if (ctx.media[mediaPath]) return ctx.media[mediaPath];
+  const raw = ctx.archive.entries.get(mediaPath);
+  if (!raw) return undefined;
+  const ext = mediaPath.split('.').pop()?.toLowerCase() ?? '';
+  const mime = MIME_BY_EXT[ext];
+  if (!mime) return undefined;
+  // Cap inline base64 preview at 8MB per image to keep renderer snappy
+  if (raw.byteLength > 8 * 1024 * 1024) return undefined;
+  const asset: MediaAsset = {
+    path: mediaPath,
+    mimeType: mime,
+    dataUrl: `data:${mime};base64,${bytesToBase64(raw)}`,
+    byteLength: raw.byteLength,
+  };
+  ctx.media[mediaPath] = asset;
+  return asset;
+}
+
+function recordFontsFromFormat(ctx: ParseContext, fmt: RunFormat): void {
+  if (fmt.fontFamily) ctx.usedFonts.add(fmt.fontFamily);
+  if (fmt.eastAsiaFont) ctx.usedFonts.add(fmt.eastAsiaFont);
+}
+
+function parseRunElement(
+  runEl: XmlElement,
+  baseFormat: RunFormat,
+  rels: RelationshipMap,
+  partPath: string,
+  ctx: ParseContext,
+  trackChange?: { type: 'ins' | 'del'; id?: string; author?: string; date?: string },
+  hyperlink?: string,
+): { segments: ParagraphSegment[]; plainText: string; hasProtected: boolean } {
+  const rPr = parseRunProperties(findChild(runEl, 'w:rPr'));
+  const format = mergeRunFormats(baseFormat, rPr);
+  recordFontsFromFormat(ctx, format);
+
+  const segments: ParagraphSegment[] = [];
+  let plainText = '';
+  let hasProtected = false;
+
+  for (const child of runEl.children) {
+    if (child.name === 'w:t' || child.localName === 't') {
+      const text = child.directText;
+      if (text.length > 0) {
+        segments.push({ kind: 'text', text, format, trackChange, hyperlink });
+        if (trackChange?.type !== 'del') {
+          plainText += text;
+        }
+      }
+    } else if (child.name === 'w:delText' || child.localName === 'delText') {
+      const text = child.directText;
+      if (text.length > 0) {
+        segments.push({
+          kind: 'text',
+          text,
+          format,
+          trackChange: trackChange ?? { type: 'del' },
+          hyperlink,
+        });
+      }
+    } else if (child.name === 'w:br') {
+      const brType = getAttr(child, 'type');
+      if (brType === 'page') {
+        segments.push({ kind: 'break', breakType: 'page' });
+      } else {
+        segments.push({ kind: 'break', breakType: 'line' });
+        if (trackChange?.type !== 'del') plainText += '\n';
+      }
+    } else if (child.name === 'w:tab') {
+      segments.push({ kind: 'break', breakType: 'tab' });
+      if (trackChange?.type !== 'del') plainText += '\t';
+    } else if (child.name === 'w:drawing' || child.name === 'w:pict') {
+      hasProtected = true;
+      const blip = collectDescendants(child, (n) => n.localName === 'blip')[0];
+      const imagedata = !blip ? collectDescendants(child, (n) => n.localName === 'imagedata')[0] : undefined;
+      const relId = blip ? getAttr(blip, 'embed') ?? getAttr(blip, 'link') : imagedata ? getAttr(imagedata, 'id') : undefined;
+      const extent = collectDescendants(child, (n) => n.localName === 'extent')[0];
+      const docPr = collectDescendants(child, (n) => n.localName === 'docPr')[0];
+
+      if (relId && rels.byId.has(relId)) {
+        const rel = rels.byId.get(relId)!;
+        const mediaPath = resolveMediaPath(partPath, rel.target);
+        const asset = ensureMediaAsset(ctx, mediaPath);
+        if (asset) {
+          ctx.protectedCounts.images++;
+          segments.push({
+            kind: 'image',
+            relId,
+            mediaPath,
+            widthPx: emuToPx(extent ? getAttr(extent, 'cx') : undefined),
+            heightPx: emuToPx(extent ? getAttr(extent, 'cy') : undefined),
+            alt: docPr ? getAttr(docPr, 'descr') ?? getAttr(docPr, 'name') : undefined,
+          });
+          continue;
+        }
+      }
+      ctx.protectedCounts.drawings++;
+      segments.push({
+        kind: 'protected',
+        category: 'drawing',
+        label: docPr ? `图形/图表: ${getAttr(docPr, 'name') ?? 'Drawing'}` : '受保护图形/图表',
+      });
+    } else if (child.name === 'w:footnoteReference' || child.name === 'w:endnoteReference') {
+      hasProtected = true;
+      ctx.protectedCounts.footnotes++;
+      const noteId = getAttr(child, 'id') ?? '';
+      segments.push({ kind: 'protected', category: 'footnote', label: `脚注[${noteId}]` });
+    } else if (child.name === 'w:commentReference') {
+      hasProtected = true;
+      ctx.protectedCounts.comments++;
+      const cid = getAttr(child, 'id') ?? '';
+      segments.push({ kind: 'protected', category: 'comment', label: `批注#${cid}` });
+    } else if (child.name === 'w:fldChar') {
+      if (getAttr(child, 'fldCharType') === 'begin') {
+        hasProtected = true;
+        ctx.protectedCounts.fields++;
+      }
+    } else if (child.name === 'w:object') {
+      hasProtected = true;
+      ctx.protectedCounts.drawings++;
+      segments.push({ kind: 'protected', category: 'other', label: '嵌入对象 (OLE)' });
+    }
+  }
+
+  return { segments, plainText, hasProtected };
+}
+
+function resolveListMarker(
+  numId: string | undefined,
+  ilvl: string | undefined,
+  ctx: ParseContext,
+): string | undefined {
+  if (!numId || numId === '0') return undefined;
+  const level = ilvl ?? '0';
+  const absId = ctx.numbering.numToAbstract.get(numId);
+  const lvlDef = absId ? ctx.numbering.abstractLevels.get(absId)?.get(level) : undefined;
+  if (!lvlDef) return '•';
+  if (lvlDef.numFmt === 'bullet') {
+    return level === '0' ? '•' : level === '1' ? '◦' : '▪';
+  }
+  const counterKey = `${numId}:${level}`;
+  const next = (ctx.listCounters.get(counterKey) ?? 0) + 1;
+  ctx.listCounters.set(counterKey, next);
+  return `${next}.`;
+}
+
+export function parseParagraphElement(
+  pEl: XmlElement,
+  id: string,
+  partPath: string,
+  rels: RelationshipMap,
+  ctx: ParseContext,
+): ParagraphBlock {
+  const pPrEl = findChild(pEl, 'w:pPr');
+  const pProps = parseParagraphProperties(pPrEl);
+  const styleDef = resolveStyleChain(pProps.styleId, ctx.styles);
+  const pPrRunFmt = parseRunProperties(pPrEl ? findChild(pPrEl, 'w:rPr') : undefined);
+  const defaultFormat = mergeRunFormats(ctx.docDefaults.runFormat, styleDef?.runFormat, pPrRunFmt);
+  recordFontsFromFormat(ctx, defaultFormat);
+
+  const segments: ParagraphSegment[] = [];
+  let plainText = '';
+  let hasProtected = false;
+  const hasSectionBreak = Boolean(pPrEl && findChild(pPrEl, 'w:sectPr'));
+
+  const walkInline = (
+    container: XmlElement,
+    trackChange?: { type: 'ins' | 'del'; id?: string; author?: string; date?: string },
+    hyperlink?: string,
+  ) => {
+    for (const child of container.children) {
+      if (child.name === 'w:pPr') continue;
+      if (child.name === 'w:r') {
+        const res = parseRunElement(child, defaultFormat, rels, partPath, ctx, trackChange, hyperlink);
+        segments.push(...res.segments);
+        plainText += res.plainText;
+        if (res.hasProtected) hasProtected = true;
+      } else if (child.name === 'w:hyperlink') {
+        const relId = getAttr(child, 'id');
+        const href = relId ? rels.byId.get(relId)?.target : undefined;
+        walkInline(child, trackChange, href ?? '#');
+      } else if (child.name === 'w:ins') {
+        ctx.protectedCounts.trackChanges++;
+        walkInline(
+          child,
+          {
+            type: 'ins',
+            id: getAttr(child, 'id'),
+            author: getAttr(child, 'author'),
+            date: getAttr(child, 'date'),
+          },
+          hyperlink,
+        );
+      } else if (child.name === 'w:del') {
+        ctx.protectedCounts.trackChanges++;
+        walkInline(
+          child,
+          {
+            type: 'del',
+            id: getAttr(child, 'id'),
+            author: getAttr(child, 'author'),
+            date: getAttr(child, 'date'),
+          },
+          hyperlink,
+        );
+      } else if (child.localName === 'oMath' || child.localName === 'oMathPara') {
+        hasProtected = true;
+        ctx.protectedCounts.equations++;
+        segments.push({
+          kind: 'protected',
+          category: 'equation',
+          label: extractMathPreview(child),
+        });
+      } else if (child.name === 'w:sdt') {
+        hasProtected = true;
+        ctx.protectedCounts.contentControls++;
+        const content = findChild(child, 'w:sdtContent');
+        if (content) walkInline(content, trackChange, hyperlink);
+      } else if (child.name === 'w:fldSimple') {
+        hasProtected = true;
+        ctx.protectedCounts.fields++;
+        walkInline(child, trackChange, hyperlink);
+      } else if (child.name === 'w:smartTag') {
+        walkInline(child, trackChange, hyperlink);
+      }
+    }
+  };
+
+  walkInline(pEl);
+
+  const outlineLevel = pProps.outlineLevel ?? styleDef?.outlineLevel;
+  const listMarker = resolveListMarker(pProps.numId, pProps.ilvl, ctx);
+
+  return {
+    type: 'paragraph',
+    id,
+    partPath,
+    styleId: pProps.styleId,
+    styleName: styleDef?.name,
+    outlineLevel,
+    listMarker,
+    align: pProps.align ?? styleDef?.align,
+    indentFirstLinePt: pProps.indentFirstLinePt ?? styleDef?.indentFirstLinePt,
+    indentLeftPt: pProps.indentLeftPt ?? styleDef?.indentLeftPt,
+    spaceBeforePt: pProps.spaceBeforePt ?? styleDef?.spaceBeforePt,
+    spaceAfterPt: pProps.spaceAfterPt ?? styleDef?.spaceAfterPt ?? ctx.docDefaults.spaceAfterPt,
+    lineHeight: pProps.lineHeight ?? styleDef?.lineHeight ?? ctx.docDefaults.lineHeight ?? 1.45,
+    pageBreakBefore: pProps.pageBreakBefore,
+    hasSectionBreak,
+    hasProtectedNodes: hasProtected,
+    segments,
+    plainText,
+    defaultFormat,
+  };
+}
+
+function parseTableElement(
+  tblEl: XmlElement,
+  tableId: string,
+  partPath: string,
+  rels: RelationshipMap,
+  ctx: ParseContext,
+): TableBlock {
+  const tblPr = findChild(tblEl, 'w:tblPr');
+  let tableBorderColor: string | undefined;
+  if (tblPr) {
+    const borders = findChild(tblPr, 'w:tblBorders');
+    const top = borders ? findChild(borders, 'w:top') ?? findChild(borders, 'w:insideH') : undefined;
+    tableBorderColor = normalizeHexColor(top ? getAttr(top, 'color') : undefined);
+  }
+
+  const trEls = findChildren(tblEl, 'w:tr');
+  const rows: TableRowModel[] = [];
+
+  for (let rIdx = 0; rIdx < trEls.length; rIdx++) {
+    const tr = trEls[rIdx];
+    const trPr = findChild(tr, 'w:trPr');
+    const isHeader = Boolean(trPr && findChild(trPr, 'w:tblHeader')) || rIdx === 0;
+    const tcEls = findChildren(tr, 'w:tc');
+    const cells: TableCellModel[] = [];
+    let hasVerticalMerge = false;
+
+    for (let cIdx = 0; cIdx < tcEls.length; cIdx++) {
+      const tc = tcEls[cIdx];
+      const tcPr = findChild(tc, 'w:tcPr');
+      const gridSpanEl = tcPr ? findChild(tcPr, 'w:gridSpan') : undefined;
+      const colSpan = Math.max(1, Number.parseInt(gridSpanEl ? getAttr(gridSpanEl, 'val') ?? '1' : '1', 10) || 1);
+
+      const vMergeEl = tcPr ? findChild(tcPr, 'w:vMerge') : undefined;
+      const vMergeVal = vMergeEl ? getAttr(vMergeEl, 'val') : undefined;
+      const isVMergeContinue = Boolean(vMergeEl && vMergeVal !== 'restart');
+      if (vMergeEl) hasVerticalMerge = true;
+
+      const shdEl = tcPr ? findChild(tcPr, 'w:shd') : undefined;
+      const shadingColor = normalizeHexColor(shdEl ? getAttr(shdEl, 'fill') : undefined);
+
+      const tcW = tcPr ? findChild(tcPr, 'w:tcW') : undefined;
+      const widthPt = tcW && getAttr(tcW, 'type') !== 'pct' ? twipsToPt(getAttr(tcW, 'w')) : undefined;
+
+      const vAlignEl = tcPr ? findChild(tcPr, 'w:vAlign') : undefined;
+      const vAlignRaw = vAlignEl ? getAttr(vAlignEl, 'val') : undefined;
+      const verticalAlign: TableCellModel['verticalAlign'] =
+        vAlignRaw === 'center' || vAlignRaw === 'bottom' ? vAlignRaw : 'top';
+
+      const cellParagraphs: ParagraphBlock[] = [];
+      const pEls = findChildren(tc, 'w:p');
+      for (let pIdx = 0; pIdx < pEls.length; pIdx++) {
+        const pid = `${tableId}:r:${rIdx}:c:${cIdx}:p:${pIdx}`;
+        cellParagraphs.push(parseParagraphElement(pEls[pIdx], pid, partPath, rels, ctx));
+      }
+
+      cells.push({
+        id: `${tableId}:r:${rIdx}:c:${cIdx}`,
+        colSpan,
+        rowSpan: 1,
+        vMergedContinuation: isVMergeContinue,
+        shadingColor,
+        borderColor: tableBorderColor,
+        widthPt,
+        verticalAlign,
+        paragraphs: cellParagraphs,
+      });
+    }
+
+    rows.push({
+      id: `${tableId}:r:${rIdx}`,
+      rowIndex: rIdx,
+      isHeader,
+      hasVerticalMerge,
+      cells,
+    });
+  }
+
+  // Compute accurate rowSpan for vertically merged cells
+  for (let r = 0; r < rows.length; r++) {
+    let colCursor = 0;
+    for (const cell of rows[r].cells) {
+      if (!cell.vMergedContinuation) {
+        let span = 1;
+        for (let nr = r + 1; nr < rows.length; nr++) {
+          let nextCol = 0;
+          let matchedContinuation = false;
+          for (const nextCell of rows[nr].cells) {
+            if (nextCol === colCursor && nextCell.vMergedContinuation) {
+              matchedContinuation = true;
+              break;
+            }
+            nextCol += nextCell.colSpan;
+          }
+          if (matchedContinuation) span++;
+          else break;
+        }
+        cell.rowSpan = span;
+      }
+      colCursor += cell.colSpan;
+    }
+  }
+
+  return {
+    type: 'table',
+    id: tableId,
+    partPath,
+    borderColor: tableBorderColor,
+    rows,
+  };
+}
+
+function getPartXml(archive: SurgicalZipArchive, partPath: string, overrides?: Map<string, string>): string | null {
+  if (overrides?.has(partPath)) return overrides.get(partPath)!;
+  return readZipText(archive, partPath);
+}
+
+function countWordsAndChars(blocks: DocBlock[]): { paragraphs: number; tables: number; words: number; characters: number } {
+  let paragraphs = 0;
+  let tables = 0;
+  let words = 0;
+  let characters = 0;
+
+  const countText = (text: string) => {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    characters += trimmed.replace(/\s+/g, '').length;
+    const cjk = (trimmed.match(/[\u4e00-\u9fff\u3400-\u4dbf]/g) ?? []).length;
+    const latin = (trimmed.replace(/[\u4e00-\u9fff\u3400-\u4dbf]/g, ' ').match(/[A-Za-z0-9_'-]+/g) ?? []).length;
+    words += cjk + latin;
+  };
+
+  for (const b of blocks) {
+    if (b.type === 'paragraph') {
+      paragraphs++;
+      countText(b.plainText);
+    } else {
+      tables++;
+      for (const row of b.rows) {
+        for (const cell of row.cells) {
+          for (const p of cell.paragraphs) {
+            paragraphs++;
+            countText(p.plainText);
+          }
+        }
+      }
+    }
+  }
+
+  return { paragraphs, tables, words, characters };
+}
+
+export function parseDocxArchive(
+  archive: SurgicalZipArchive,
+  options: ParseDocxOptions = {},
+): DocxDocumentModel {
+  const docXml = getPartXml(archive, 'word/document.xml', options.xmlOverrides);
+  if (!docXml) {
+    throw new Error('Invalid .docx file: missing word/document.xml');
+  }
+
+  const parsedDoc = parseXml(docXml);
+  if (!parsedDoc.root) {
+    throw new Error(`Failed to parse word/document.xml: ${parsedDoc.error ?? 'Unknown XML error'}`);
+  }
+
+  const bodyEl = findChild(parsedDoc.root, 'w:body');
+  if (!bodyEl) {
+    throw new Error('Invalid word/document.xml: missing <w:body>');
+  }
+
+  const { docDefaults, styles } = parseStylesXml(getPartXml(archive, 'word/styles.xml', options.xmlOverrides));
+  const numbering = parseNumberingXml(getPartXml(archive, 'word/numbering.xml', options.xmlOverrides));
+  const mainRels = parseRelationshipsXml(
+    getPartXml(archive, 'word/_rels/document.xml.rels', options.xmlOverrides),
+  );
+  const fontTableNames = parseFontTableNames(
+    getPartXml(archive, 'word/fontTable.xml', options.xmlOverrides),
+  );
+
+  const ctx: ParseContext = {
+    archive,
+    docDefaults,
+    styles,
+    numbering,
+    listCounters: new Map(),
+    usedFonts: new Set(fontTableNames),
+    media: {},
+    protectedCounts: {
+      equations: 0,
+      fields: 0,
+      drawings: 0,
+      comments: 0,
+      footnotes: 0,
+      contentControls: 0,
+      images: 0,
+      trackChanges: 0,
+    },
+  };
+
+  const blocks: DocBlock[] = [];
+  const outline: OutlineItem[] = [];
+  let pCounter = 0;
+  let tCounter = 0;
+
+  const walkBodyChildren = (container: XmlElement) => {
+    for (const child of container.children) {
+      if (child.name === 'w:p') {
+        const pid = `body:p:${pCounter++}`;
+        const pBlock = parseParagraphElement(child, pid, 'word/document.xml', mainRels, ctx);
+        blocks.push(pBlock);
+        if (pBlock.outlineLevel !== undefined && pBlock.plainText.trim()) {
+          outline.push({
+            id: pBlock.id,
+            level: pBlock.outlineLevel + 1,
+            text: pBlock.plainText.trim(),
+          });
+        }
+      } else if (child.name === 'w:tbl') {
+        const tid = `body:t:${tCounter++}`;
+        blocks.push(parseTableElement(child, tid, 'word/document.xml', mainRels, ctx));
+      } else if (child.name === 'w:sdt') {
+        ctx.protectedCounts.contentControls++;
+        const sdtContent = findChild(child, 'w:sdtContent');
+        if (sdtContent) walkBodyChildren(sdtContent);
+      }
+    }
+  };
+
+  walkBodyChildren(bodyEl);
+
+  const sectPr = findChild(bodyEl, 'w:sectPr');
+  const pageSetup = parsePageSetup(sectPr);
+
+  // Parse headers and footers
+  const headers: HeaderFooterPart[] = [];
+  const footers: HeaderFooterPart[] = [];
+
+  for (const path of archive.originalOrder) {
+    const isHeader = /^word\/header\d*\.xml$/i.test(path);
+    const isFooter = /^word\/footer\d*\.xml$/i.test(path);
+    if (!isHeader && !isFooter) continue;
+    const hfXml = getPartXml(archive, path, options.xmlOverrides);
+    if (!hfXml) continue;
+    const parsedHf = parseXml(hfXml);
+    if (!parsedHf.root) continue;
+    const hfRels = parseRelationshipsXml(getPartXml(archive, getRelsPathForPart(path), options.xmlOverrides));
+    const hfParas: ParagraphBlock[] = [];
+    const pEls = findChildren(parsedHf.root, 'w:p');
+    const shortName = path.replace(/^word\//, '');
+    for (let i = 0; i < pEls.length; i++) {
+      const pid = `${isHeader ? 'hdr' : 'ftr'}:${shortName}:p:${i}`;
+      hfParas.push(parseParagraphElement(pEls[i], pid, path, hfRels, ctx));
+    }
+    const nonEmpty = hfParas.some((p) => p.plainText.trim().length > 0);
+    if (nonEmpty) {
+      const item: HeaderFooterPart = {
+        partPath: path,
+        kind: isHeader ? 'header' : 'footer',
+        label: isHeader ? `页眉 (${shortName})` : `页脚 (${shortName})`,
+        paragraphs: hfParas,
+      };
+      if (isHeader) headers.push(item);
+      else footers.push(item);
+    }
+  }
+
+  // Build Windows compatibility audit
+  const installedSet = options.installedFonts
+    ? new Set(options.installedFonts.map((f) => f.toLowerCase()))
+    : null;
+
+  const fonts: FontAuditItem[] = [];
+  const missingWindowsFonts: string[] = [];
+  const seenFontKeys = new Set<string>();
+
+  for (const rawName of ctx.usedFonts) {
+    const trimmed = rawName.trim();
+    if (!trimmed || seenFontKeys.has(trimmed.toLowerCase())) continue;
+    seenFontKeys.add(trimmed.toLowerCase());
+    const winMatch = matchWindowsStandardFont(trimmed);
+    const installed = installedSet
+      ? installedSet.has(trimmed.toLowerCase()) ||
+        (winMatch ? installedSet.has(winMatch.canonical.toLowerCase()) : false)
+      : null;
+
+    if (winMatch && installed === false && !missingWindowsFonts.includes(trimmed)) {
+      missingWindowsFonts.push(trimmed);
+    }
+
+    fonts.push({
+      name: trimmed,
+      isWindowsStandard: Boolean(winMatch),
+      installedOnSystem: installed,
+      fallbackSuggestion: winMatch?.fallback,
+    });
+  }
+
+  // Sort Windows missing fonts first for high visibility
+  fonts.sort((a, b) => {
+    const score = (x: FontAuditItem) =>
+      x.isWindowsStandard && x.installedOnSystem === false ? 0 : x.isWindowsStandard ? 1 : 2;
+    return score(a) - score(b) || a.name.localeCompare(b.name);
+  });
+
+  const entryPaths = archive.originalOrder;
+  const chartCount = entryPaths.filter((p) => /^word\/charts\/chart\d+\.xml$/i.test(p)).length;
+  const smartArtCount = entryPaths.filter((p) => /^word\/diagrams\//i.test(p)).length;
+  const hasMacros = entryPaths.some((p) => /vbaProject\.bin$/i.test(p));
+  const hasStyles = archive.entries.has('word/styles.xml');
+  const hasTheme = entryPaths.some((p) => /^word\/theme\//i.test(p));
+  const hasNumbering = archive.entries.has('word/numbering.xml');
+
+  const protectedFeatures: ProtectedFeatureItem[] = [];
+  if (hasStyles) protectedFeatures.push({ key: 'styles', label: '原版样式表 (styles.xml)', count: 1, status: 'preserved' });
+  if (hasTheme) protectedFeatures.push({ key: 'theme', label: '主题与配色方案', count: 1, status: 'preserved' });
+  if (hasNumbering) protectedFeatures.push({ key: 'numbering', label: '自动编号与多级列表', count: 1, status: 'preserved' });
+  if (headers.length + footers.length > 0) {
+    protectedFeatures.push({
+      key: 'headersFooters',
+      label: '页眉与页脚',
+      count: headers.length + footers.length,
+      status: 'preserved',
+    });
+  }
+  if (ctx.protectedCounts.images > 0) {
+    protectedFeatures.push({ key: 'images', label: '内嵌图片资源', count: ctx.protectedCounts.images, status: 'preserved' });
+  }
+  if (ctx.protectedCounts.equations > 0) {
+    protectedFeatures.push({ key: 'equations', label: '微软数学公式 (OMML)', count: ctx.protectedCounts.equations, status: 'preserved' });
+  }
+  if (chartCount > 0) {
+    protectedFeatures.push({ key: 'charts', label: 'Office 原生图表', count: chartCount, status: 'preserved' });
+  }
+  if (smartArtCount > 0) {
+    protectedFeatures.push({ key: 'smartArt', label: 'SmartArt 图形', count: smartArtCount, status: 'preserved' });
+  }
+  if (ctx.protectedCounts.drawings > 0) {
+    protectedFeatures.push({ key: 'drawings', label: '矢量图形/文本框', count: ctx.protectedCounts.drawings, status: 'preserved' });
+  }
+  if (ctx.protectedCounts.fields > 0) {
+    protectedFeatures.push({ key: 'fields', label: 'Word 域代码/目录/页码', count: ctx.protectedCounts.fields, status: 'preserved' });
+  }
+  if (ctx.protectedCounts.footnotes > 0) {
+    protectedFeatures.push({ key: 'footnotes', label: '脚注与尾注', count: ctx.protectedCounts.footnotes, status: 'preserved' });
+  }
+  if (ctx.protectedCounts.comments > 0) {
+    protectedFeatures.push({ key: 'comments', label: '原文档批注', count: ctx.protectedCounts.comments, status: 'preserved' });
+  }
+  if (hasMacros) {
+    protectedFeatures.push({ key: 'macros', label: 'VBA 宏 (vbaProject.bin)', count: 1, status: 'preserved' });
+  }
+
+  const compatibility: CompatibilityReport = {
+    totalZipEntries: archive.originalOrder.length,
+    fonts,
+    missingWindowsFonts,
+    protectedFeatures,
+    hasTrackChanges: ctx.protectedCounts.trackChanges > 0,
+    hasMacros,
+    summary:
+      missingWindowsFonts.length > 0
+        ? `原文件所有样式与微软组件已锁定保护；检测到 ${missingWindowsFonts.length} 款 Windows 字体在当前 Mac 未安装，预览时已回退显示，保存不会改动原文档字体定义。`
+        : '原文件样式、页眉页脚、公式与微软私有结构已全面锁定保护，保存后发给 Windows 微软 Word 零结构破坏。',
+  };
+
+  return {
+    fileName: options.fileName ?? 'Untitled.docx',
+    pageSetup,
+    headers,
+    footers,
+    blocks,
+    outline,
+    media: ctx.media,
+    compatibility,
+    stats: countWordsAndChars(blocks),
+  };
+}

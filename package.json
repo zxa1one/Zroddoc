@@ -1,0 +1,21 @@
+{
+  "name": "intact-office",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Lossless, 60/120 FPS surgical OOXML (.docx) editor for macOS — zero formatting corruption when sent back to Windows Microsoft Office.",
+  "license": "MIT",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev": "npm --workspace=@intact-office/core run build && npm --workspace=@intact-office/desktop run dev",
+    "build": "npm --workspace=@intact-office/core run build && npm --workspace=@intact-office/desktop run build",
+    "test": "npm --workspace=@intact-office/core run test",
+    "typecheck": "npm --workspace=@intact-office/core run typecheck && npm --workspace=@intact-office/desktop run typecheck",
+    "package:mac": "npm run build && npm --workspace=@intact-office/desktop run package:mac"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

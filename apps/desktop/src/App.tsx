@@ -1,0 +1,385 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import type { EditOperation } from '@intact-office/core';
+import type { SessionStatePayload } from '../electron/main.js';
+import type { RecentFileItem } from '../electron/preload.js';
+import { DocumentCanvas } from './components/DocumentCanvas';
+import { FindReplaceBar } from './components/FindReplaceBar';
+import { InspectorPanel } from './components/InspectorPanel';
+import { OutlineSidebar } from './components/OutlineSidebar';
+import { Toolbar } from './components/Toolbar';
+import { WelcomeScreen } from './components/WelcomeScreen';
+
+interface ToastState {
+  message: string;
+  isError?: boolean;
+}
+
+export default function App() {
+  const [session, setSession] = useState<SessionStatePayload | null>(null);
+  const [recentFiles, setRecentFiles] = useState<RecentFileItem[]>([]);
+  const [author, setAuthor] = useState('IntactOffice');
+  const [trackChanges, setTrackChanges] = useState(false);
+  const [zoom, setZoom] = useState(1);
+  const [showLeft, setShowLeft] = useState(true);
+  const [showRight, setShowRight] = useState(true);
+  const [showFind, setShowFind] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [replaceText, setReplaceText] = useState('');
+  const [caseSensitive, setCaseSensitive] = useState(false);
+  const [activeHighlightId, setActiveHighlightId] = useState<string | null>(null);
+  const [isDragging, setIsDragging] = useState(false);
+  const [toast, setToast] = useState<ToastState | null>(null);
+
+  const showToast = useCallback((message: string, isError = false) => {
+    setToast({ message, isError });
+  }, []);
+
+  useEffect(() => {
+    if (!toast) return;
+    const timer = window.setTimeout(() => setToast(null), 3200);
+    return () => window.clearTimeout(timer);
+  }, [toast]);
+
+  const refreshRecents = useCallback(async () => {
+    try {
+      const list = await window.intactApi.getRecentFiles();
+      setRecentFiles(list);
+    } catch {
+      // Ignore
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshRecents();
+    void window.intactApi.getSystemInfo().then((info) => {
+      if (info?.username) setAuthor(info.username);
+    });
+    void window.intactApi.getState().then((st) => {
+      if (st) setSession(st);
+    });
+
+    const offExternal = window.intactApi.onExternalOpened((st) => {
+      setSession(st);
+      void refreshRecents();
+    });
+    return () => {
+      offExternal();
+    };
+  }, [refreshRecents]);
+
+  const handleOpenDialog = useCallback(async () => {
+    try {
+      const st = await window.intactApi.openDialog();
+      if (st) {
+        setSession(st);
+        void refreshRecents();
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), true);
+    }
+  }, [refreshRecents, showToast]);
+
+  const handleOpenPath = useCallback(
+    async (filePath: string) => {
+      try {
+        const st = await window.intactApi.openPath(filePath);
+        setSession(st);
+        void refreshRecents();
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      }
+    },
+    [refreshRecents, showToast],
+  );
+
+  const handleOpenSample = useCallback(async () => {
+    try {
+      const st = await window.intactApi.openSample();
+      setSession(st);
+      showToast('已加载内置示例文档：可点击任意段落/表格无损体验');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), true);
+    }
+  }, [showToast]);
+
+  const handleEdit = useCallback(
+    async (op: EditOperation) => {
+      try {
+        const res = await window.intactApi.applyEdit(op);
+        setSession(res.state);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      }
+    },
+    [showToast],
+  );
+
+  const handleUndo = useCallback(async () => {
+    const st = await window.intactApi.undo();
+    if (st) setSession(st);
+  }, []);
+
+  const handleRedo = useCallback(async () => {
+    const st = await window.intactApi.redo();
+    if (st) setSession(st);
+  }, []);
+
+  const handleResetAll = useCallback(async () => {
+    const st = await window.intactApi.resetAll();
+    if (st) {
+      setSession(st);
+      showToast('已还原全部未保存修改');
+    }
+  }, [showToast]);
+
+  const handleSave = useCallback(async () => {
+    try {
+      const res = await window.intactApi.save();
+      if (res) {
+        setSession(res.state);
+        void refreshRecents();
+        showToast(
+          `无损保存成功：${res.report.untouchedEntries}/${res.report.totalEntries} 个内部组件 SHA-256 逐字节一致`,
+        );
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), true);
+    }
+  }, [refreshRecents, showToast]);
+
+  const handleSaveAs = useCallback(async () => {
+    try {
+      const res = await window.intactApi.saveAs();
+      if (res) {
+        setSession(res.state);
+        void refreshRecents();
+        showToast(
+          `已另存为无损副本：${res.report.untouchedEntries}/${res.report.totalEntries} 个原组件逐字节保留`,
+        );
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), true);
+    }
+  }, [refreshRecents, showToast]);
+
+  useEffect(() => {
+    const offMenu = window.intactApi.onMenuCommand((cmd) => {
+      switch (cmd) {
+        case 'open':
+          void handleOpenDialog();
+          break;
+        case 'open-sample':
+          void handleOpenSample();
+          break;
+        case 'save':
+          void handleSave();
+          break;
+        case 'save-as':
+          void handleSaveAs();
+          break;
+        case 'undo':
+          void handleUndo();
+          break;
+        case 'redo':
+          void handleRedo();
+          break;
+        case 'find':
+          setShowFind((prev) => !prev);
+          break;
+        case 'zoom-in':
+          setZoom((z) => Math.min(1.6, Math.round((z + 0.1) * 10) / 10));
+          break;
+        case 'zoom-out':
+          setZoom((z) => Math.max(0.7, Math.round((z - 0.1) * 10) / 10));
+          break;
+        case 'zoom-reset':
+          setZoom(1);
+          break;
+        case 'toggle-left':
+          setShowLeft((v) => !v);
+          break;
+        case 'toggle-right':
+          setShowRight((v) => !v);
+          break;
+      }
+    });
+    return () => offMenu();
+  }, [handleOpenDialog, handleOpenSample, handleRedo, handleSave, handleSaveAs, handleUndo]);
+
+  const matchCount = useMemo(() => {
+    if (!session || !searchQuery) return 0;
+    const escaped = searchQuery.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(escaped, caseSensitive ? 'g' : 'gi');
+    let total = 0;
+    const scan = (txt: string) => {
+      const m = txt.match(re);
+      if (m) total += m.length;
+    };
+    for (const b of session.document.blocks) {
+      if (b.type === 'paragraph') scan(b.plainText);
+      else {
+        for (const r of b.rows) {
+          for (const c of r.cells) {
+            for (const p of c.paragraphs) scan(p.plainText);
+          }
+        }
+      }
+    }
+    for (const h of session.document.headers) for (const p of h.paragraphs) scan(p.plainText);
+    for (const f of session.document.footers) for (const p of f.paragraphs) scan(p.plainText);
+    return total;
+  }, [session, searchQuery, caseSensitive]);
+
+  const handleReplaceAll = useCallback(async () => {
+    if (!searchQuery) return;
+    try {
+      const res = await window.intactApi.applyEdit({
+        type: 'replaceAll',
+        find: searchQuery,
+        replace: replaceText,
+        caseSensitive,
+        trackChanges,
+        author,
+      });
+      setSession(res.state);
+      showToast(
+        res.count
+          ? `已完成无损替换（共 ${res.count} 处${trackChanges ? '，已写入红线修订' : ''}）`
+          : '未找到匹配内容',
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), true);
+    }
+  }, [author, caseSensitive, replaceText, searchQuery, showToast, trackChanges]);
+
+  const handleJumpToBlock = useCallback((blockId: string) => {
+    const el = document.getElementById(`block-${blockId}`);
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      setActiveHighlightId(blockId);
+      window.setTimeout(() => setActiveHighlightId(null), 1500);
+    }
+  }, []);
+
+  const handleDrop = useCallback(
+    (e: React.DragEvent) => {
+      e.preventDefault();
+      setIsDragging(false);
+      const file = e.dataTransfer.files?.[0];
+      if (!file) return;
+      const droppedPath = window.intactApi.getPathForFile(file);
+      if (droppedPath) {
+        void handleOpenPath(droppedPath);
+      }
+    },
+    [handleOpenPath],
+  );
+
+  return (
+    <div
+      className="app-shell"
+      onDragOver={(e) => {
+        e.preventDefault();
+        if (!isDragging) setIsDragging(true);
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+        setIsDragging(false);
+      }}
+      onDrop={handleDrop}
+    >
+      <Toolbar
+        fileName={session?.document.fileName ?? null}
+        isSample={Boolean(session?.isSample)}
+        isDirty={Boolean(session?.isDirty)}
+        canUndo={Boolean(session?.canUndo)}
+        canRedo={Boolean(session?.canRedo)}
+        trackChanges={trackChanges}
+        zoom={zoom}
+        showLeft={showLeft}
+        showRight={showRight}
+        showFind={showFind}
+        onOpen={() => void handleOpenDialog()}
+        onSave={() => void handleSave()}
+        onSaveAs={() => void handleSaveAs()}
+        onUndo={() => void handleUndo()}
+        onRedo={() => void handleRedo()}
+        onToggleTrackChanges={() => setTrackChanges((v) => !v)}
+        onZoomIn={() => setZoom((z) => Math.min(1.6, Math.round((z + 0.1) * 10) / 10))}
+        onZoomOut={() => setZoom((z) => Math.max(0.7, Math.round((z - 0.1) * 10) / 10))}
+        onZoomReset={() => setZoom(1)}
+        onToggleLeft={() => setShowLeft((v) => !v)}
+        onToggleRight={() => setShowRight((v) => !v)}
+        onToggleFind={() => setShowFind((v) => !v)}
+      />
+
+      {session ? (
+        <div className="workspace">
+          {showLeft && (
+            <OutlineSidebar document={session.document} onJumpToBlock={handleJumpToBlock} />
+          )}
+
+          <div style={{ flex: 1, minWidth: 0, display: 'flex', position: 'relative' }}>
+            {showFind && (
+              <FindReplaceBar
+                query={searchQuery}
+                replaceText={replaceText}
+                caseSensitive={caseSensitive}
+                matchCount={matchCount}
+                trackChanges={trackChanges}
+                onQueryChange={setSearchQuery}
+                onReplaceTextChange={setReplaceText}
+                onToggleCaseSensitive={() => setCaseSensitive((v) => !v)}
+                onReplaceAll={() => void handleReplaceAll()}
+                onClose={() => {
+                  setShowFind(false);
+                  setSearchQuery('');
+                }}
+              />
+            )}
+
+            <DocumentCanvas
+              document={session.document}
+              zoom={zoom}
+              trackChanges={trackChanges}
+              author={author}
+              searchQuery={showFind ? searchQuery : ''}
+              caseSensitive={caseSensitive}
+              activeHighlightId={activeHighlightId}
+              onEdit={handleEdit}
+            />
+          </div>
+
+          {showRight && (
+            <InspectorPanel
+              document={session.document}
+              changes={session.changes}
+              lastSaveReport={session.lastSaveReport}
+              lastSavedPath={session.lastSavedPath}
+              hasOnlyOffice={session.hasOnlyOffice}
+              onJumpToBlock={handleJumpToBlock}
+              onResetAll={() => void handleResetAll()}
+              onRevealInFinder={() => void window.intactApi.revealInFinder()}
+              onOpenInOnlyOffice={() => void window.intactApi.openInOnlyOffice()}
+            />
+          )}
+        </div>
+      ) : (
+        <WelcomeScreen
+          recentFiles={recentFiles}
+          onOpenDialog={() => void handleOpenDialog()}
+          onOpenSample={() => void handleOpenSample()}
+          onOpenRecent={(p) => void handleOpenPath(p)}
+        />
+      )}
+
+      {isDragging && (
+        <div className="drop-overlay">
+          <div className="drop-overlay-box">松开以无损打开 .docx 文档</div>
+        </div>
+      )}
+
+      {toast && <div className={`toast ${toast.isError ? 'error' : ''}`}>{toast.message}</div>}
+    </div>
+  );
+}
