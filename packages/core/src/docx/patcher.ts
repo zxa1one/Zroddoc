@@ -33,6 +33,8 @@ export interface TargetLookupResult {
   partPath: string;
   element: XmlElement;
   xml: string;
+  /** Only an immediately adjacent paragraph under the same XML parent. */
+  previousParagraph?: XmlElement;
 }
 
 /**
@@ -66,26 +68,40 @@ export function resolveTargetElement(
   const body = findChild(parsed.root, 'w:body');
   if (!body) throw new Error('Missing <w:body>');
 
-  const bodyParagraphs: XmlElement[] = [];
+  // Paragraph IDs skip tables and flatten content controls. Check the original
+  // siblings before filtering elements, including inside table cells.
+  const paragraphTarget = (parent: XmlElement, element: XmlElement): TargetLookupResult => {
+    const previous = parent.children[parent.children.indexOf(element) - 1];
+    return {
+      partPath, element, xml,
+      previousParagraph: previous?.name === 'w:p' ? previous : undefined,
+    };
+  };
+
+  const pMatch = /^body:p:(\d+)$/.exec(targetId);
+  const requestedIndex = pMatch ? Number(pMatch[1]) : -1;
+  let paragraphIndex = 0;
   const bodyTables: XmlElement[] = [];
 
-  const collectBody = (container: XmlElement) => {
+  const collectBody = (container: XmlElement): TargetLookupResult | undefined => {
     for (const child of container.children) {
-      if (child.name === 'w:p') bodyParagraphs.push(child);
-      else if (child.name === 'w:tbl') bodyTables.push(child);
-      else if (child.name === 'w:sdt') {
+      if (child.name === 'w:p') {
+        if (paragraphIndex === requestedIndex) return paragraphTarget(container, child);
+        paragraphIndex++;
+      } else if (child.name === 'w:tbl') {
+        bodyTables.push(child);
+      } else if (child.name === 'w:sdt') {
         const content = findChild(child, 'w:sdtContent');
-        if (content) collectBody(content);
+        const match = content && collectBody(content);
+        if (match) return match;
       }
     }
   };
-  collectBody(body);
+  const targetParagraph = collectBody(body);
 
-  const pMatch = /^body:p:(\d+)$/.exec(targetId);
   if (pMatch) {
-    const el = bodyParagraphs[Number.parseInt(pMatch[1], 10)];
-    if (!el) throw new Error(`Paragraph not found: ${targetId}`);
-    return { partPath, element: el, xml };
+    if (!targetParagraph) throw new Error(`Paragraph not found: ${targetId}`);
+    return targetParagraph;
   }
 
   const tMatch = /^body:t:(\d+)$/.exec(targetId);
@@ -105,7 +121,7 @@ export function resolveTargetElement(
     if (!tc) throw new Error(`Cell not found for ${targetId}`);
     const p = findChildren(tc, 'w:p')[Number.parseInt(cellPMatch[4], 10)];
     if (!p) throw new Error(`Cell paragraph not found for ${targetId}`);
-    return { partPath, element: p, xml };
+    return paragraphTarget(tc, p);
   }
 
   throw new Error(`Unsupported targetId: ${targetId}`);
@@ -1324,10 +1340,14 @@ export function patchSplitParagraph(
  * Preserves all runs of both paragraphs and guards against deleting a <w:sectPr>.
  */
 export function patchMergeParagraphWithPrevious(
-  xml: string,
-  prevP: XmlElement,
-  currentP: XmlElement,
-): { xml: string; joinOffset: number } {
+  target: TargetLookupResult,
+): { xml: string; joinOffset: number } | null {
+  const { xml, previousParagraph: prevP, element: currentP } = target;
+  if (!prevP) return null;
+  // A section break belongs to the end of the preceding paragraph.
+  const prevProps = findChild(prevP, 'w:pPr');
+  if (prevProps && findChild(prevProps, 'w:sectPr')) return null;
+
   const prevSlots = collectEditableSlots(prevP, xml);
   const joinOffset = prevSlots.plainText.length;
 

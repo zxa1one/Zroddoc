@@ -638,20 +638,15 @@ export class IntactDocxSession {
     }
 
     if (op.type === 'mergeParagraphWithPrevious') {
-      const bodyM = /^body:p:(\d+)$/.exec(op.targetId);
-      const cellM = /^body:t:(\d+):r:(\d+):c:(\d+):p:(\d+)$/.exec(op.targetId);
-      let prevId: string | null = null;
-      if (bodyM && Number(bodyM[1]) > 0) prevId = `body:p:${Number(bodyM[1]) - 1}`;
-      else if (cellM && Number(cellM[4]) > 0) {
-        prevId = `body:t:${cellM[1]}:r:${cellM[2]}:c:${cellM[3]}:p:${Number(cellM[4]) - 1}`;
-      }
-      if (!prevId) return { changed: false };
+      const match = /^(body(?::t:\d+:r:\d+:c:\d+)?:p:)(\d+)$/.exec(op.targetId);
+      if (!match || Number(match[2]) === 0) return { changed: false };
 
-      const prevTarget = resolveTargetElement(prevId, this.getCurrentXml);
       const curTarget = resolveTargetElement(op.targetId, this.getCurrentXml);
-      if (prevTarget.partPath !== curTarget.partPath) return { changed: false };
+      const res = patchMergeParagraphWithPrevious(curTarget);
+      if (!res) return { changed: false };
 
-      const res = patchMergeParagraphWithPrevious(curTarget.xml, prevTarget.element, curTarget.element);
+      // Use numbering only for focus after the XML siblings were verified.
+      const prevId = match[1] + (Number(match[2]) - 1);
       this.pushUndoSnapshot();
       this.xmlOverrides.set(curTarget.partPath, res.xml);
       const record: ChangeRecord = {
