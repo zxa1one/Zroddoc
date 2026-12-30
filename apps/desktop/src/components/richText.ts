@@ -32,26 +32,54 @@ export function runFormatToCss(fmt: RunFormat): React.CSSProperties {
   return {
     fontFamily: buildFontStack(fmt),
     fontSize: fmt.fontSizePt ? `${Math.round(fmt.fontSizePt * PT_TO_PX * 10) / 10}px` : undefined,
-    fontWeight: fmt.bold ? 700 : undefined,
-    fontStyle: fmt.italic ? 'italic' : undefined,
+    fontWeight: fmt.bold ? 700 : 400,
+    fontStyle: fmt.italic ? 'italic' : 'normal',
     textDecoration: deco.length > 0 ? deco.join(' ') : undefined,
+    letterSpacing: fmt.letterSpacingPt ? `${Math.round(fmt.letterSpacingPt * PT_TO_PX * 10) / 10}px` : undefined,
     color: fmt.color,
     backgroundColor: fmt.highlight,
     verticalAlign: fmt.superscript ? 'super' : fmt.subscript ? 'sub' : undefined,
   };
 }
 
-export function paragraphStyleToCss(p: ParagraphBlock): React.CSSProperties {
+export function paragraphStyleToCss(p: ParagraphBlock, inTableCell = false): React.CSSProperties {
+  const hasSegments = p.segments.length > 0;
   const baseFmt = runFormatToCss(p.defaultFormat);
+  // Never put textDecoration/highlight/verticalAlign on <p> when child runs exist:
+  // in CSS, parent text-decoration paints across every descendant and cannot be
+  // cancelled by child spans, whereas OOXML <w:pPr><w:rPr> never applies to existing runs.
+  const paraFontCss: React.CSSProperties = hasSegments
+    ? {
+        fontFamily: baseFmt.fontFamily,
+        fontSize: baseFmt.fontSize,
+      }
+    : {
+        ...baseFmt,
+        backgroundColor: undefined,
+      };
+
+  const lineHeight: React.CSSProperties['lineHeight'] =
+    p.lineHeightRule === 'exact' && p.lineHeightPt
+      ? `${Math.round(p.lineHeightPt * PT_TO_PX * 10) / 10}px`
+      : p.lineHeightRule === 'atLeast' && p.lineHeightPt
+        ? `${Math.round(Math.max(p.lineHeightPt, (p.defaultFormat.fontSizePt ?? 12) * 1.15) * PT_TO_PX * 10) / 10}px`
+        : (p.lineHeight ?? 1.5);
+
+  const b = p.borders;
   return {
-    ...baseFmt,
+    ...paraFontCss,
     textAlign: p.align ?? 'left',
     textIndent: p.indentFirstLinePt ? `${p.indentFirstLinePt * PT_TO_PX}px` : undefined,
     paddingLeft: p.indentLeftPt ? `${p.indentLeftPt * PT_TO_PX}px` : undefined,
     paddingRight: p.indentRightPt ? `${p.indentRightPt * PT_TO_PX}px` : undefined,
     marginTop: p.spaceBeforePt ? `${p.spaceBeforePt * PT_TO_PX}px` : undefined,
-    marginBottom: p.spaceAfterPt !== undefined ? `${p.spaceAfterPt * PT_TO_PX}px` : '8px',
-    lineHeight: p.lineHeight ?? 1.5,
+    marginBottom: p.spaceAfterPt !== undefined ? `${p.spaceAfterPt * PT_TO_PX}px` : inTableCell ? '0px' : '8px',
+    lineHeight,
+    borderTop: b?.top && b.top !== 'none' ? b.top : undefined,
+    borderBottom: b?.bottom && b.bottom !== 'none' ? b.bottom : undefined,
+    borderLeft: b?.left && b.left !== 'none' ? b.left : undefined,
+    borderRight: b?.right && b.right !== 'none' ? b.right : undefined,
+    paddingBottom: b?.bottom && b.bottom !== 'none' ? '3px' : undefined,
     orphans: p.widowControl === false ? 1 : undefined,
     widows: p.widowControl === false ? 1 : undefined,
   };
@@ -122,6 +150,7 @@ function applyRunFormatToElement(el: HTMLElement, fmt: RunFormat): void {
   if (css.fontWeight) el.style.fontWeight = String(css.fontWeight);
   if (css.fontStyle) el.style.fontStyle = css.fontStyle;
   if (css.textDecoration) el.style.textDecoration = String(css.textDecoration);
+  if (css.letterSpacing) el.style.letterSpacing = String(css.letterSpacing);
   if (css.color) el.style.color = css.color;
   if (css.backgroundColor) el.style.backgroundColor = css.backgroundColor;
   if (css.verticalAlign) el.style.verticalAlign = String(css.verticalAlign);

@@ -8,8 +8,16 @@ export interface RunFormat {
   fontFamily?: string;
   eastAsiaFont?: string;
   fontSizePt?: number;
+  letterSpacingPt?: number;
   superscript?: boolean;
   subscript?: boolean;
+}
+
+export interface ParagraphBorders {
+  top?: string;
+  bottom?: string;
+  left?: string;
+  right?: string;
 }
 
 export interface TrackChangeMeta {
@@ -84,6 +92,9 @@ export interface ParagraphBlock {
   spaceBeforePt?: number;
   spaceAfterPt?: number;
   lineHeight?: number;
+  lineHeightPt?: number;
+  lineHeightRule?: 'auto' | 'exact' | 'atLeast';
+  borders?: ParagraphBorders;
   pageBreakBefore?: boolean;
   keepNext?: boolean;
   keepLines?: boolean;
@@ -125,6 +136,8 @@ export interface TableRowModel {
   rowIndex: number;
   isHeader: boolean;
   hasVerticalMerge: boolean;
+  heightPt?: number;
+  heightRule?: 'auto' | 'exact' | 'atLeast';
   cells: TableCellModel[];
 }
 
@@ -132,6 +145,9 @@ export interface TableBlock {
   type: 'table';
   id: string;
   partPath: string;
+  align?: 'left' | 'center' | 'right';
+  widthType?: 'auto' | 'dxa' | 'pct' | 'nil';
+  widthValue?: number;
   borderColor?: string;
   borders?: TableBorderSpec;
   colWidthsPt?: number[];
@@ -202,6 +218,8 @@ export interface SectionLayoutInfo {
   startBlockIndex: number;
   endBlockIndex: number;
   pageSetup: PageSetup;
+  headerPartPath?: string;
+  footerPartPath?: string;
 }
 
 export interface StyleDefinition {
@@ -217,6 +235,10 @@ export interface StyleDefinition {
   spaceBeforePt?: number;
   spaceAfterPt?: number;
   lineHeight?: number;
+  lineHeightPt?: number;
+  lineHeightRule?: 'auto' | 'exact' | 'atLeast';
+  borders?: ParagraphBorders;
+  tableBorders?: TableBorderSpec;
   keepNext?: boolean;
   keepLines?: boolean;
   widowControl?: boolean;

@@ -47,6 +47,7 @@ interface InspectorPanelProps {
   onResetAll: () => void;
   onRevealInFinder: () => void;
   onOpenInOnlyOffice: () => void;
+  onClose?: () => void;
 }
 
 export const InspectorPanel: React.FC<InspectorPanelProps> = ({
@@ -70,6 +71,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onResetAll,
   onRevealInFinder,
   onOpenInOnlyOffice,
+  onClose,
 }) => {
   const [tab, setTab] = useState<'compat' | 'comments' | 'revisions' | 'changes'>('compat');
   const [commentDraft, setCommentDraft] = useState('');
@@ -146,6 +148,16 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
           <GitCompare size={12} />
           <span>Diff{changes.length > 0 ? `(${changes.length})` : ''}</span>
         </button>
+        {onClose && (
+          <button
+            className="inspector-close-btn"
+            onClick={onClose}
+            title="关闭右侧栏 (⌘⇧\)"
+            aria-label="关闭右侧栏"
+          >
+            <X size={14} />
+          </button>
+        )}
       </div>
 
       <div className="inspector-body">

@@ -1,6 +1,6 @@
 {
   "name": "@intact-office/desktop",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "private": true,
   "description": "Zroddoc — 60/120 FPS lossless Word (.docx / .docm) editor for macOS.",
   "author": "Zroddoc Contributors",
@@ -62,20 +62,26 @@
           "arch": ["arm64"]
         }
       ],
-      "fileAssociations": [
-        {
-          "ext": "docx",
-          "name": "Microsoft Word Document",
-          "role": "Editor",
-          "icon": "build/icon.icns"
-        },
-        {
-          "ext": "docm",
-          "name": "Microsoft Word Macro-Enabled Document",
-          "role": "Editor",
-          "icon": "build/icon.icns"
-        }
-      ]
+      "extendInfo": {
+        "CFBundleDocumentTypes": [
+          {
+            "CFBundleTypeName": "Microsoft Word Document",
+            "CFBundleTypeRole": "Editor",
+            "LSHandlerRank": "Default",
+            "CFBundleTypeIconFile": "icon.icns",
+            "CFBundleTypeExtensions": ["docx"],
+            "LSItemContentTypes": ["org.openxmlformats.wordprocessingml.document"]
+          },
+          {
+            "CFBundleTypeName": "Microsoft Word Macro-Enabled Document",
+            "CFBundleTypeRole": "Editor",
+            "LSHandlerRank": "Default",
+            "CFBundleTypeIconFile": "icon.icns",
+            "CFBundleTypeExtensions": ["docm"],
+            "LSItemContentTypes": ["org.openxmlformats.wordprocessingml.document.macroenabled"]
+          }
+        ]
+      }
     }
   }
 }

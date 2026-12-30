@@ -12,6 +12,8 @@ let root: string;
 let directory: string;
 let saved: string;
 const contents = Object.assign(new EventEmitter(), { send: vi.fn() });
+const appEvents = new EventEmitter();
+let createdWindows: Array<EventEmitter & { show: ReturnType<typeof vi.fn>; focus: ReturnType<typeof vi.fn> }> = [];
 const handlers = new Map<string, (...args: unknown[]) => unknown>();
 let recover: () => void;
 const showMessageBox = vi.fn();
@@ -20,6 +22,8 @@ const showSaveDialog = vi.fn();
 afterEach(() => {
   vi.useRealTimers();
   contents.removeAllListeners();
+  appEvents.removeAllListeners();
+  createdWindows = [];
   vi.restoreAllMocks();
   vi.doUnmock('electron');
   fs.rmSync(root, { recursive: true, force: true });
@@ -35,14 +39,31 @@ beforeEach(async () => {
   saved = path.join(root, 'saved.docx');
   showMessageBox.mockReset();
   showSaveDialog.mockReset();
+  contents.send.mockReset();
+  appEvents.removeAllListeners();
+  createdWindows = [];
   handlers.clear();
   vi.doMock('electron', () => ({
-    app: { on: vi.fn(), getPath: () => root, whenReady: async () => {}, requestSingleInstanceLock: () => true },
+    app: {
+      on: (evt: string, fn: (...args: unknown[]) => void) => appEvents.on(evt, fn),
+      focus: vi.fn(),
+      getPath: () => root,
+      whenReady: async () => {},
+      requestSingleInstanceLock: () => true,
+    },
     BrowserWindow: class extends EventEmitter {
       webContents = contents;
+      show = vi.fn();
+      focus = vi.fn();
+      isMinimized() { return false; }
+      restore() {}
       isDestroyed() { return false; }
       loadURL() {}
       loadFile() {}
+      constructor() {
+        super();
+        createdWindows.push(this);
+      }
     },
     ipcMain: { on: vi.fn(), handle: (key: string, fn: () => unknown) => handlers.set(key, fn) },
     dialog: { showMessageBox, showSaveDialog },
@@ -287,4 +308,32 @@ it('creates a truly blank document and only adds it to history after saving', as
   expect(invoke('get-recent')).toMatchObject([{ path: saved }]);
   const reopened = IntactDocxSession.fromBuffer(fs.readFileSync(saved));
   expect(reopened.getDocument().blocks).toMatchObject([{ plainText: '新文档' }]);
+});
+
+it('opens .docx from macOS open-file even when renderer is loading or all windows were closed', () => {
+  fs.writeFileSync(saved, createSampleDocx());
+
+  // 1. open-file arrives before React calls get-workspace (cold start race)
+  const ev1 = { preventDefault: vi.fn() };
+  appEvents.emit('open-file', ev1, saved);
+  expect(ev1.preventDefault).toHaveBeenCalled();
+  expect(workspace().activeSession?.filePath).toBe(saved);
+
+  // 2. Window closed (windowless macOS dock state) -> open-file recreates window and opens file
+  createdWindows.at(-1)!.emit('closed');
+  expect(createdWindows).toHaveLength(1);
+  const second = path.join(root, 'double-clicked.docx');
+  fs.copyFileSync(saved, second);
+  const ev2 = { preventDefault: vi.fn() };
+  appEvents.emit('open-file', ev2, second);
+  expect(createdWindows).toHaveLength(2);
+  expect(workspace().activeSession?.filePath).toBe(second);
+
+  // 3. Window open and renderer ready -> open-file pushes doc:external-opened immediately and focuses window
+  const ev3 = { preventDefault: vi.fn() };
+  appEvents.emit('open-file', ev3, saved);
+  expect(contents.send).toHaveBeenCalledWith('doc:external-opened', expect.objectContaining({
+    activeSession: expect.objectContaining({ filePath: saved }),
+  }));
+  expect(createdWindows.at(-1)!.show).toHaveBeenCalled();
 });

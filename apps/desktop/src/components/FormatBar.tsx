@@ -34,6 +34,7 @@ import {
   PaintBucket,
   Paintbrush,
   Palette,
+  Pilcrow,
   Plus,
   RectangleHorizontal,
   RectangleVertical,
@@ -85,6 +86,8 @@ interface FormatBarProps {
   references?: ReferenceTargetItem[];
   headingPageHints?: Record<string, number>;
   showRuler: boolean;
+  showFormattingMarks?: boolean;
+  onToggleFormattingMarks?: () => void;
   formatPainter: FormatPainterPayload | null;
   installedFonts: string[];
   trackChanges: boolean;
@@ -340,6 +343,8 @@ export const FormatBar: React.FC<FormatBarProps> = ({
   references = [],
   headingPageHints,
   showRuler,
+  showFormattingMarks = false,
+  onToggleFormattingMarks,
   formatPainter,
   installedFonts,
   trackChanges,
@@ -1029,6 +1034,20 @@ export const FormatBar: React.FC<FormatBarProps> = ({
           >
             <IndentIncrease size={14} />
           </button>
+          {onToggleFormattingMarks && (
+            <>
+              <div className="fmt-divider" />
+              <button
+                className={`fmt-btn ${showFormattingMarks ? 'active' : ''}`}
+                onMouseDown={keepFocus}
+                onClick={onToggleFormattingMarks}
+                title={showFormattingMarks ? '隐藏编辑标记（段落符、分节符、表格虚线）' : '显示编辑标记（像 Word 的 ¶ 按钮一样查看段落符与分节符）'}
+                aria-label="显示或隐藏编辑标记"
+              >
+                <Pilcrow size={14} />
+              </button>
+            </>
+          )}
         </div>
       )}
 

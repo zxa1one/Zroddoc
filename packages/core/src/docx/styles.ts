@@ -1,4 +1,11 @@
-import type { PageNumberFormat, PageSetup, RunFormat, StyleDefinition } from '../types.js';
+import type {
+  PageNumberFormat,
+  PageSetup,
+  ParagraphBorders,
+  RunFormat,
+  StyleDefinition,
+  TableBorderSpec,
+} from '../types.js';
 import {
   findChild,
   findChildren,
@@ -53,6 +60,42 @@ export function normalizeHexColor(val: string | undefined): string | undefined {
   return undefined;
 }
 
+export function parseBorderCss(borderEl: XmlElement | undefined): string | undefined {
+  if (!borderEl) return undefined;
+  const val = (getAttr(borderEl, 'val') ?? '').toLowerCase();
+  if (!val || val === 'none' || val === 'nil') return 'none';
+  const szRaw = Number.parseFloat(getAttr(borderEl, 'sz') ?? '4');
+  // OOXML border sz is in 1/8 pt; color="auto" renders as black (#000000) in Word.
+  const px = Number.isFinite(szRaw) ? Math.max(1, Math.round((szRaw / 8) * (96 / 72) * 10) / 10) : 1;
+  const color = normalizeHexColor(getAttr(borderEl, 'color')) ?? '#000000';
+  const style = val === 'dashed' ? 'dashed' : val === 'dotted' ? 'dotted' : val === 'double' ? 'double' : 'solid';
+  return `${px}px ${style} ${color}`;
+}
+
+export function parseTableBorders(bordersEl: XmlElement | undefined): TableBorderSpec | undefined {
+  if (!bordersEl) return undefined;
+  const spec: TableBorderSpec = {
+    top: parseBorderCss(findChild(bordersEl, 'w:top')),
+    bottom: parseBorderCss(findChild(bordersEl, 'w:bottom')),
+    left: parseBorderCss(findChild(bordersEl, 'w:left')),
+    right: parseBorderCss(findChild(bordersEl, 'w:right')),
+    insideH: parseBorderCss(findChild(bordersEl, 'w:insideH')),
+    insideV: parseBorderCss(findChild(bordersEl, 'w:insideV')),
+  };
+  return Object.values(spec).some((v) => v !== undefined) ? spec : undefined;
+}
+
+export function parseParagraphBorders(pBdrEl: XmlElement | undefined): ParagraphBorders | undefined {
+  if (!pBdrEl) return undefined;
+  const spec: ParagraphBorders = {
+    top: parseBorderCss(findChild(pBdrEl, 'w:top')),
+    bottom: parseBorderCss(findChild(pBdrEl, 'w:bottom')),
+    left: parseBorderCss(findChild(pBdrEl, 'w:left')),
+    right: parseBorderCss(findChild(pBdrEl, 'w:right')),
+  };
+  return Object.values(spec).some((v) => v !== undefined) ? spec : undefined;
+}
+
 export function parseBoolFlag(el: XmlElement | undefined): boolean | undefined {
   if (!el) return undefined;
   const val = getAttr(el, 'val');
@@ -105,6 +148,12 @@ export function parseRunProperties(rPr: XmlElement | undefined): RunFormat {
     if (pt !== undefined) fmt.fontSizePt = pt;
   }
 
+  const spacing = findChild(rPr, 'w:spacing');
+  if (spacing) {
+    const pt = twipsToPt(getAttr(spacing, 'val'));
+    if (pt !== undefined && pt !== 0) fmt.letterSpacingPt = pt;
+  }
+
   const vertAlign = findChild(rPr, 'w:vertAlign');
   if (vertAlign) {
     const v = getAttr(vertAlign, 'val');
@@ -140,6 +189,9 @@ export function parseParagraphProperties(pPr: XmlElement | undefined): {
   spaceBeforePt?: number;
   spaceAfterPt?: number;
   lineHeight?: number;
+  lineHeightPt?: number;
+  lineHeightRule?: 'auto' | 'exact' | 'atLeast';
+  borders?: ParagraphBorders;
   pageBreakBefore?: boolean;
   keepNext?: boolean;
   keepLines?: boolean;
@@ -198,13 +250,19 @@ export function parseParagraphProperties(pPr: XmlElement | undefined): {
       if (Number.isFinite(num) && num > 0) {
         if (lineRule === 'auto') {
           result.lineHeight = Math.max(1.05, Math.min(3.0, num / 240));
+          result.lineHeightRule = 'auto';
         } else {
-          // exact / atLeast in twips -> approximate multiplier against 12pt
+          // exact / atLeast in twips -> expose exact point distance plus multiplier fallback
+          result.lineHeightPt = num / 20;
+          result.lineHeightRule = lineRule === 'atLeast' ? 'atLeast' : 'exact';
           result.lineHeight = Math.max(1.1, Math.min(3.0, num / 20 / 12));
         }
       }
     }
   }
+
+  const pBdr = parseParagraphBorders(findChild(pPr, 'w:pBdr'));
+  if (pBdr) result.borders = pBdr;
 
   const pb = findChild(pPr, 'w:pageBreakBefore');
   if (pb && parseBoolFlag(pb)) result.pageBreakBefore = true;
@@ -288,6 +346,8 @@ export function parseStylesXml(xml: string | null): {
 
     const pInfo = parseParagraphProperties(findChild(st, 'w:pPr'));
     const rFmt = parseRunProperties(findChild(st, 'w:rPr'));
+    const stTblPr = findChild(st, 'w:tblPr');
+    const tableBorders = stTblPr ? parseTableBorders(findChild(stTblPr, 'w:tblBorders')) : undefined;
 
     let outlineLevel = pInfo.outlineLevel;
     if (outlineLevel === undefined && name) {
@@ -312,6 +372,10 @@ export function parseStylesXml(xml: string | null): {
       spaceBeforePt: pInfo.spaceBeforePt,
       spaceAfterPt: pInfo.spaceAfterPt,
       lineHeight: pInfo.lineHeight,
+      lineHeightPt: pInfo.lineHeightPt,
+      lineHeightRule: pInfo.lineHeightRule,
+      borders: pInfo.borders,
+      tableBorders,
       keepNext: pInfo.keepNext,
       keepLines: pInfo.keepLines,
       widowControl: pInfo.widowControl,
@@ -355,6 +419,14 @@ export function resolveStyleChain(
     if (s.spaceBeforePt !== undefined) merged.spaceBeforePt = s.spaceBeforePt;
     if (s.spaceAfterPt !== undefined) merged.spaceAfterPt = s.spaceAfterPt;
     if (s.lineHeight !== undefined) merged.lineHeight = s.lineHeight;
+    if (s.lineHeightPt !== undefined) merged.lineHeightPt = s.lineHeightPt;
+    if (s.lineHeightRule !== undefined) merged.lineHeightRule = s.lineHeightRule;
+    if (s.borders) {
+      merged.borders = { ...merged.borders, ...Object.fromEntries(Object.entries(s.borders).filter(([, v]) => v !== undefined)) };
+    }
+    if (s.tableBorders) {
+      merged.tableBorders = { ...merged.tableBorders, ...Object.fromEntries(Object.entries(s.tableBorders).filter(([, v]) => v !== undefined)) };
+    }
     if (s.keepNext !== undefined) merged.keepNext = s.keepNext;
     if (s.keepLines !== undefined) merged.keepLines = s.keepLines;
     if (s.widowControl !== undefined) merged.widowControl = s.widowControl;

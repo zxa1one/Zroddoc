@@ -1,5 +1,5 @@
 import React from 'react';
-import { FileText, FolderPlus } from 'lucide-react';
+import { FileText, FolderPlus, X } from 'lucide-react';
 import type { DocxDocumentModel } from '@intact-office/core';
 import type { RecentFileItem } from '../../electron/preload.js';
 
@@ -11,6 +11,7 @@ interface OutlineSidebarProps {
   onJumpToBlock: (blockId: string) => void;
   onSwitchFile: (filePath: string) => void;
   onOpenDialog: () => void;
+  onClose?: () => void;
 }
 
 export const OutlineSidebar: React.FC<OutlineSidebarProps> = ({
@@ -21,12 +22,25 @@ export const OutlineSidebar: React.FC<OutlineSidebarProps> = ({
   onJumpToBlock,
   onSwitchFile,
   onOpenDialog,
+  onClose,
 }) => {
   return (
     <aside className="sidebar-left">
       <div className="sidebar-section-header">
         <span>文档大纲</span>
-        <span>{document.outline.length}</span>
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+          <span>{document.outline.length}</span>
+          {onClose && (
+            <button
+              className="sidebar-close-btn"
+              onClick={onClose}
+              title="关闭大纲侧栏 (⌘\)"
+              aria-label="关闭大纲侧栏"
+            >
+              <X size={13} />
+            </button>
+          )}
+        </span>
       </div>
 
       <div className="outline-list">

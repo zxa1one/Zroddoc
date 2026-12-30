@@ -48,6 +48,7 @@ interface DocumentCanvasProps {
   zoom: number;
   pageView: boolean;
   showRuler: boolean;
+  showFormattingMarks?: boolean;
   readOnly?: boolean;
   multiSelection: MultiParagraphSelection | null;
   onMultiSelectionChange: (sel: MultiParagraphSelection | null) => void;
@@ -108,6 +109,7 @@ interface EditableParagraphProps {
   media: DocxDocumentModel['media'];
   isEditing: boolean;
   isHighlighted: boolean;
+  showFormattingMarks?: boolean;
   inTableCell?: boolean;
   isHeaderFooter?: boolean;
   tableId?: string;
@@ -125,6 +127,7 @@ interface EditableParagraphProps {
   formatPainterActive: boolean;
   onApplyFormatPainter: (targetId: string, range?: { start: number; end: number }) => Promise<void>;
   onActivate: (ctx: ActiveSelectionContext, event: React.MouseEvent<HTMLDivElement>) => void;
+  onContextMenuOpen?: (ctx: ActiveSelectionContext, event: React.MouseEvent<HTMLDivElement>) => void;
   onDeactivate: (fromId?: string) => void;
   onMoveFocus: (dir: 'prev' | 'next', fromId: string) => void;
   onTableTab: (tableId: string, rowIndex: number, colIndex: number, shift: boolean) => void;
@@ -153,6 +156,7 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
   media,
   isEditing,
   isHighlighted,
+  showFormattingMarks = false,
   inTableCell = false,
   isHeaderFooter = false,
   tableId,
@@ -170,6 +174,7 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
   formatPainterActive,
   onApplyFormatPainter,
   onActivate,
+  onContextMenuOpen,
   onDeactivate,
   onMoveFocus,
   onTableTab,
@@ -363,7 +368,7 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
     onDeactivate(p.id);
   };
 
-  const pStyle = paragraphStyleToCss(p);
+  const pStyle = paragraphStyleToCss(p, inTableCell);
   const hasComment = Boolean(p.commentIds && p.commentIds.length > 0);
   const [imgDrag, setImgDrag] = useState<{
     relId: string;
@@ -591,6 +596,23 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
             }
           : undefined
       }
+      onContextMenu={(e) => {
+        if (!onContextMenuOpen) return;
+        e.preventDefault();
+        e.stopPropagation();
+        onContextMenuOpen(
+          {
+            paragraph: p,
+            inTableCell,
+            isHeaderFooter,
+            tableId,
+            rowIndex,
+            colIndex,
+            canDeleteRow,
+          },
+          e,
+        );
+      }}
       onClick={(e) => {
         e.stopPropagation();
         onSelectImage(null);
@@ -647,7 +669,6 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
             contentEditable
             suppressContentEditableWarning
             spellCheck={false}
-            data-placeholder="（空段落，点击输入）"
             style={{
               ...pStyle,
               maxHeight: editorHeight,
@@ -731,7 +752,7 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
             }}
             onBlur={(e) => {
               const nextEl = e.relatedTarget as HTMLElement | null;
-              if (nextEl?.closest('[data-format-bar="true"]')) {
+              if (nextEl?.closest('[data-format-bar="true"], [data-context-menu="true"]')) {
                 void commitTextOnly();
                 return;
               }
@@ -813,6 +834,23 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
                   return;
                 }
               }
+              // ArrowLeft at start / ArrowRight at end -> Word-like continuous navigation across paragraphs
+              if (e.key === 'ArrowLeft' && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey && el) {
+                const sel = getSelectionOffsets(el);
+                if (sel && sel.start === 0 && sel.end === 0) {
+                  e.preventDefault();
+                  void commitTextOnly().then(() => onMoveFocus('prev', p.id));
+                  return;
+                }
+              }
+              if (e.key === 'ArrowRight' && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey && el) {
+                const sel = getSelectionOffsets(el);
+                if (sel && sel.start === sel.end && sel.end >= draftRef.current.length) {
+                  e.preventDefault();
+                  void commitTextOnly().then(() => onMoveFocus('next', p.id));
+                  return;
+                }
+              }
               // ArrowUp on first visual line -> move to previous paragraph
               if (e.key === 'ArrowUp' && !e.shiftKey && !e.metaKey && !e.ctrlKey && el && isCaretOnBoundaryLine(el, 'first')) {
                 e.preventDefault();
@@ -846,13 +884,13 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
             }}
           />
 
-          {p.hasProtectedNodes && (
+          {p.hasProtectedNodes && showFormattingMarks && (
             <div className="inline-protected-hint">
               <Lock size={11} />
               <span>受保护微软节点已行内锁定，所见即所得修改绝不破坏原公式/图片/域代码</span>
             </div>
           )}
-          {p.hasSectionBreak && !omitId && (
+          {p.hasSectionBreak && !omitId && showFormattingMarks && (
             <span className="section-break-badge" title="Word 原生分节符">
               {p.sectionBreakNextPage ? '分节符（下一页）' : '分节符（连续）'}
             </span>
@@ -862,12 +900,14 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
         <p className="doc-paragraph" style={pStyle}>
           {p.listMarker && <span className="list-marker">{p.listMarker} </span>}
           {p.segments.length === 0 ? (
-            p.hasSectionBreak && !omitId ? (
+            p.hasSectionBreak && !omitId && showFormattingMarks ? (
               <span className="section-break-line" title="Word 原生分节符">
                 <span>{p.sectionBreakNextPage ? '分节符（下一页）' : '分节符（连续）'}</span>
               </span>
             ) : (
-              <span className="empty-placeholder" style={{ opacity: 0.22, fontSize: 12 }}>（空段落，点击输入）</span>
+              <span className={`empty-placeholder ${showFormattingMarks ? 'pilcrow-mark' : ''}`} aria-hidden="true">
+                {showFormattingMarks ? '¶' : '\u200B'}
+              </span>
             )
           ) : (
             (() => {
@@ -1028,7 +1068,7 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
                 }
                 if (seg.kind === 'break') {
                   if (seg.breakType === 'page') {
-                    return <span key={idx} className="page-break-line">分页符</span>;
+                    return showFormattingMarks ? <span key={idx} className="page-break-line">分页符</span> : null;
                   }
                   editableCursor += 1;
                   if (seg.breakType === 'tab') {
@@ -1040,9 +1080,12 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
               });
             })()
           )}
+          {showFormattingMarks && p.segments.length > 0 && (
+            <span className="pilcrow-mark" aria-hidden="true">¶</span>
+          )}
         </p>
       )}
-      {!isEditing && p.hasSectionBreak && p.segments.length > 0 && !omitId && (
+      {!isEditing && p.hasSectionBreak && p.segments.length > 0 && !omitId && showFormattingMarks && (
         <span className="section-break-badge" title="Word 原生分节符">
           {p.sectionBreakNextPage ? '分节符（下一页）' : '分节符（连续）'}
         </span>
@@ -1056,6 +1099,7 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
   zoom,
   pageView,
   showRuler,
+  showFormattingMarks = false,
   readOnly = false,
   multiSelection,
   onMultiSelectionChange,
@@ -1086,6 +1130,11 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
   const [expandFooters, setExpandFooters] = useState(false);
   const [activeHfPage, setActiveHfPage] = useState(0);
   const [selectedImageKey, setSelectedImageKey] = useState<string | null>(null);
+  const [contextMenu, setContextMenu] = useState<{
+    x: number;
+    y: number;
+    ctx: ActiveSelectionContext;
+  } | null>(null);
   const [colResize, setColResize] = useState<{
     tableId: string;
     boundaryIdx: number;
@@ -1146,8 +1195,32 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
   );
 
   useEffect(() => {
-    if (readOnly) setSelectedImageKey(null);
+    if (readOnly) {
+      setSelectedImageKey(null);
+      setContextMenu(null);
+    }
   }, [readOnly]);
+
+  useEffect(() => {
+    if (!contextMenu) return;
+    const dismiss = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('[data-context-menu="true"]')) return;
+      setContextMenu(null);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setContextMenu(null);
+    };
+    const onScroll = () => setContextMenu(null);
+    window.addEventListener('mousedown', dismiss);
+    window.addEventListener('keydown', onKey);
+    window.addEventListener('scroll', onScroll, true);
+    return () => {
+      window.removeEventListener('mousedown', dismiss);
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('scroll', onScroll, true);
+    };
+  }, [contextMenu]);
 
   // Support macOS trackpad pinch-to-zoom (Ctrl + wheel in Chromium)
   useEffect(() => {
@@ -1465,6 +1538,21 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
     return out;
   }, [blockPages, document.pageSetup, sections]);
 
+  const handleContextMenuOpen = useCallback(
+    (ctx: ActiveSelectionContext, e: React.MouseEvent<HTMLDivElement>) => {
+      if (readOnly) return;
+      if (activeTargetIdRef.current !== ctx.paragraph.id) {
+        handleActivate(ctx);
+      }
+      const menuW = 196;
+      const menuH = ctx.inTableCell ? 330 : 210;
+      const x = Math.min(e.clientX, Math.max(8, window.innerWidth - menuW - 12));
+      const y = Math.min(e.clientY, Math.max(8, window.innerHeight - menuH - 12));
+      setContextMenu({ x, y, ctx });
+    },
+    [handleActivate, readOnly],
+  );
+
   const paragraph = (p: ParagraphBlock, measuring: boolean, props: Partial<EditableParagraphProps> = {}) => {
     const effectiveEditing = !readOnly && (props.isEditing ?? (!measuring && activeTargetId === p.id));
     const effectiveActivate = readOnly ? () => {} : (props.onActivate ?? handleActivate);
@@ -1475,6 +1563,7 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
         p={p}
         media={document.media}
         isHighlighted={!measuring && activeHighlightId === p.id}
+        showFormattingMarks={!measuring && !readOnly && showFormattingMarks}
         omitId={measuring}
         trackChanges={trackChanges}
         author={author}
@@ -1488,6 +1577,7 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
         }}
         formatPainterActive={!readOnly && formatPainterActive}
         onApplyFormatPainter={onApplyFormatPainter}
+        onContextMenuOpen={readOnly || measuring ? undefined : handleContextMenuOpen}
         onDeactivate={handleDeactivate}
         onMoveFocus={handleMoveFocus}
         onTableTab={handleTableTab}
@@ -1585,12 +1675,20 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
     };
 
     const b = tbl.borders;
-    const tableStyle: React.CSSProperties = b
+    const hasExplicitWidths = Boolean(
+      source.colWidthsPt &&
+        source.colWidthsPt.length === columns.length &&
+        source.widthType !== 'pct',
+    );
+    const naturalWidthPx = hasExplicitWidths ? Math.round(totalWidth * PT_TO_PX) : 0;
+    const useNaturalWidth =
+      naturalWidthPx > 0 && naturalWidthPx < columnWidth - 4 && pageView;
+    const tableStyle: React.CSSProperties = useNaturalWidth
       ? {
-          borderTop: b.top,
-          borderBottom: b.bottom,
-          borderLeft: b.left,
-          borderRight: b.right,
+          width: `${naturalWidthPx}px`,
+          maxWidth: '100%',
+          marginLeft: tbl.align === 'center' || tbl.align === 'right' ? 'auto' : undefined,
+          marginRight: tbl.align === 'center' ? 'auto' : undefined,
         }
       : {};
 
@@ -1626,8 +1724,11 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
               const isFirstRow = row === source.rows[0];
               const isLastRow = row === source.rows.at(-1);
               let gridColCursor = 0;
+              const rowHeightStyle: React.CSSProperties | undefined = row.heightPt
+                ? { height: `${Math.round(row.heightPt * PT_TO_PX)}px` }
+                : undefined;
               return (
-                <tr key={row.id}>
+                <tr key={row.id} style={rowHeightStyle}>
                   {row.cells.map((cell, cIdx) => {
                     const cellGridStart = gridColCursor;
                     const cellGridEnd = cellGridStart + Math.max(1, cell.colSpan);
@@ -1636,11 +1737,18 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
                     const isFirstCol = cIdx === 0;
                     const isLastCol = cIdx === row.cells.length - 1;
                     const cb = cell.cellBorders;
+                    const fallbackBorder = b
+                      ? 'none'
+                      : showFormattingMarks
+                        ? '1px dashed rgba(148, 163, 184, 0.5)'
+                        : cell.borderColor || tbl.borderColor
+                          ? `1px solid ${cell.borderColor ?? tbl.borderColor}`
+                          : 'none';
 
-                    const borderTop = cb?.top ?? (isFirstRow ? b?.top : b?.insideH) ?? `1px solid ${cell.borderColor ?? tbl.borderColor ?? '#cbd5e1'}`;
-                    const borderBottom = cb?.bottom ?? (isLastRow ? b?.bottom : b?.insideH) ?? `1px solid ${cell.borderColor ?? tbl.borderColor ?? '#cbd5e1'}`;
-                    const borderLeft = cb?.left ?? (isFirstCol ? b?.left : b?.insideV) ?? `1px solid ${cell.borderColor ?? tbl.borderColor ?? '#cbd5e1'}`;
-                    const borderRight = cb?.right ?? (isLastCol ? b?.right : b?.insideV) ?? `1px solid ${cell.borderColor ?? tbl.borderColor ?? '#cbd5e1'}`;
+                    const borderTop = cb?.top ?? (isFirstRow ? b?.top : b?.insideH) ?? fallbackBorder;
+                    const borderBottom = cb?.bottom ?? (isLastRow ? b?.bottom : b?.insideH) ?? fallbackBorder;
+                    const borderLeft = cb?.left ?? (isFirstCol ? b?.left : b?.insideV) ?? fallbackBorder;
+                    const borderRight = cb?.right ?? (isLastCol ? b?.right : b?.insideV) ?? fallbackBorder;
                     const boundaryIdx = cellGridEnd - 1;
                     const canResizeRight = !readOnly && !measuring && boundaryIdx >= 0 && boundaryIdx < columns.length - 1;
 
@@ -1875,8 +1983,31 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
           const { setup: sheetSetup, geo: sheetGeo } = sheetGeos[pageIdx];
           const pnMeta = pageNumberMeta[pageIdx] ?? { label: String(pageIdx + 1), isFirstInSection: pageIdx === 0, totalLabel: String(blockPages.length) };
           const suppressHf = Boolean(sheetSetup.differentFirstPage && pnMeta.isFirstInSection);
-          const pageHeaders = suppressHf ? [] : (pageIdx === 0 ? visibleHeaders : document.headers.slice(0, 1));
-          const pageFooters = suppressHf ? [] : (pageIdx === blockPages.length - 1 ? visibleFooters : document.footers.slice(0, 1));
+          const secInfo = sections[pageObj.sectionIndex];
+          const hasSectionHdrMeta = sections.some((s) => s.headerPartPath !== undefined);
+          const hasSectionFtrMeta = sections.some((s) => s.footerPartPath !== undefined);
+          const secHeader = secInfo?.headerPartPath
+            ? document.headers.find((h) => h.partPath === secInfo.headerPartPath)
+            : undefined;
+          const secFooter = secInfo?.footerPartPath
+            ? document.footers.find((f) => f.partPath === secInfo.footerPartPath)
+            : undefined;
+          const pageHeaders = suppressHf
+            ? []
+            : hasSectionHdrMeta
+              ? (expandHeaders && pageIdx === 0 ? document.headers : secHeader ? [secHeader] : [])
+              : (pageIdx === 0 ? visibleHeaders : document.headers.slice(0, 1));
+          const pageFooters = suppressHf
+            ? []
+            : hasSectionFtrMeta
+              ? (expandFooters && pageIdx === blockPages.length - 1 ? document.footers : secFooter ? [secFooter] : [])
+              : (pageIdx === blockPages.length - 1 ? visibleFooters : document.footers.slice(0, 1));
+          const editingHeaderOnPage =
+            clampedHfPage === pageIdx &&
+            pageHeaders.some((hf) => hf.paragraphs.some((p) => p.id === activeTargetId));
+          const editingFooterOnPage =
+            clampedHfPage === pageIdx &&
+            pageFooters.some((hf) => hf.paragraphs.some((p) => p.id === activeTargetId));
           return (
           <article key={pageIdx} className={`paper-sheet ${pageView ? 'paged-sheet' : ''}`}
             data-section-index={pageObj.sectionIndex}
@@ -1892,11 +2023,11 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
               '--body-height': `${sheetGeo.bodyHeight}px`,
             } as React.CSSProperties}>
             {pageHeaders.length > 0 && (
-              <div className="hf-band">
-                {pageIdx === 0 && (
+              <div className={`hf-band ${editingHeaderOnPage || showFormattingMarks ? 'hf-active' : ''}`}>
+                {(editingHeaderOnPage || (showFormattingMarks && pageIdx === 0)) && (
                   <div className="hf-tag" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <span>页眉 · 可点击无损修改{document.headers.length > 1 ? `（共 ${document.headers.length} 节）` : ''}</span>
-                    {document.headers.length > 1 && (
+                    <span>页眉{document.headers.length > 1 ? ` · 共 ${document.headers.length} 节` : ''}</span>
+                    {document.headers.length > 1 && pageIdx === 0 && (
                       <button
                         className="small-btn"
                         style={{ height: 20, fontSize: 10.5, padding: '0 6px' }}
@@ -1983,11 +2114,11 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
             </div>
 
             {pageFooters.length > 0 && (
-              <div className="hf-band footer">
-                {pageIdx === blockPages.length - 1 && (
+              <div className={`hf-band footer ${editingFooterOnPage || showFormattingMarks ? 'hf-active' : ''}`}>
+                {(editingFooterOnPage || (showFormattingMarks && pageIdx === blockPages.length - 1)) && (
                   <div className="hf-tag" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <span>页脚 · 可点击无损修改{document.footers.length > 1 ? `（共 ${document.footers.length} 节）` : ''}</span>
-                    {document.footers.length > 1 && (
+                    <span>页脚{document.footers.length > 1 ? ` · 共 ${document.footers.length} 节` : ''}</span>
+                    {document.footers.length > 1 && pageIdx === blockPages.length - 1 && (
                       <button
                         className="small-btn"
                         style={{ height: 20, fontSize: 10.5, padding: '0 6px' }}
@@ -2029,7 +2160,7 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
               </div>
             )}
 
-            {pageView && (
+            {pageView && showFormattingMarks && (
               <div className="page-number-badge">
                 {sections.length > 1 ? `第 ${pageObj.sectionIndex + 1} 节 · ` : ''}第 {pnMeta.label} / {pnMeta.totalLabel} 页
               </div>
@@ -2039,6 +2170,170 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
         })}
         </div>
       </div>
+        );
+      })()}
+      {contextMenu && !readOnly && (() => {
+        const cmCtx = contextMenu.ctx;
+        const freshTarget =
+          activeSelection && activeSelection.paragraph.id === cmCtx.paragraph.id
+            ? activeSelection
+            : cmCtx;
+        const targetP = freshTarget.paragraph;
+        const selRange =
+          freshTarget.selectionRange && freshTarget.selectionRange.end > freshTarget.selectionRange.start
+            ? freshTarget.selectionRange
+            : undefined;
+        const fmt = getFormatAtSelection(targetP, selRange, freshTarget.caretOffset);
+        const runCtxEdit = (op: EditOperation) => {
+          setContextMenu(null);
+          const commit = localCommitRef.current;
+          if (commit) void commit().then(() => onEdit(op));
+          else void onEdit(op);
+        };
+        return (
+          <div
+            className="word-context-menu"
+            data-context-menu="true"
+            style={{ left: contextMenu.x, top: contextMenu.y }}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <button
+              onClick={() => {
+                setContextMenu(null);
+                window.document.execCommand('cut');
+              }}
+            >
+              <span>剪切</span>
+              <kbd>⌘X</kbd>
+            </button>
+            <button
+              onClick={() => {
+                setContextMenu(null);
+                window.document.execCommand('copy');
+              }}
+            >
+              <span>拷贝</span>
+              <kbd>⌘C</kbd>
+            </button>
+            <button
+              onClick={() => {
+                setContextMenu(null);
+                window.document.execCommand('paste');
+              }}
+            >
+              <span>粘贴</span>
+              <kbd>⌘V</kbd>
+            </button>
+            <div className="ctx-sep" />
+            <button
+              className={fmt.bold ? 'checked' : ''}
+              onClick={() =>
+                runCtxEdit({
+                  type: 'formatParagraph',
+                  targetId: targetP.id,
+                  format: { bold: !fmt.bold },
+                  range: selRange,
+                })
+              }
+            >
+              <span>{fmt.bold ? '✓ 加粗' : '加粗'}</span>
+              <kbd>⌘B</kbd>
+            </button>
+            <button
+              className={fmt.italic ? 'checked' : ''}
+              onClick={() =>
+                runCtxEdit({
+                  type: 'formatParagraph',
+                  targetId: targetP.id,
+                  format: { italic: !fmt.italic },
+                  range: selRange,
+                })
+              }
+            >
+              <span>{fmt.italic ? '✓ 斜体' : '斜体'}</span>
+              <kbd>⌘I</kbd>
+            </button>
+            <button
+              className={fmt.underline ? 'checked' : ''}
+              onClick={() =>
+                runCtxEdit({
+                  type: 'formatParagraph',
+                  targetId: targetP.id,
+                  format: { underline: !fmt.underline },
+                  range: selRange,
+                })
+              }
+            >
+              <span>{fmt.underline ? '✓ 取消下划线' : '下划线'}</span>
+              <kbd>⌘U</kbd>
+            </button>
+            <button
+              onClick={() =>
+                runCtxEdit({
+                  type: 'formatParagraph',
+                  targetId: targetP.id,
+                  format: { clearFormatting: true },
+                  range: selRange,
+                })
+              }
+            >
+              <span>清除格式</span>
+            </button>
+            {cmCtx.inTableCell && cmCtx.tableId && cmCtx.rowIndex !== undefined && cmCtx.colIndex !== undefined && (
+              <>
+                <div className="ctx-sep" />
+                <button
+                  onClick={() =>
+                    runCtxEdit({
+                      type: 'cloneTableRow',
+                      tableId: cmCtx.tableId!,
+                      afterRowIndex: cmCtx.rowIndex!,
+                    })
+                  }
+                >
+                  <span>在下方插入行</span>
+                </button>
+                {cmCtx.canDeleteRow && (
+                  <button
+                    className="danger"
+                    onClick={() =>
+                      runCtxEdit({
+                        type: 'deleteTableRow',
+                        tableId: cmCtx.tableId!,
+                        rowIndex: cmCtx.rowIndex!,
+                      })
+                    }
+                  >
+                    <span>删除本行</span>
+                  </button>
+                )}
+                <button
+                  onClick={() =>
+                    runCtxEdit({
+                      type: 'insertTableColumn',
+                      tableId: cmCtx.tableId!,
+                      afterColIndex: cmCtx.colIndex!,
+                    })
+                  }
+                >
+                  <span>在右侧插入列</span>
+                </button>
+                <button
+                  className="danger"
+                  onClick={() =>
+                    runCtxEdit({
+                      type: 'deleteTableColumn',
+                      tableId: cmCtx.tableId!,
+                      colIndex: cmCtx.colIndex!,
+                    })
+                  }
+                >
+                  <span>删除本列</span>
+                </button>
+              </>
+            )}
+          </div>
         );
       })()}
     </main>

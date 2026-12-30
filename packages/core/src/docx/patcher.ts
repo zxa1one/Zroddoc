@@ -474,13 +474,50 @@ export function patchParagraphFormat(
   format: ParagraphFormatPatch,
   range?: { start: number; end: number },
 ): { xml: string; changed: boolean } {
+  const buildPPrRPrPatch = (createIfMissing: boolean): XmlPatch | null => {
+    const pPr = findChild(pEl, 'w:pPr');
+    if (pPr) {
+      const pPrRPr = findChild(pPr, 'w:rPr');
+      if (pPrRPr) {
+        const raw = xml.slice(pPrRPr.start, pPrRPr.end);
+        const updated = updateRPrXml(raw, format);
+        return updated !== raw ? { start: pPrRPr.start, end: pPrRPr.end, replacement: updated } : null;
+      }
+      if (!createIfMissing) return null;
+      const created = updateRPrXml('<w:rPr></w:rPr>', format);
+      if (pPr.selfClosing) {
+        return { start: pPr.start, end: pPr.end, replacement: `<w:pPr>${created}</w:pPr>` };
+      }
+      const sectAnchor = findChild(pPr, 'w:sectPr');
+      const insertAt = sectAnchor ? sectAnchor.start : pPr.closeTagStart;
+      return { start: insertAt, end: insertAt, replacement: created };
+    }
+    if (!createIfMissing) return null;
+    const created = `<w:pPr>${updateRPrXml('<w:rPr></w:rPr>', format)}</w:pPr>`;
+    if (pEl.selfClosing) {
+      return {
+        start: pEl.start,
+        end: pEl.end,
+        replacement: `<${pEl.name}${pEl.rawAttrs}>${created}</${pEl.name}>`,
+      };
+    }
+    return { start: pEl.openTagEnd, end: pEl.openTagEnd, replacement: created };
+  };
+
   // Range-scoped formatting: surgically split only the touched direct <w:r> runs
   if (range && range.end > range.start) {
-    const { slots } = collectEditableSlots(pEl, xml);
+    const { slots, plainText } = collectEditableSlots(pEl, xml);
     if (slots.length === 0) return { xml, changed: false };
 
     const patches: XmlPatch[] = [];
     const processedRuns = new Set<XmlElement>();
+
+    // When the selection covers the whole paragraph, also sync <w:pPr><w:rPr> like Word
+    // so stale paragraph-mark formatting (e.g. underline) doesn't linger on future edits.
+    if (range.start <= 0 && range.end >= plainText.length) {
+      const pPrPatch = buildPPrRPrPatch(false);
+      if (pPrPatch) patches.push(pPrPatch);
+    }
 
     for (const slot of slots) {
       if (slot.charEnd <= range.start || slot.charStart >= range.end) continue;
@@ -528,11 +565,13 @@ export function patchParagraphFormat(
     return { xml: nextXml, changed: true };
   }
 
-  // Whole-paragraph formatting: update every editable <w:r> + <w:pPr><w:rPr>
+  // Whole-paragraph formatting: update every editable <w:r> AND <w:pPr><w:rPr>
+  // (including empty paragraphs so formatting before typing matches Word).
   const runs = collectDescendants(pEl, (c) => c.name === 'w:r' && Boolean(findChild(c, 'w:t')));
-  if (runs.length === 0) return { xml, changed: false };
-
   const patches: XmlPatch[] = [];
+
+  const pPrPatch = buildPPrRPrPatch(runs.length === 0);
+  if (pPrPatch) patches.push(pPrPatch);
 
   for (const run of runs) {
     const rPr = findChild(run, 'w:rPr');
@@ -545,6 +584,7 @@ export function patchParagraphFormat(
     }
   }
 
+  if (patches.length === 0) return { xml, changed: false };
   const nextXml = applyXmlPatches(xml, patches);
   assertValidXml(nextXml);
   return { xml: nextXml, changed: true };

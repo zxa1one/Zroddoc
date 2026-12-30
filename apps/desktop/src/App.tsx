@@ -85,11 +85,28 @@ export default function App() {
   const [headingPageHints, setHeadingPageHints] = useState<Record<string, number>>({});
   const [pageView, setPageView] = useState(true);
   const [showRuler, setShowRuler] = useState(true);
+  const [showFormattingMarks, setShowFormattingMarks] = useState(false);
   const [readingMode, setReadingMode] = useState(false);
   const [zoom, setZoom] = useState(1);
   const [saveDialogDefaults, setSaveDialogDefaults] = useState<SaveDefaultsPayload | null>(null);
-  const [showLeft, setShowLeft] = useState(true);
-  const [showRight, setShowRight] = useState(true);
+  const [showLeft, setShowLeft] = useState(() => localStorage.getItem('zroddoc.panel.left') !== '0');
+  const [showRight, setShowRight] = useState(() => localStorage.getItem('zroddoc.panel.right') !== '0');
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('zroddoc.panel.left', showLeft ? '1' : '0');
+    } catch {
+      // Ignore storage failures
+    }
+  }, [showLeft]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('zroddoc.panel.right', showRight ? '1' : '0');
+    } catch {
+      // Ignore storage failures
+    }
+  }, [showRight]);
   const [showFind, setShowFind] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [replaceText, setReplaceText] = useState('');
@@ -970,6 +987,8 @@ export default function App() {
           references={session.document.references}
           headingPageHints={headingPageHints}
           showRuler={showRuler}
+          showFormattingMarks={showFormattingMarks}
+          onToggleFormattingMarks={() => setShowFormattingMarks((v) => !v)}
           formatPainter={formatPainter}
           installedFonts={installedFonts}
           trackChanges={trackChanges}
@@ -998,6 +1017,7 @@ export default function App() {
               onJumpToBlock={handleJumpToBlock}
               onSwitchFile={(p) => void handleOpenPath(p)}
               onOpenDialog={() => void handleOpenDialog()}
+              onClose={() => setShowLeft(false)}
             />
           )}
 
@@ -1030,6 +1050,7 @@ export default function App() {
               zoom={zoom}
               pageView={pageView || printing}
               showRuler={showRuler && !printing && !readingMode}
+              showFormattingMarks={showFormattingMarks && !printing && !readingMode}
               readOnly={readingMode}
               multiSelection={readingMode ? null : multiSelection}
               onMultiSelectionChange={setMultiSelection}
@@ -1076,6 +1097,7 @@ export default function App() {
               onResetAll={() => void handleResetAll()}
               onRevealInFinder={() => void window.intactApi.revealInFinder()}
               onOpenInOnlyOffice={() => void window.intactApi.openInOnlyOffice()}
+              onClose={() => setShowRight(false)}
             />
           )}
         </div>

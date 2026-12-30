@@ -56,12 +56,74 @@ interface RecentItem {
 }
 
 let mainWindow: BrowserWindow | null = null;
+let appReady = false;
+let rendererReady = false;
 const openTabs = new Map<string, OpenTab>();
 const tabOrder: string[] = [];
 let activeTabId: string | null = null;
 let tabSeq = 1;
-let pendingOpenPath: string | null = null;
+const pendingOpenPaths: string[] = [];
 let recoveryDialogOpen = false;
+
+function isSupportedDocPath(filePath: string): boolean {
+  return /\.(docx|docm)$/i.test(filePath);
+}
+
+function focusMainWindow(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (typeof mainWindow.isMinimized === 'function' && mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show?.();
+  mainWindow.focus?.();
+  if (process.platform === 'darwin' && typeof app.focus === 'function') {
+    app.focus({ steal: true });
+  }
+}
+
+function flushPendingOpens(): WorkspaceStatePayload | null {
+  if (!appReady || pendingOpenPaths.length === 0) return null;
+  let lastWorkspace: WorkspaceStatePayload | null = null;
+  while (pendingOpenPaths.length > 0) {
+    const filePath = pendingOpenPaths.shift()!;
+    if (!isSupportedDocPath(filePath) || !fs.existsSync(filePath)) continue;
+    try {
+      lastWorkspace = openDocxFromPath(filePath);
+    } catch (err) {
+      console.error('Failed to open external document:', filePath, err);
+    }
+  }
+  if (lastWorkspace && mainWindow && !mainWindow.isDestroyed() && rendererReady) {
+    mainWindow.webContents.send('doc:external-opened', lastWorkspace);
+    focusMainWindow();
+  }
+  return lastWorkspace;
+}
+
+function queueExternalOpen(filePath: string): void {
+  if (!filePath || !isSupportedDocPath(filePath)) return;
+  const resolved = path.resolve(filePath);
+  if (!pendingOpenPaths.includes(resolved)) {
+    pendingOpenPaths.push(resolved);
+  }
+  if (!appReady) return;
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    createWindow();
+    return;
+  }
+  if (rendererReady) {
+    flushPendingOpens();
+  } else {
+    focusMainWindow();
+  }
+}
+
+function queueDocxArgs(argv: string[]): void {
+  for (const arg of argv.slice(1)) {
+    if (!arg || arg.startsWith('-')) continue;
+    if (isSupportedDocPath(arg) && fs.existsSync(arg)) {
+      queueExternalOpen(arg);
+    }
+  }
+}
 
 const hasOnlyOffice = fs.existsSync('/Applications/ONLYOFFICE.app');
 
@@ -446,15 +508,14 @@ function createWindow(startup = false): void {
     void mainWindow.loadFile(path.join(__dirname, '../dist/index.html'));
   }
 
+  rendererReady = false;
+  mainWindow.webContents.on('did-start-loading', () => {
+    rendererReady = false;
+  });
+
   mainWindow.webContents.on('did-finish-load', () => {
-    if (pendingOpenPath && fs.existsSync(pendingOpenPath)) {
-      try {
-        const ws = openDocxFromPath(pendingOpenPath);
-        mainWindow?.webContents.send('doc:external-opened', ws);
-      } catch {
-        // Ignore invalid pending file
-      }
-      pendingOpenPath = null;
+    if (pendingOpenPaths.length > 0) {
+      flushPendingOpens();
     }
   });
 
@@ -514,6 +575,7 @@ function createWindow(startup = false): void {
     openTabs.clear();
     tabOrder.length = 0;
     activeTabId = null;
+    rendererReady = false;
     mainWindow = null;
   });
 }
@@ -599,7 +661,11 @@ function buildAppMenu(): void {
 
 function registerIpcHandlers(): void {
   ipcMain.handle('doc:get-recent', () => loadRecentFiles());
-  ipcMain.handle('doc:get-workspace', () => getWorkspacePayload());
+  ipcMain.handle('doc:get-workspace', () => {
+    rendererReady = true;
+    const opened = flushPendingOpens();
+    return opened ?? getWorkspacePayload();
+  });
   ipcMain.handle('doc:import-fonts', async () => {
     if (!mainWindow || process.platform !== 'darwin') return false;
     const selection = await dialog.showOpenDialog(mainWindow, {
@@ -895,31 +961,23 @@ function registerIpcHandlers(): void {
 
 app.on('open-file', (event, filePath) => {
   event.preventDefault();
-  if (!/\.(docx|docm)$/i.test(filePath)) return;
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    try {
-      const ws = openDocxFromPath(filePath);
-      mainWindow.webContents.send('doc:external-opened', ws);
-      mainWindow.show();
-    } catch {
-      // Ignore
-    }
-  } else {
-    pendingOpenPath = filePath;
-  }
+  queueExternalOpen(filePath);
 });
 
 // A second instance must never offer to discard a running instance's snapshots.
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
-  app.on('second-instance', () => {
-    if (!mainWindow && app.isReady()) createWindow();
-    mainWindow?.show();
+  app.on('second-instance', (_event, commandLine) => {
+    queueDocxArgs(commandLine);
+    if (!mainWindow && appReady) createWindow();
+    focusMainWindow();
   });
   app.whenReady().then(() => {
+    appReady = true;
     buildAppMenu();
     registerIpcHandlers();
+    queueDocxArgs(process.argv);
     createWindow(true);
 
     app.on('activate', () => {

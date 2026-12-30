@@ -38,12 +38,14 @@ import {
   matchWindowsStandardFont,
   mergeRunFormats,
   normalizeHexColor,
+  parseBorderCss,
   parseNumberingXml,
   parsePageSetup,
   parseParagraphProperties,
   parseRelationshipsXml,
   parseRunProperties,
   parseStylesXml,
+  parseTableBorders,
   resolveStyleChain,
   twipsToPt,
   type NumberingInfo,
@@ -321,12 +323,16 @@ export function parseParagraphElement(
   partPath: string,
   rels: RelationshipMap,
   ctx: ParseContext,
+  tableRunFormat?: RunFormat,
 ): ParagraphBlock {
   const pPrEl = findChild(pEl, 'w:pPr');
   const pProps = parseParagraphProperties(pPrEl);
   const styleDef = resolveStyleChain(pProps.styleId ?? ctx.docDefaults.paragraphStyleId, ctx.styles);
+  // Per ECMA-376 §17.3.1.29, <w:pPr><w:rPr> formats the paragraph mark (and empty-paragraph typing)
+  // only — existing <w:r> runs inherit docDefaults -> tableStyle -> paragraphStyle, never <w:pPr><w:rPr>.
+  const runBaseFormat = mergeRunFormats(ctx.docDefaults.runFormat, tableRunFormat, styleDef?.runFormat);
   const pPrRunFmt = parseRunProperties(pPrEl ? findChild(pPrEl, 'w:rPr') : undefined);
-  const defaultFormat = mergeRunFormats(ctx.docDefaults.runFormat, styleDef?.runFormat, pPrRunFmt);
+  const defaultFormat = mergeRunFormats(runBaseFormat, pPrRunFmt);
 
   const segments: ParagraphSegment[] = [];
   let plainText = '';
@@ -386,7 +392,7 @@ export function parseParagraphElement(
           if (fType === 'end' && fieldState) {
             const fk = detectPageFieldKind(fieldState.instr);
             if (fk && !fieldState.emitted) {
-              const rFmt = mergeRunFormats(defaultFormat, parseRunProperties(findChild(child, 'w:rPr')));
+              const rFmt = mergeRunFormats(runBaseFormat, parseRunProperties(findChild(child, 'w:rPr')));
               segments.push({ kind: 'field', fieldKind: fk, fallbackText: '1', format: rFmt });
             }
             fieldState = null;
@@ -401,7 +407,7 @@ export function parseParagraphElement(
           const fk = detectPageFieldKind(fieldState.instr);
           if (fk) {
             if (!fieldState.emitted) {
-              const rFmt = mergeRunFormats(defaultFormat, parseRunProperties(findChild(child, 'w:rPr')));
+              const rFmt = mergeRunFormats(runBaseFormat, parseRunProperties(findChild(child, 'w:rPr')));
               const tEl = findChild(child, 'w:t');
               segments.push({
                 kind: 'field',
@@ -415,7 +421,7 @@ export function parseParagraphElement(
           }
         }
 
-        const res = parseRunElement(child, defaultFormat, rels, partPath, ctx, trackChange, hyperlink);
+        const res = parseRunElement(child, runBaseFormat, rels, partPath, ctx, trackChange, hyperlink);
         for (const s of res.segments) {
           if (s.kind === 'protected' && s.category === 'comment' && s.refId) {
             if (!commentIds.includes(s.refId)) commentIds.push(s.refId);
@@ -512,7 +518,7 @@ export function parseParagraphElement(
         const fk = detectPageFieldKind(getAttr(child, 'instr') ?? '');
         if (fk) {
           const firstR = findChild(child, 'w:r');
-          const rFmt = mergeRunFormats(defaultFormat, parseRunProperties(firstR ? findChild(firstR, 'w:rPr') : undefined));
+          const rFmt = mergeRunFormats(runBaseFormat, parseRunProperties(firstR ? findChild(firstR, 'w:rPr') : undefined));
           const fallback = collectDescendants(child, (n) => n.name === 'w:t')
             .map((t) => t.directText)
             .join('') || '1';
@@ -535,6 +541,23 @@ export function parseParagraphElement(
   const outlineLevel = pProps.outlineLevel ?? styleDef?.outlineLevel;
   const listMarker = resolveListMarker(pProps.numId, pProps.ilvl, ctx);
 
+  const mergedBorders =
+    styleDef?.borders || pProps.borders
+      ? {
+          top: pProps.borders?.top ?? styleDef?.borders?.top,
+          bottom: pProps.borders?.bottom ?? styleDef?.borders?.bottom,
+          left: pProps.borders?.left ?? styleDef?.borders?.left,
+          right: pProps.borders?.right ?? styleDef?.borders?.right,
+        }
+      : undefined;
+  const effectiveLineHeightRule = pProps.lineHeightRule ?? styleDef?.lineHeightRule;
+  const effectiveLineHeightPt =
+    pProps.lineHeightRule !== undefined
+      ? pProps.lineHeightPt
+      : pProps.lineHeight !== undefined
+        ? undefined
+        : styleDef?.lineHeightPt;
+
   return {
     type: 'paragraph',
     id,
@@ -550,6 +573,9 @@ export function parseParagraphElement(
     spaceBeforePt: pProps.spaceBeforePt ?? styleDef?.spaceBeforePt,
     spaceAfterPt: pProps.spaceAfterPt ?? styleDef?.spaceAfterPt ?? ctx.docDefaults.spaceAfterPt,
     lineHeight: pProps.lineHeight ?? styleDef?.lineHeight ?? ctx.docDefaults.lineHeight ?? 1.45,
+    lineHeightPt: effectiveLineHeightPt,
+    lineHeightRule: effectiveLineHeightRule,
+    borders: mergedBorders,
     pageBreakBefore: pProps.pageBreakBefore,
     keepNext: pProps.keepNext ?? styleDef?.keepNext,
     keepLines: pProps.keepLines ?? styleDef?.keepLines,
@@ -565,18 +591,6 @@ export function parseParagraphElement(
   };
 }
 
-function parseBorderCss(borderEl: XmlElement | undefined): string | undefined {
-  if (!borderEl) return undefined;
-  const val = (getAttr(borderEl, 'val') ?? '').toLowerCase();
-  if (val === 'none' || val === 'nil') return 'none';
-  const szRaw = Number.parseFloat(getAttr(borderEl, 'sz') ?? '4');
-  // OOXML border sz is in 1/8 pt
-  const px = Number.isFinite(szRaw) ? Math.max(1, Math.round((szRaw / 8) * (96 / 72) * 10) / 10) : 1;
-  const color = normalizeHexColor(getAttr(borderEl, 'color')) ?? '#CBD5E1';
-  const style = val === 'dashed' ? 'dashed' : val === 'dotted' ? 'dotted' : val === 'double' ? 'double' : 'solid';
-  return `${px}px ${style} ${color}`;
-}
-
 function parseTableElement(
   tblEl: XmlElement,
   tableId: string,
@@ -585,28 +599,53 @@ function parseTableElement(
   ctx: ParseContext,
 ): TableBlock {
   const tblPr = findChild(tblEl, 'w:tblPr');
+  const tblStyleEl = tblPr ? findChild(tblPr, 'w:tblStyle') : undefined;
+  const tblStyleDef = resolveStyleChain(tblStyleEl ? getAttr(tblStyleEl, 'val') : undefined, ctx.styles);
+  const styleBorders = tblStyleDef?.tableBorders;
+
+  let align: TableBlock['align'];
+  let widthType: TableBlock['widthType'];
+  let widthValue: number | undefined;
   let tableBorderColor: string | undefined;
-  let borders: TableBorderSpec | undefined;
+  let directBorders: TableBorderSpec | undefined;
+
   if (tblPr) {
+    const jcEl = findChild(tblPr, 'w:jc');
+    const jcVal = jcEl ? getAttr(jcEl, 'val')?.toLowerCase() : undefined;
+    if (jcVal === 'center' || jcVal === 'right' || jcVal === 'left') align = jcVal;
+    else if (jcVal === 'end') align = 'right';
+    else if (jcVal === 'start') align = 'left';
+
+    const tblW = findChild(tblPr, 'w:tblW');
+    if (tblW) {
+      const rawType = getAttr(tblW, 'type')?.toLowerCase();
+      if (rawType === 'auto' || rawType === 'dxa' || rawType === 'pct' || rawType === 'nil') {
+        widthType = rawType;
+      }
+      const rawW = Number.parseFloat(getAttr(tblW, 'w') ?? '');
+      if (Number.isFinite(rawW) && rawW > 0) widthValue = rawW;
+    }
+
     const bordersEl = findChild(tblPr, 'w:tblBorders');
     if (bordersEl) {
       const top = findChild(bordersEl, 'w:top');
-      const bottom = findChild(bordersEl, 'w:bottom');
-      const left = findChild(bordersEl, 'w:left');
-      const right = findChild(bordersEl, 'w:right');
       const insideH = findChild(bordersEl, 'w:insideH');
-      const insideV = findChild(bordersEl, 'w:insideV');
       tableBorderColor = normalizeHexColor((top ?? insideH) ? getAttr((top ?? insideH)!, 'color') : undefined);
-      borders = {
-        top: parseBorderCss(top),
-        bottom: parseBorderCss(bottom),
-        left: parseBorderCss(left),
-        right: parseBorderCss(right),
-        insideH: parseBorderCss(insideH),
-        insideV: parseBorderCss(insideV),
-      };
+      directBorders = parseTableBorders(bordersEl);
     }
   }
+
+  const borders: TableBorderSpec | undefined =
+    styleBorders || directBorders
+      ? {
+          top: directBorders?.top ?? styleBorders?.top,
+          bottom: directBorders?.bottom ?? styleBorders?.bottom,
+          left: directBorders?.left ?? styleBorders?.left,
+          right: directBorders?.right ?? styleBorders?.right,
+          insideH: directBorders?.insideH ?? styleBorders?.insideH,
+          insideV: directBorders?.insideV ?? styleBorders?.insideV,
+        }
+      : undefined;
 
   const tblGrid = findChild(tblEl, 'w:tblGrid');
   const rawGridCols = tblGrid
@@ -623,6 +662,11 @@ function parseTableElement(
     const tr = trEls[rIdx];
     const trPr = findChild(tr, 'w:trPr');
     const isHeader = Boolean(trPr && findChild(trPr, 'w:tblHeader')) || rIdx === 0;
+    const trHeightEl = trPr ? findChild(trPr, 'w:trHeight') : undefined;
+    const heightPt = trHeightEl ? twipsToPt(getAttr(trHeightEl, 'val')) : undefined;
+    const rawHRule = trHeightEl ? getAttr(trHeightEl, 'hRule')?.toLowerCase() : undefined;
+    const heightRule: TableRowModel['heightRule'] =
+      rawHRule === 'exact' ? 'exact' : rawHRule === 'atleast' ? 'atLeast' : heightPt ? 'atLeast' : undefined;
     const tcEls = findChildren(tr, 'w:tc');
     const cells: TableCellModel[] = [];
     let hasVerticalMerge = false;
@@ -663,7 +707,7 @@ function parseTableElement(
       const pEls = findChildren(tc, 'w:p');
       for (let pIdx = 0; pIdx < pEls.length; pIdx++) {
         const pid = `${tableId}:r:${rIdx}:c:${cIdx}:p:${pIdx}`;
-        cellParagraphs.push(parseParagraphElement(pEls[pIdx], pid, partPath, rels, ctx));
+        cellParagraphs.push(parseParagraphElement(pEls[pIdx], pid, partPath, rels, ctx, tblStyleDef?.runFormat));
       }
 
       cells.push({
@@ -685,6 +729,8 @@ function parseTableElement(
       rowIndex: rIdx,
       isHeader,
       hasVerticalMerge,
+      heightPt,
+      heightRule,
       cells,
     });
   }
@@ -718,6 +764,9 @@ function parseTableElement(
     type: 'table',
     id: tableId,
     partPath,
+    align,
+    widthType,
+    widthValue,
     borderColor: tableBorderColor,
     borders,
     colWidthsPt,
@@ -851,6 +900,27 @@ export function parseDocxArchive(
   let sectionStartBlock = 0;
   let pCounter = 0;
   let tCounter = 0;
+  let prevHeaderPartPath: string | undefined;
+  let prevFooterPartPath: string | undefined;
+
+  const resolveSectionHf = (
+    sp: XmlElement | undefined,
+  ): { headerPartPath?: string; footerPartPath?: string } => {
+    if (!sp) return { headerPartPath: prevHeaderPartPath, footerPartPath: prevFooterPartPath };
+    const pickRef = (tagName: string): string | undefined => {
+      const refs = findChildren(sp, tagName);
+      if (refs.length === 0) return undefined;
+      const chosen = refs.find((r) => (getAttr(r, 'type') ?? 'default').toLowerCase() === 'default') ?? refs[0];
+      const rid = getAttr(chosen, 'id');
+      const target = rid ? mainRels.byId.get(rid)?.target : undefined;
+      return target ? resolveMediaPath('word/document.xml', target) : undefined;
+    };
+    const nextHdr = pickRef('w:headerReference') ?? prevHeaderPartPath;
+    const nextFtr = pickRef('w:footerReference') ?? prevFooterPartPath;
+    prevHeaderPartPath = nextHdr;
+    prevFooterPartPath = nextFtr;
+    return { headerPartPath: nextHdr, footerPartPath: nextFtr };
+  };
 
   const walkBodyChildren = (container: XmlElement) => {
     for (const child of container.children) {
@@ -890,11 +960,14 @@ export function parseDocxArchive(
         const pPrEl = findChild(child, 'w:pPr');
         const pSectPr = pPrEl ? findChild(pPrEl, 'w:sectPr') : undefined;
         if (pSectPr) {
+          const { headerPartPath, footerPartPath } = resolveSectionHf(pSectPr);
           sections.push({
             sectionIndex: sections.length,
             startBlockIndex: sectionStartBlock,
             endBlockIndex: blocks.length - 1,
             pageSetup: parsePageSetup(pSectPr),
+            headerPartPath,
+            footerPartPath,
           });
           sectionStartBlock = blocks.length;
         }
@@ -918,11 +991,14 @@ export function parseDocxArchive(
 
   const sectPr = findChild(bodyEl, 'w:sectPr');
   const pageSetup = parsePageSetup(sectPr);
+  const finalHf = resolveSectionHf(sectPr);
   sections.push({
     sectionIndex: sections.length,
     startBlockIndex: Math.min(sectionStartBlock, Math.max(0, blocks.length - 1)),
     endBlockIndex: Math.max(sectionStartBlock, blocks.length - 1),
     pageSetup,
+    headerPartPath: finalHf.headerPartPath,
+    footerPartPath: finalHf.footerPartPath,
   });
 
   // Parse headers and footers (including parts newly added via xmlOverrides)

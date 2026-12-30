@@ -118,4 +118,28 @@ describe('WYSIWYG rich-text formatting resolution', () => {
       verticalAlign: 'super',
     });
   });
+
+  it('never leaks defaultFormat underline onto non-empty <p> and renders exact lineHeightPt & borders', () => {
+    const p = makeParagraph(
+      [{ kind: 'text', text: '学院：', format: { bold: true, fontSizePt: 18 } }],
+      {
+        defaultFormat: { fontSizePt: 18, underline: true, bold: false },
+        lineHeightPt: 20,
+        lineHeightRule: 'exact',
+        borders: { bottom: '1px solid #000000' },
+      },
+    );
+    const css = paragraphStyleToCss(p, true);
+    expect(css.textDecoration).toBeUndefined();
+    expect(css.marginBottom).toBe('0px');
+    expect(css.lineHeight).toBe('26.7px');
+    expect(css.borderBottom).toBe('1px solid #000000');
+
+    // Non-bold run explicitly emits fontWeight 400 so parent styles cannot leak
+    expect(runFormatToCss({ letterSpacingPt: 1 })).toMatchObject({
+      fontWeight: 400,
+      fontStyle: 'normal',
+      letterSpacing: '1.3px',
+    });
+  });
 });
