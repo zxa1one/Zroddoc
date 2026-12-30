@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { FilePlus2, FileText, Folder, FolderOpen, Search, SearchX, Settings, Monitor, Files, Download, ArrowUpRight } from 'lucide-react';
+import { FilePlus2, FileText, Folder, FolderOpen, Search, SearchX, Settings, Monitor, Files, Download } from 'lucide-react';
 import icon from '../../build/icon.png';
 import { CoverStage, type useAppearance } from './Appearance';
 import type { RecentFileItem, OpenPlace } from '../../electron/preload.js';
@@ -105,9 +105,9 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
         ) : (
           <section className="places">
             <h2>常用位置</h2>
-            <button onClick={() => onOpenDialog('desktop')}><Monitor size={17}/>桌面<ArrowUpRight size={14}/></button>
-            <button onClick={() => onOpenDialog('documents')}><Files size={17}/>文稿<ArrowUpRight size={14}/></button>
-            <button onClick={() => onOpenDialog('downloads')}><Download size={17}/>下载<ArrowUpRight size={14}/></button>
+            <button onClick={() => onOpenDialog('desktop')}><Monitor size={17}/>桌面</button>
+            <button onClick={() => onOpenDialog('documents')}><Files size={17}/>文稿</button>
+            <button onClick={() => onOpenDialog('downloads')}><Download size={17}/>下载</button>
           </section>
         )}
         <div className="launch-footer">

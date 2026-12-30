@@ -47,7 +47,6 @@ export function Cover({ theme, animate }: { theme: Theme; animate: boolean }) {
     <div className={'theme-cover' + (animate ? ' moving' : '')} aria-hidden="true">
       {src && !failed ? (
         <>
-          <img className="cover-bleed" src={src} alt="" draggable={false} />
           <img className="cover-original" src={src} alt="" draggable={false} onError={() => setFailed(true)} />
           {animate && (
             <div className="atmosphere">

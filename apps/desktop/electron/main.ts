@@ -580,6 +580,7 @@ function buildAppMenu(): void {
         { label: '切换左侧大纲', accelerator: 'CmdOrCtrl+\\', click: () => sendCmd('toggle-left') },
         { label: '切换右侧体检面板', accelerator: 'CmdOrCtrl+Shift+\\', click: () => sendCmd('toggle-right') },
         { type: 'separator' },
+        { role: 'togglefullscreen', label: '切换全屏', accelerator: 'Control+Command+F' },
         { role: 'toggleDevTools', label: '开发者工具' },
       ],
     },
