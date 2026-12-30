@@ -18,10 +18,15 @@ describe('appearance preferences', () => {
     }
   });
 
+  it('falls back to system appearance for the retired sky theme', () => {
+    expect(gallery.some(t => t.id === 'sky')).toBe(false);
+    expect(readAppearance('{"id":"sky","motion":false}')).toEqual({ id: 'system', motion: false });
+  });
+
   it('maps every photograph to its own design', () => {
-    expect(gallery.map(t => t.cover)).toEqual([1,2,3,4,5,6,7,8]);
+    expect(gallery.map(t => t.cover)).toEqual([1, 2, 4, 5, 6, 7, 8]);
     for (const key of ['id', 'name', 'base', 'accent'] as const) {
-      expect(new Set(gallery.map(t => t[key])).size).toBe(8);
+      expect(new Set(gallery.map(t => t[key])).size).toBe(gallery.length);
     }
   });
 });

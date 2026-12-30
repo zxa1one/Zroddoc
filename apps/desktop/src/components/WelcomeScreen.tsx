@@ -1,6 +1,5 @@
 import React, { useState } from 'react';
 import { FilePlus2, FileText, Folder, FolderOpen, Search, SearchX, Settings, Monitor, Files, Download } from 'lucide-react';
-import icon from '../../build/icon.png';
 import { CoverStage, type useAppearance } from './Appearance';
 import type { RecentFileItem, OpenPlace } from '../../electron/preload.js';
 
@@ -39,12 +38,12 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
     <main className="welcome-screen">
       <div className="launch-panel">
         <section className="welcome-actions">
-          <h1><img src={icon} alt="" draggable={false} />Zroddoc</h1>
+          <h1>Zroddoc</h1>
           <button className="welcome-open" onClick={() => onOpenDialog()}>
             <FolderOpen size={18} />打开文档<kbd>⌘O</kbd>
           </button>
           <button onClick={onNewBlank}>
-            <FilePlus2 size={18} />新建空白文档<kbd>⌘N</kbd>
+            <FilePlus2 size={18} />新建文档<kbd>⌘N</kbd>
           </button>
         </section>
         {hasHistory ? (
@@ -114,7 +113,7 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
           <button className="launch-settings" onClick={() => controls.showSettings(true)}>
             <Settings size={17}/>设置<kbd>⌘,</kbd>
           </button>
-          <span>支持拖入 .docx 和 .docm</span>
+          <span>拖入 .docx 或 .docm 打开</span>
         </div>
       </div>
       <CoverStage controls={controls} />
