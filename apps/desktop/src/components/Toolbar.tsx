@@ -10,6 +10,7 @@ import {
   SaveAll,
   ScrollText,
   Search,
+  Settings2,
   Undo2,
   ZoomIn,
   ZoomOut,
@@ -26,6 +27,7 @@ interface ToolbarProps {
   showLeft: boolean;
   showRight: boolean;
   showFind: boolean;
+  onSettings: () => void;
   onOpen: () => void;
   onSave: () => void;
   onSaveAs: () => void;
@@ -52,6 +54,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   showLeft,
   showRight,
   showFind,
+  onSettings,
   onOpen,
   onSave,
   onSaveAs,
@@ -156,6 +159,9 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             >
               <Save size={14} />
               <span>保存</span>
+            </button>
+            <button className="icon-btn" onClick={onSettings} title="设置 (⌘,)" aria-label="设置">
+              <Settings2 size={15} />
             </button>
             <button
               className={`icon-btn ${showRight ? 'active' : ''}`}

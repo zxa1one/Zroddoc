@@ -528,6 +528,7 @@ function buildAppMenu(): void {
       label: app.name,
       submenu: [
         { role: 'about', label: '关于 Zroddoc' },
+        { label: '设置…', accelerator: 'CmdOrCtrl+,', click: () => sendCmd('settings') },
         { type: 'separator' },
         { role: 'hide', label: '隐藏 Zroddoc' },
         { role: 'hideOthers', label: '隐藏其他' },
@@ -619,10 +620,12 @@ function registerIpcHandlers(): void {
     hasOnlyOffice,
   }));
 
-  ipcMain.handle('doc:open-dialog', async () => {
+  ipcMain.handle('doc:open-dialog', async (_event, place?: string) => {
     if (!mainWindow) return null;
     const result = await dialog.showOpenDialog(mainWindow, {
       title: '选择 Word 文档（.docx 或 .docm）',
+      defaultPath: place === 'desktop' || place === 'documents' || place === 'downloads'
+        ? app.getPath(place) : undefined,
       properties: ['openFile', 'multiSelections'],
       filters: [{ name: 'Word 文档', extensions: ['docx', 'docm'] }],
     });

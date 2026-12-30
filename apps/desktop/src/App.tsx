@@ -20,6 +20,9 @@ import { SaveDialogModal } from './components/SaveDialogModal';
 import { StatusBar } from './components/StatusBar';
 import { TabBar } from './components/TabBar';
 import { Toolbar } from './components/Toolbar';
+import { AppearanceDialog, useAppearance } from './components/Appearance';
+import { themeColors } from './themes';
+import type { OpenPlace } from '../electron/preload.js';
 import { WelcomeScreen } from './components/WelcomeScreen';
 
 interface ToastState {
@@ -102,6 +105,8 @@ export default function App() {
   const commitDraftRef = useRef<(() => Promise<void>) | null>(null);
   const preReadingZoomRef = useRef<number>(1);
   const session = workspace.activeSession;
+  const appearance = useAppearance();
+  const { theme, settingsOpen, showSettings } = appearance;
 
   useEffect(() => {
     if (!session && readingMode) {
@@ -202,9 +207,9 @@ export default function App() {
     [],
   );
 
-  const handleOpenDialog = useCallback(async () => {
+  const handleOpenDialog = useCallback(async (place?: OpenPlace) => {
     try {
-      const ws = await window.intactApi.openDialog();
+      const ws = await window.intactApi.openDialog(place);
       if (ws) {
         setWorkspace(ws);
         setActiveSelection(null);
@@ -403,6 +408,7 @@ export default function App() {
 
   useEffect(() => {
     const onGlobalKeyDown = (e: KeyboardEvent) => {
+      if (document.querySelector('dialog.appearance[open]')) return;
       const targetEl = e.target as HTMLElement | null;
       const inFormInput = Boolean(
         targetEl && (targetEl.tagName === 'INPUT' || targetEl.tagName === 'TEXTAREA' || targetEl.tagName === 'SELECT'),
@@ -690,6 +696,11 @@ export default function App() {
 
   useEffect(() => {
     const offMenu = window.intactApi.onMenuCommand((cmd) => {
+      if (settingsOpen) return;
+      if (cmd === 'settings') {
+        if (!saveDialogDefaults && !printing) showSettings(true);
+        return;
+      }
       switch (cmd) {
         case 'new-blank':
           void handleNewBlank();
@@ -747,6 +758,7 @@ export default function App() {
     });
     return () => offMenu();
   }, [
+    settingsOpen, showSettings, saveDialogDefaults, printing,
     handleCloseTab,
     handleExportPdf,
     handleNewBlank,
@@ -893,6 +905,9 @@ export default function App() {
 
   return (
     <div
+      data-theme={theme.id}
+      data-dark={theme.dark}
+      style={themeColors(theme)}
       className={`app-shell ${readingMode ? 'reading-mode' : ''}`}
       onDragOver={(e) => {
         e.preventDefault();
@@ -904,8 +919,10 @@ export default function App() {
       }}
       onDrop={handleDrop}
     >
+      {settingsOpen && <AppearanceDialog controls={appearance} />}
       {session && !readingMode && (
         <Toolbar
+          onSettings={() => showSettings(true)}
           fileName={session?.document.fileName ?? null}
           isDirty={Boolean(session?.isDirty)}
           canUndo={Boolean(session?.canUndo)}
@@ -1064,8 +1081,9 @@ export default function App() {
         </div>
       ) : (
         recentFiles && <WelcomeScreen
+          controls={appearance}
           recentFiles={recentFiles}
-          onOpenDialog={() => void handleOpenDialog()}
+          onOpenDialog={place => void handleOpenDialog(place)}
           onNewBlank={() => void handleNewBlank()}
           onOpenRecent={(p) => void handleOpenPath(p)}
         />

@@ -3,6 +3,8 @@ import type { EditOperation, SaveVerificationReport } from '@intact-office/core'
 import type { ParagraphDraft } from './recovery.js';
 import type { WorkspaceStatePayload } from './main.js';
 
+export type OpenPlace = 'desktop' | 'documents' | 'downloads';
+
 export interface RecentFileItem {
   path: string;
   name: string;
@@ -26,7 +28,7 @@ export interface IntactDesktopApi {
   }>;
   importFonts(): Promise<boolean>;
   refreshFonts(): Promise<{ installedFonts: string[]; workspace: WorkspaceStatePayload | null }>;
-  openDialog(): Promise<WorkspaceStatePayload | null>;
+  openDialog(place?: OpenPlace): Promise<WorkspaceStatePayload | null>;
   openPath(filePath: string): Promise<WorkspaceStatePayload>;
   newBlank(): Promise<WorkspaceStatePayload>;
   switchTab(tabId: string): Promise<WorkspaceStatePayload>;
@@ -70,7 +72,7 @@ const api: IntactDesktopApi = {
   importFonts: () => ipcRenderer.invoke('doc:import-fonts'),
   refreshFonts: () => ipcRenderer.invoke('doc:refresh-fonts'),
   getSystemInfo: () => ipcRenderer.invoke('doc:get-system-info'),
-  openDialog: () => ipcRenderer.invoke('doc:open-dialog'),
+  openDialog: (place) => ipcRenderer.invoke('doc:open-dialog', place),
   openPath: (filePath) => ipcRenderer.invoke('doc:open-path', filePath),
   newBlank: () => ipcRenderer.invoke('doc:new-blank'),
   switchTab: (tabId) => ipcRenderer.invoke('doc:switch-tab', tabId),

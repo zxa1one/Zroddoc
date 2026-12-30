@@ -184,7 +184,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 <span>原样锁定保护组件</span>
                 <span className="pill-ok">0 破坏</span>
               </h3>
-              <p style={{ margin: '0 0 8px', fontSize: 11.5, color: '#6b7280', lineHeight: 1.5 }}>
+              <p style={{ margin: '0 0 8px', fontSize: 11.5, color: 'var(--text-muted)', lineHeight: 1.5 }}>
                 {compatibility.summary}
               </p>
               {compatibility.protectedFeatures.map((item) => (
@@ -275,14 +275,14 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   </div>
                 </div>
               ) : (
-                <div style={{ fontSize: 12, color: '#6b7280' }}>
+                <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
                   先点击正文或表格里的任意一段，即可为该段添加原生 Word 批注。
                 </div>
               )}
             </div>
 
             {commentThreads.length === 0 ? (
-              <div className="card" style={{ fontSize: 12, color: '#6b7280', lineHeight: 1.6 }}>
+              <div className="card" style={{ fontSize: 12, color: 'var(--text-muted)', lineHeight: 1.6 }}>
                 当前文档没有 Word 批注。收到别人发来的带批注文档时，所有批注和楼中楼回复都会在这里完整展示。
               </div>
             ) : (
@@ -297,7 +297,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   <div className="change-meta">
                     <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
                       <span>💬 {c.author}</span>
-                      <span style={{ color: '#9ca3af', fontWeight: 400 }}>#{c.id}</span>
+                      <span style={{ color: 'var(--text-muted)', fontWeight: 400 }}>#{c.id}</span>
                       {c.resolved && <span className="pill-ok">已解决</span>}
                     </span>
                     <div style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
@@ -337,9 +337,9 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       </button>
                     </div>
                   </div>
-                  <div style={{ fontSize: 12.5, color: '#1f2937', lineHeight: 1.55 }}>{c.text}</div>
+                  <div style={{ fontSize: 12.5, color: 'var(--text-primary)', lineHeight: 1.55 }}>{c.text}</div>
                   {c.date && (
-                    <div style={{ fontSize: 10.5, color: '#9ca3af', marginTop: 4 }}>
+                    <div style={{ fontSize: 10.5, color: 'var(--text-muted)', marginTop: 4 }}>
                       {c.date.replace('T', ' ').replace('Z', '')}
                     </div>
                   )}
@@ -362,7 +362,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                               <Trash2 size={11} color="#9ca3af" />
                             </button>
                           </div>
-                          <div style={{ fontSize: 12, color: '#334155', lineHeight: 1.5 }}>{r.text}</div>
+                          <div style={{ fontSize: 12, color: 'var(--text-secondary)', lineHeight: 1.5 }}>{r.text}</div>
                         </div>
                       ))}
                     </div>
@@ -410,7 +410,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         {tab === 'revisions' && (
           <>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
-              <span style={{ fontSize: 12, color: '#6b7280' }}>
+              <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
                 {revisions.length > 0 ? `待审阅修订共 ${revisions.length} 条` : '当前无修订红线'}
               </span>
               {revisions.length > 0 && (
@@ -436,7 +436,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             </div>
 
             {revisions.length === 0 ? (
-              <div className="card" style={{ fontSize: 12, color: '#6b7280', lineHeight: 1.6 }}>
+              <div className="card" style={{ fontSize: 12, color: 'var(--text-muted)', lineHeight: 1.6 }}>
                 当前文档中没有待处理的 Word 修订标记。开启顶部「修订模式」进行改稿，或打开他人带红线修订的 `.docx` 后，可在此逐条定位并选择接受或拒绝。
               </div>
             ) : (
@@ -482,7 +482,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     {rev.text || '（格式或空白修订）'}
                   </div>
                   {rev.date && (
-                    <div style={{ fontSize: 10.5, color: '#9ca3af', marginTop: 4 }}>
+                    <div style={{ fontSize: 10.5, color: 'var(--text-muted)', marginTop: 4 }}>
                       {rev.date.replace('T', ' ').replace('Z', '')}
                     </div>
                   )}
@@ -495,7 +495,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         {tab === 'changes' && (
           <>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <span style={{ fontSize: 12, color: '#6b7280' }}>
+              <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
                 {changes.length > 0 ? `${changes.length} 处未保存的改动` : '暂无编辑差异'}
               </span>
               {changes.length > 0 && (
@@ -507,7 +507,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             </div>
 
             {changes.length === 0 ? (
-              <div className="card" style={{ fontSize: 12, color: '#6b7280', lineHeight: 1.6 }}>
+              <div className="card" style={{ fontSize: 12, color: 'var(--text-muted)', lineHeight: 1.6 }}>
                 点击文档里的任意段落、表格单元格、页眉或页脚即可直接修改。每次改动都会在这里实时记录改前/改后对比。
               </div>
             ) : (
