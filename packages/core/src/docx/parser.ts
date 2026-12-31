@@ -20,6 +20,7 @@ import type {
   TableCellModel,
   TableRowModel,
 } from '../types.js';
+import { pageFieldKind, paragraphFields, storyParagraphs } from './fields.js';
 import { renderOmmlToHtml } from './omml.js';
 import {
   collectDescendants,
@@ -37,8 +38,10 @@ import {
 import {
   matchWindowsStandardFont,
   mergeRunFormats,
+  mergeTabStops,
   normalizeHexColor,
   parseBorderCss,
+  parseBoolFlag,
   parseNumberingXml,
   parsePageSetup,
   parseParagraphProperties,
@@ -71,7 +74,7 @@ const MIME_BY_EXT: Record<string, string> = {
   bmp: 'image/bmp',
 };
 
-function resolveMediaPath(partPath: string, target: string): string {
+export function resolveMediaPath(partPath: string, target: string): string {
   if (target.startsWith('/')) return target.slice(1);
   const dir = partPath.includes('/') ? partPath.slice(0, partPath.lastIndexOf('/') + 1) : '';
   const combined = dir + target;
@@ -84,7 +87,7 @@ function resolveMediaPath(partPath: string, target: string): string {
   return parts.join('/');
 }
 
-function getRelsPathForPart(partPath: string): string {
+export function getRelsPathForPart(partPath: string): string {
   const slash = partPath.lastIndexOf('/');
   if (slash === -1) return `_rels/${partPath}.rels`;
   return `${partPath.slice(0, slash)}/_rels/${partPath.slice(slash + 1)}.rels`;
@@ -165,6 +168,7 @@ function parseRunElement(
   rels: RelationshipMap,
   partPath: string,
   ctx: ParseContext,
+  fields: ReturnType<typeof paragraphFields>,
   trackChange?: { type: 'ins' | 'del'; id?: string; author?: string; date?: string },
   hyperlink?: string,
 ): { segments: ParagraphSegment[]; plainText: string; hasProtected: boolean } {
@@ -178,6 +182,9 @@ function parseRunElement(
   let hasProtected = false;
 
   for (const child of runEl.children) {
+    const page = fields.display.get(child);
+    if (page) segments.push({ kind: 'field', ...page, format });
+    if (fields.hidden.has(child)) continue;
     if (child.name === 'w:t' || child.localName === 't') {
       const text = child.directText;
       if (text.length > 0) {
@@ -197,17 +204,19 @@ function parseRunElement(
           hyperlink,
         });
       }
-    } else if (child.name === 'w:br') {
+    } else if (child.name === 'w:br' || child.name === 'w:cr') {
+      if (trackChange?.type === 'del') continue;
       const brType = getAttr(child, 'type');
       if (brType === 'page') {
         segments.push({ kind: 'break', breakType: 'page' });
       } else {
         segments.push({ kind: 'break', breakType: 'line' });
-        if (trackChange?.type !== 'del') plainText += '\n';
+        plainText += '\n';
       }
     } else if (child.name === 'w:tab') {
+      if (trackChange?.type === 'del') continue;
       segments.push({ kind: 'break', breakType: 'tab' });
-      if (trackChange?.type !== 'del') plainText += '\t';
+      plainText += '\t';
     } else if (child.name === 'w:drawing' || child.name === 'w:pict') {
       hasProtected = true;
       const blip = collectDescendants(child, (n) => n.localName === 'blip')[0];
@@ -226,7 +235,9 @@ function parseRunElement(
           const anchor = collectDescendants(child, (n) => n.localName === 'anchor')[0];
           if (anchor) {
             const hasTopBottom = collectDescendants(anchor, (n) => n.localName === 'wrapTopAndBottom').length > 0;
-            if (hasTopBottom) {
+            if (anchor.children.some(c => c.localName === 'wrapNone')) {
+              wrapMode = /^(1|true|on)$/i.test(getAttr(anchor, 'behindDoc') ?? '') ? 'behind-text' : 'in-front';
+            } else if (hasTopBottom) {
               wrapMode = 'top-bottom';
             } else {
               const posH = collectDescendants(anchor, (n) => n.localName === 'positionH')[0];
@@ -339,18 +350,9 @@ export function parseParagraphElement(
   let hasProtected = false;
   const pSectPr = pPrEl ? findChild(pPrEl, 'w:sectPr') : undefined;
   const hasSectionBreak = Boolean(pSectPr);
-  const sectionTypeEl = pSectPr ? findChild(pSectPr, 'w:type') : undefined;
-  const sectionType = sectionTypeEl ? getAttr(sectionTypeEl, 'val')?.toLowerCase() : undefined;
-  const sectionBreakNextPage = Boolean(pSectPr && sectionType !== 'continuous');
   const commentIds: string[] = [];
   const bookmarks: string[] = [];
-  let fieldState: { phase: 'instr' | 'result'; instr: string; emitted: boolean } | null = null;
-
-  const detectPageFieldKind = (instr: string): 'page' | 'numpages' | null => {
-    const m = /^\s*(PAGE|NUMPAGES)\b/i.exec(instr.trim());
-    if (!m) return null;
-    return m[1].toLowerCase() as 'page' | 'numpages';
-  };
+  const fields = paragraphFields(pEl);
 
   const walkInline = (
     container: XmlElement,
@@ -375,53 +377,7 @@ export function parseParagraphElement(
         continue;
       }
       if (child.name === 'w:r') {
-        const fldChar = findChild(child, 'w:fldChar');
-        const instrEl = findChild(child, 'w:instrText');
-        if (fldChar) {
-          const fType = getAttr(fldChar, 'fldCharType');
-          if (fType === 'begin') {
-            hasProtected = true;
-            ctx.protectedCounts.fields++;
-            fieldState = { phase: 'instr', instr: '', emitted: false };
-            continue;
-          }
-          if (fType === 'separate' && fieldState) {
-            fieldState.phase = 'result';
-            continue;
-          }
-          if (fType === 'end' && fieldState) {
-            const fk = detectPageFieldKind(fieldState.instr);
-            if (fk && !fieldState.emitted) {
-              const rFmt = mergeRunFormats(runBaseFormat, parseRunProperties(findChild(child, 'w:rPr')));
-              segments.push({ kind: 'field', fieldKind: fk, fallbackText: '1', format: rFmt });
-            }
-            fieldState = null;
-            continue;
-          }
-        }
-        if (instrEl && fieldState && fieldState.phase === 'instr') {
-          fieldState.instr += instrEl.directText;
-          continue;
-        }
-        if (fieldState && fieldState.phase === 'result') {
-          const fk = detectPageFieldKind(fieldState.instr);
-          if (fk) {
-            if (!fieldState.emitted) {
-              const rFmt = mergeRunFormats(runBaseFormat, parseRunProperties(findChild(child, 'w:rPr')));
-              const tEl = findChild(child, 'w:t');
-              segments.push({
-                kind: 'field',
-                fieldKind: fk,
-                fallbackText: tEl?.directText || '1',
-                format: rFmt,
-              });
-              fieldState.emitted = true;
-            }
-            continue;
-          }
-        }
-
-        const res = parseRunElement(child, runBaseFormat, rels, partPath, ctx, trackChange, hyperlink);
+        const res = parseRunElement(child, runBaseFormat, rels, partPath, ctx, fields, trackChange, hyperlink);
         for (const s of res.segments) {
           if (s.kind === 'protected' && s.category === 'comment' && s.refId) {
             if (!commentIds.includes(s.refId)) commentIds.push(s.refId);
@@ -515,7 +471,7 @@ export function parseParagraphElement(
       } else if (child.name === 'w:fldSimple') {
         hasProtected = true;
         ctx.protectedCounts.fields++;
-        const fk = detectPageFieldKind(getAttr(child, 'instr') ?? '');
+        const fk = pageFieldKind(getAttr(child, 'instr') ?? '');
         if (fk) {
           const firstR = findChild(child, 'w:r');
           const rFmt = mergeRunFormats(runBaseFormat, parseRunProperties(firstR ? findChild(firstR, 'w:rPr') : undefined));
@@ -570,6 +526,7 @@ export function parseParagraphElement(
     indentFirstLinePt: pProps.indentFirstLinePt ?? styleDef?.indentFirstLinePt,
     indentLeftPt: pProps.indentLeftPt ?? styleDef?.indentLeftPt,
     indentRightPt: pProps.indentRightPt ?? styleDef?.indentRightPt,
+    tabStops: mergeTabStops(styleDef?.tabStops, pProps.tabStops),
     spaceBeforePt: pProps.spaceBeforePt ?? styleDef?.spaceBeforePt,
     spaceAfterPt: pProps.spaceAfterPt ?? styleDef?.spaceAfterPt ?? ctx.docDefaults.spaceAfterPt,
     lineHeight: pProps.lineHeight ?? styleDef?.lineHeight ?? ctx.docDefaults.lineHeight ?? 1.45,
@@ -581,7 +538,6 @@ export function parseParagraphElement(
     keepLines: pProps.keepLines ?? styleDef?.keepLines,
     widowControl: pProps.widowControl ?? styleDef?.widowControl,
     hasSectionBreak,
-    sectionBreakNextPage: sectionBreakNextPage || undefined,
     hasProtectedNodes: hasProtected,
     commentIds: commentIds.length > 0 ? commentIds : undefined,
     bookmarks: bookmarks.length > 0 ? bookmarks : undefined,
@@ -661,7 +617,8 @@ function parseTableElement(
   for (let rIdx = 0; rIdx < trEls.length; rIdx++) {
     const tr = trEls[rIdx];
     const trPr = findChild(tr, 'w:trPr');
-    const isHeader = Boolean(trPr && findChild(trPr, 'w:tblHeader')) || rIdx === 0;
+    const headerFlag = trPr && findChild(trPr, 'w:tblHeader');
+    const isHeader = !!headerFlag && !/^(?:0|false|off)$/i.test(getAttr(headerFlag, 'val') ?? '');
     const trHeightEl = trPr ? findChild(trPr, 'w:trHeight') : undefined;
     const heightPt = trHeightEl ? twipsToPt(getAttr(trHeightEl, 'val')) : undefined;
     const rawHRule = trHeightEl ? getAttr(trHeightEl, 'hRule')?.toLowerCase() : undefined;
@@ -900,26 +857,33 @@ export function parseDocxArchive(
   let sectionStartBlock = 0;
   let pCounter = 0;
   let tCounter = 0;
-  let prevHeaderPartPath: string | undefined;
-  let prevFooterPartPath: string | undefined;
-
-  const resolveSectionHf = (
-    sp: XmlElement | undefined,
-  ): { headerPartPath?: string; footerPartPath?: string } => {
-    if (!sp) return { headerPartPath: prevHeaderPartPath, footerPartPath: prevFooterPartPath };
-    const pickRef = (tagName: string): string | undefined => {
-      const refs = findChildren(sp, tagName);
-      if (refs.length === 0) return undefined;
-      const chosen = refs.find((r) => (getAttr(r, 'type') ?? 'default').toLowerCase() === 'default') ?? refs[0];
-      const rid = getAttr(chosen, 'id');
+  const settings = parseXml(getPartXml(archive, 'word/settings.xml', options.xmlOverrides) ?? '').root;
+  const evenAndOddHeaders = settings ? parseBoolFlag(findChild(settings, 'w:evenAndOddHeaders')) : false;
+  const resolveSectionHf = (sp: XmlElement | undefined) => {
+    const prev = sections[sections.length - 1];
+    const pickRef = (tag: 'header' | 'footer', type: string, inherited?: string) => {
+      const ref = sp && findChildren(sp, 'w:' + tag + 'Reference')
+        .find(el => (getAttr(el, 'type') ?? 'default') === type);
+      if (!ref) return inherited;
+      const rid = getAttr(ref, 'id');
       const target = rid ? mainRels.byId.get(rid)?.target : undefined;
       return target ? resolveMediaPath('word/document.xml', target) : undefined;
     };
-    const nextHdr = pickRef('w:headerReference') ?? prevHeaderPartPath;
-    const nextFtr = pickRef('w:footerReference') ?? prevFooterPartPath;
-    prevHeaderPartPath = nextHdr;
-    prevFooterPartPath = nextFtr;
-    return { headerPartPath: nextHdr, footerPartPath: nextFtr };
+    // A section's type specifies how it starts relative to the previous section.
+    const startType = (getAttr(sp && findChild(sp, 'w:type'), 'val') ?? 'nextPage') as SectionLayoutInfo['startType'];
+    const boundary = prev && blocks[prev.endBlockIndex];
+    if (boundary?.type === 'paragraph') {
+      boundary.sectionBreakNextPage = startType === 'continuous' || startType === 'nextColumn' ? undefined : true;
+    }
+    return {
+      startType, evenAndOddHeaders,
+      headerPartPath: pickRef('header', 'default', prev?.headerPartPath),
+      footerPartPath: pickRef('footer', 'default', prev?.footerPartPath),
+      firstHeaderPartPath: pickRef('header', 'first', prev?.firstHeaderPartPath),
+      firstFooterPartPath: pickRef('footer', 'first', prev?.firstFooterPartPath),
+      evenHeaderPartPath: pickRef('header', 'even', prev?.evenHeaderPartPath),
+      evenFooterPartPath: pickRef('footer', 'even', prev?.evenFooterPartPath),
+    };
   };
 
   const walkBodyChildren = (container: XmlElement) => {
@@ -960,14 +924,12 @@ export function parseDocxArchive(
         const pPrEl = findChild(child, 'w:pPr');
         const pSectPr = pPrEl ? findChild(pPrEl, 'w:sectPr') : undefined;
         if (pSectPr) {
-          const { headerPartPath, footerPartPath } = resolveSectionHf(pSectPr);
           sections.push({
             sectionIndex: sections.length,
             startBlockIndex: sectionStartBlock,
             endBlockIndex: blocks.length - 1,
             pageSetup: parsePageSetup(pSectPr),
-            headerPartPath,
-            footerPartPath,
+            ...resolveSectionHf(pSectPr),
           });
           sectionStartBlock = blocks.length;
         }
@@ -997,8 +959,7 @@ export function parseDocxArchive(
     startBlockIndex: Math.min(sectionStartBlock, Math.max(0, blocks.length - 1)),
     endBlockIndex: Math.max(sectionStartBlock, blocks.length - 1),
     pageSetup,
-    headerPartPath: finalHf.headerPartPath,
-    footerPartPath: finalHf.footerPartPath,
+    ...finalHf,
   });
 
   // Parse headers and footers (including parts newly added via xmlOverrides)
@@ -1018,14 +979,14 @@ export function parseDocxArchive(
     if (!parsedHf.root) continue;
     const hfRels = parseRelationshipsXml(getPartXml(archive, getRelsPathForPart(path), options.xmlOverrides));
     const hfParas: ParagraphBlock[] = [];
-    const pEls = findChildren(parsedHf.root, 'w:p');
+    const pEls = storyParagraphs(parsedHf.root);
     const shortName = path.replace(/^word\//, '');
     for (let i = 0; i < pEls.length; i++) {
       const pid = `${isHeader ? 'hdr' : 'ftr'}:${shortName}:p:${i}`;
       hfParas.push(parseParagraphElement(pEls[i], pid, path, hfRels, ctx));
     }
     const nonEmpty = hfParas.some(
-      (p) => p.plainText.trim().length > 0 || p.segments.some((s) => s.kind === 'field'),
+      (p) => p.plainText.trim().length > 0 || p.segments.some((s) => s.kind === 'field' || s.kind === 'image' || s.kind === 'protected'),
     );
     if (nonEmpty) {
       const item: HeaderFooterPart = {
@@ -1167,11 +1128,11 @@ export function parseDocxArchive(
         if (!id) continue;
         const author = getAttr(cEl, 'author') ?? '未知作者';
         const date = getAttr(cEl, 'date');
-        const text = collectDescendants(cEl, (n) => n.name === 'w:t')
-          .map((t) => t.directText)
-          .join('')
-          .trim();
-        const cParas = findChildren(cEl, 'w:p');
+        const cParas = storyParagraphs(cEl);
+        const text = cParas.map(p => collectDescendants(p, n =>
+          ['w:t', 'w:br', 'w:cr', 'w:tab'].includes(n.name))
+          .map(t => t.name === 'w:t' ? t.directText : t.name === 'w:tab' ? '\t' : '\n')
+          .join('')).join('\n').trim();
         const lastP = cParas[cParas.length - 1];
         const paraId = lastP ? getAttr(lastP, 'paraId') : undefined;
         if (paraId) idByParaId.set(paraId, id);

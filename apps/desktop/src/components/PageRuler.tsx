@@ -77,11 +77,11 @@ export function clampRulerDragPt(
     const max = Math.max(0, bodyWidthPt - leftIndent - 36);
     return Math.max(0, Math.min(max, rawPt));
   }
-  // first-line indent is measured relative to leftIndent
+  // A negative first-line indent is a hanging indent, bounded by the text margin.
   const leftIndent = paragraph?.indentLeftPt ?? 0;
   const rightIndent = paragraph?.indentRightPt ?? 0;
   const max = Math.max(0, bodyWidthPt - leftIndent - rightIndent - 36);
-  return Math.max(0, Math.min(max, rawPt));
+  return Math.max(-Math.max(0, leftIndent), Math.min(max, rawPt));
 }
 
 export const PageRuler: React.FC<PageRulerProps> = ({
@@ -154,7 +154,9 @@ export const PageRuler: React.FC<PageRulerProps> = ({
       case 'right-margin':
         return `右边距 ${cm} cm`;
       case 'first-line':
-        return `首行缩进 ${cm} cm (${pt} pt)`;
+        return drag.currentPt < 0
+          ? `悬挂缩进 ${ptToCm(-drag.currentPt).toFixed(2)} cm (${-pt} pt)`
+          : `首行缩进 ${cm} cm (${pt} pt)`;
       case 'left-indent':
         return `左缩进 ${cm} cm (${pt} pt)`;
       case 'right-indent':

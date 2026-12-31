@@ -1,6 +1,6 @@
 import { previewFamilies } from '../../fonts.js';
 import type React from 'react';
-import type { DocxDocumentModel, ParagraphBlock, RunFormat } from '@intact-office/core';
+import type { DocxDocumentModel, ParagraphBlock, RunFormat, TabStop } from '@intact-office/core';
 
 export const PT_TO_PX = 96 / 72;
 
@@ -70,8 +70,10 @@ export function paragraphStyleToCss(p: ParagraphBlock, inTableCell = false): Rea
     ...paraFontCss,
     textAlign: p.align ?? 'left',
     textIndent: p.indentFirstLinePt ? `${p.indentFirstLinePt * PT_TO_PX}px` : undefined,
-    paddingLeft: p.indentLeftPt ? `${p.indentLeftPt * PT_TO_PX}px` : undefined,
-    paddingRight: p.indentRightPt ? `${p.indentRightPt * PT_TO_PX}px` : undefined,
+    marginLeft: p.indentLeftPt && p.indentLeftPt < 0 ? `${p.indentLeftPt * PT_TO_PX}px` : undefined,
+    marginRight: p.indentRightPt && p.indentRightPt < 0 ? `${p.indentRightPt * PT_TO_PX}px` : undefined,
+    paddingLeft: p.indentLeftPt && p.indentLeftPt > 0 ? `${p.indentLeftPt * PT_TO_PX}px` : undefined,
+    paddingRight: p.indentRightPt && p.indentRightPt > 0 ? `${p.indentRightPt * PT_TO_PX}px` : undefined,
     marginTop: p.spaceBeforePt ? `${p.spaceBeforePt * PT_TO_PX}px` : undefined,
     marginBottom: p.spaceAfterPt !== undefined ? `${p.spaceAfterPt * PT_TO_PX}px` : inTableCell ? '0px' : '8px',
     lineHeight,
@@ -184,12 +186,69 @@ function createLineBreakEl(doc: Document): HTMLBRElement {
   return br;
 }
 
+/** Tab stops are measured from the text margin. Leaders are paint only and
+ * must never contribute extra characters to the contentEditable offsets. */
+export function tabAdvance(stops: TabStop[], cursorPx: number, suffixPx: number, widthPx: number) {
+  const stop = stops.find(s => s.align !== 'clear' && s.positionPt * PT_TO_PX > cursorPx + 0.5);
+  if (!stop) return undefined;
+  const align = stop.align;
+  const inset = align === 'right' || align === 'decimal' ? suffixPx : align === 'center' ? suffixPx / 2 : 0;
+  const target = Math.min(stop.positionPt * PT_TO_PX, widthPx);
+  return { width: Math.max(0, target - cursorPx - inset - 0.5), leader: stop.leader };
+}
+
+export function layoutTabs(p: HTMLElement, stops?: TabStop[]) {
+  if (!stops?.length || !p.clientWidth) return;
+  const tabs = [...p.querySelectorAll<HTMLElement>('[data-rich-break="tab"]')];
+  if (!tabs.length) return;
+  const style = getComputedStyle(p);
+  const width = p.clientWidth - (parseFloat(style.paddingRight) || 0);
+  const range = p.ownerDocument.createRange();
+  for (const tab of tabs) {
+    // Measure a zero-width tab so a long leader from the last layout cannot
+    // force the tab and its trailing page number onto the following line.
+    tab.style.width = '0px';
+    delete tab.dataset.leader;
+  }
+  for (const tab of tabs) {
+    const rect = tab.getBoundingClientRect();
+    const line = [...p.getClientRects()].find(r =>
+      rect.left >= r.left - 1 && rect.left <= r.right + 1 && rect.top >= r.top - 1 && rect.top <= r.bottom + 1);
+    if (!line) { tab.style.removeProperty('width'); continue; }
+    const scale = line.width / p.offsetWidth || 1;
+    const cursor = (rect.left - line.left) / scale;
+    const stop = stops.find(s => s.align !== 'clear' && s.positionPt * PT_TO_PX > cursor + 0.5);
+    if (!stop) { tab.style.removeProperty('width'); continue; }
+    let suffix = 0;
+    let next: ChildNode | null = tab.nextSibling;
+    while (next) {
+      if (next.nodeName === 'BR' || isTabBreak(next) || (next as HTMLElement).classList?.contains('pilcrow-mark')) break;
+      range.selectNodeContents(next);
+      if (stop.align === 'decimal') {
+        const first = next.nodeType === Node.TEXT_NODE ? next : next.firstChild;
+        const decimal = first?.textContent?.search(/[.,]/) ?? -1;
+        if (first?.nodeType === Node.TEXT_NODE && decimal >= 0) {
+          range.setEnd(first, decimal);
+          suffix += range.getBoundingClientRect().width / scale;
+          break;
+        }
+      }
+      suffix += range.getBoundingClientRect().width / scale;
+      next = next.nextSibling;
+    }
+    const advance = tabAdvance(stops, cursor, suffix, width);
+    if (!advance) continue;
+    tab.style.width = advance.width + 'px';
+    if (advance.leader) tab.dataset.leader = advance.leader;
+  }
+}
+
 function createTabEl(doc: Document): HTMLSpanElement {
   const span = doc.createElement('span');
   span.className = 'rich-tab';
   span.setAttribute('data-rich-break', 'tab');
   span.setAttribute('contenteditable', 'false');
-  span.textContent = '\u2003\u2003';
+  span.textContent = '\t';
   return span;
 }
 
@@ -243,6 +302,8 @@ export function renderRichParagraphInto(
   container: HTMLElement,
   p: ParagraphBlock,
   media: DocxDocumentModel['media'],
+  livePageNumber?: string,
+  liveTotalPages?: string,
 ): number {
   const doc = container.ownerDocument;
   const frag = doc.createDocumentFragment();
@@ -324,8 +385,8 @@ export function renderRichParagraphInto(
         img.src = asset.dataUrl;
         img.alt = seg.alt ?? 'Embedded image';
         img.className = 'doc-inline-image';
-        img.style.width = `${Math.min(curW, 640)}px`;
-        if (seg.heightPx) img.style.height = `${Math.min(seg.heightPx, 900)}px`;
+        img.style.width = `${curW}px`;
+        if (seg.heightPx) img.style.aspectRatio = `${curW} / ${seg.heightPx}`;
         box.appendChild(img);
         frag.appendChild(box);
       }
@@ -337,10 +398,12 @@ export function renderRichParagraphInto(
 
     if (seg.kind === 'field') {
       const chip = doc.createElement('span');
-      chip.className = 'protected-chip';
+      chip.className = 'live-page-field';
       chip.setAttribute('contenteditable', 'false');
       chip.setAttribute('data-rich-noneditable', 'true');
-      chip.textContent = seg.fieldKind === 'page' ? '[页码]' : '[总页数]';
+      chip.title = seg.fieldKind === 'page' ? 'Word 动态页码域 (PAGE)' : 'Word 总页数域 (NUMPAGES)';
+      applyRunFormatToElement(chip, seg.format);
+      chip.textContent = (seg.fieldKind === 'page' ? livePageNumber : liveTotalPages) ?? seg.fallbackText;
       frag.appendChild(chip);
       protectedCount++;
       lastWasLineBreak = false;
@@ -410,6 +473,7 @@ export function renderRichParagraphInto(
   }
 
   container.replaceChildren(frag);
+  layoutTabs(container, p.tabStops);
   container.classList.toggle('is-empty', !hasEditableText && protectedCount === (p.listMarker ? 1 : 0));
   return protectedCount;
 }

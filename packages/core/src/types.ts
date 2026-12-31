@@ -27,7 +27,7 @@ export interface TrackChangeMeta {
   date?: string;
 }
 
-export type ImageWrapMode = 'inline' | 'square-left' | 'square-right' | 'top-bottom';
+export type ImageWrapMode = 'inline' | 'square-left' | 'square-right' | 'top-bottom' | 'behind-text' | 'in-front';
 
 export type PageNumberFormat = 'decimal' | 'upperRoman' | 'lowerRoman';
 
@@ -77,6 +77,12 @@ export type ParagraphSegment =
       breakType: 'line' | 'page' | 'tab';
     };
 
+export interface TabStop {
+  positionPt: number;
+  align: 'left' | 'right' | 'center' | 'decimal' | 'clear';
+  leader?: 'dot' | 'hyphen' | 'underscore' | 'heavy' | 'middleDot';
+}
+
 export interface ParagraphBlock {
   type: 'paragraph';
   id: string;
@@ -89,6 +95,7 @@ export interface ParagraphBlock {
   indentFirstLinePt?: number;
   indentLeftPt?: number;
   indentRightPt?: number;
+  tabStops?: TabStop[];
   spaceBeforePt?: number;
   spaceAfterPt?: number;
   lineHeight?: number;
@@ -220,6 +227,12 @@ export interface SectionLayoutInfo {
   pageSetup: PageSetup;
   headerPartPath?: string;
   footerPartPath?: string;
+  firstHeaderPartPath?: string;
+  firstFooterPartPath?: string;
+  evenHeaderPartPath?: string;
+  evenFooterPartPath?: string;
+  evenAndOddHeaders?: boolean;
+  startType?: 'continuous' | 'nextPage' | 'oddPage' | 'evenPage' | 'nextColumn';
 }
 
 export interface StyleDefinition {
@@ -232,6 +245,7 @@ export interface StyleDefinition {
   indentFirstLinePt?: number;
   indentLeftPt?: number;
   indentRightPt?: number;
+  tabStops?: TabStop[];
   spaceBeforePt?: number;
   spaceAfterPt?: number;
   lineHeight?: number;
@@ -410,6 +424,7 @@ export type EditOperation =
   | {
       type: 'formatMultiParagraphs';
       targetIds: string[];
+      ranges?: Record<string, { start: number; end: number }>;
       format?: Partial<
         Pick<
           RunFormat,
@@ -444,6 +459,7 @@ export type EditOperation =
       endId: string;
       endOffset: number;
       replacementText?: string;
+      replacementParagraphs?: RichPasteParagraph[];
     }
   | {
       type: 'updatePageSetup';

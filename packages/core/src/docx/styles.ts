@@ -5,6 +5,7 @@ import type {
   RunFormat,
   StyleDefinition,
   TableBorderSpec,
+  TabStop,
 } from '../types.js';
 import {
   findChild,
@@ -179,6 +180,16 @@ function mapWordHighlight(val: string): string {
   return map[val] ?? '#FEF08A';
 }
 
+export function mergeTabStops(base?: TabStop[], direct?: TabStop[]): TabStop[] | undefined {
+  if (!direct?.length) return base;
+  const byPosition = new Map(base?.map(tab => [tab.positionPt, tab]));
+  for (const tab of direct) {
+    if (tab.align === 'clear') byPosition.delete(tab.positionPt);
+    else byPosition.set(tab.positionPt, tab);
+  }
+  return [...byPosition.values()].sort((a, b) => a.positionPt - b.positionPt);
+}
+
 export function parseParagraphProperties(pPr: XmlElement | undefined): {
   styleId?: string;
   outlineLevel?: number;
@@ -186,6 +197,7 @@ export function parseParagraphProperties(pPr: XmlElement | undefined): {
   indentFirstLinePt?: number;
   indentLeftPt?: number;
   indentRightPt?: number;
+  tabStops?: TabStop[];
   spaceBeforePt?: number;
   spaceAfterPt?: number;
   lineHeight?: number;
@@ -224,16 +236,40 @@ export function parseParagraphProperties(pPr: XmlElement | undefined): {
   if (ind) {
     const firstLine = twipsToPt(getAttr(ind, 'firstLine'));
     const firstLineChars = getAttr(ind, 'firstLineChars');
-    if (firstLine !== undefined) {
+    const hanging = twipsToPt(getAttr(ind, 'hanging'));
+    const hangingChars = Number(getAttr(ind, 'hangingChars'));
+    if (Number.isFinite(hangingChars)) {
+      result.indentFirstLinePt = -hangingChars * 12 / 100;
+    } else if (hanging !== undefined) {
+      result.indentFirstLinePt = -hanging;
+    } else if (firstLine !== undefined) {
       result.indentFirstLinePt = firstLine;
     } else if (firstLineChars) {
       const chars = Number.parseFloat(firstLineChars) / 100;
       if (Number.isFinite(chars)) result.indentFirstLinePt = chars * 12;
     }
     const left = twipsToPt(getAttr(ind, 'left') ?? getAttr(ind, 'start'));
-    if (left !== undefined) result.indentLeftPt = Math.max(0, left);
+    if (left !== undefined) result.indentLeftPt = left;
     const right = twipsToPt(getAttr(ind, 'right') ?? getAttr(ind, 'end'));
-    if (right !== undefined) result.indentRightPt = Math.max(0, right);
+    if (right !== undefined) result.indentRightPt = right;
+  }
+
+  const tabs = findChild(pPr, 'w:tabs');
+  if (tabs) {
+    result.tabStops = [];
+    for (const el of findChildren(tabs, 'w:tab')) {
+      const positionPt = twipsToPt(getAttr(el, 'pos'));
+      const style = getAttr(el, 'val');
+      if (positionPt === undefined || style === 'bar') continue;
+      const align = style === 'end' ? 'right' : style === 'start' ? 'left' : style;
+      const leader = getAttr(el, 'leader');
+      result.tabStops.push({
+        positionPt,
+        align: align === 'right' || align === 'center' || align === 'decimal' || align === 'clear' ? align : 'left',
+        leader: leader && ['dot', 'hyphen', 'underscore', 'heavy', 'middleDot'].includes(leader)
+          ? leader as TabStop['leader'] : undefined,
+      });
+    }
   }
 
   const spacing = findChild(pPr, 'w:spacing');
@@ -298,6 +334,19 @@ export function mergeRunFormats(...formats: Array<RunFormat | undefined>): RunFo
     }
   }
   return out;
+}
+
+/** Word stores localized display names separately from arbitrary style IDs. */
+export function paragraphStyleIds(xml: string | null): string[] {
+  const { styles, docDefaults } = parseStylesXml(xml);
+  const paragraphs = [...styles.values()].filter(s => s.type === 'paragraph');
+  const normal = docDefaults.paragraphStyleId ??
+    paragraphs.find(s => /^(normal|正文)$/i.test(s.name?.trim() ?? ''))?.id ?? 'Normal';
+  return [normal, ...Array.from({ length: 9 }, (_, index) => {
+    const match = new RegExp('^(?:heading|标题)\\s*' + (index + 1) + '$', 'i');
+    return paragraphs.find(s => match.test((s.name ?? '').trim()) || match.test(s.id))?.id ??
+      paragraphs.find(s => s.outlineLevel === index)?.id ?? 'Heading' + (index + 1);
+  })];
 }
 
 export function parseStylesXml(xml: string | null): {
@@ -369,6 +418,7 @@ export function parseStylesXml(xml: string | null): {
       indentFirstLinePt: pInfo.indentFirstLinePt,
       indentLeftPt: pInfo.indentLeftPt,
       indentRightPt: pInfo.indentRightPt,
+      tabStops: pInfo.tabStops,
       spaceBeforePt: pInfo.spaceBeforePt,
       spaceAfterPt: pInfo.spaceAfterPt,
       lineHeight: pInfo.lineHeight,
@@ -416,6 +466,7 @@ export function resolveStyleChain(
     if (s.indentFirstLinePt !== undefined) merged.indentFirstLinePt = s.indentFirstLinePt;
     if (s.indentLeftPt !== undefined) merged.indentLeftPt = s.indentLeftPt;
     if (s.indentRightPt !== undefined) merged.indentRightPt = s.indentRightPt;
+    merged.tabStops = mergeTabStops(merged.tabStops, s.tabStops);
     if (s.spaceBeforePt !== undefined) merged.spaceBeforePt = s.spaceBeforePt;
     if (s.spaceAfterPt !== undefined) merged.spaceAfterPt = s.spaceAfterPt;
     if (s.lineHeight !== undefined) merged.lineHeight = s.lineHeight;

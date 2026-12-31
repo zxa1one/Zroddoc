@@ -43,6 +43,7 @@ export interface IntactDesktopApi {
     focusOffset?: number;
     workspace: WorkspaceStatePayload;
   }>;
+  nativeEdit(cmd: 'paste' | 'copy' | 'cut' | 'undo' | 'redo' | 'selectAll'): void;
   undo(): Promise<WorkspaceStatePayload>;
   redo(): Promise<WorkspaceStatePayload>;
   resetAll(): Promise<WorkspaceStatePayload>;
@@ -79,6 +80,7 @@ const api: IntactDesktopApi = {
   closeTab: (tabId) => ipcRenderer.invoke('doc:close-tab', tabId),
   setRecoveryDraft: (tabId, draft) => ipcRenderer.send('doc:recovery-draft', tabId, draft),
   applyEdit: (op) => ipcRenderer.invoke('doc:apply-edit', op),
+  nativeEdit: cmd => ipcRenderer.send('editor:native', cmd),
   undo: () => ipcRenderer.invoke('doc:undo'),
   redo: () => ipcRenderer.invoke('doc:redo'),
   resetAll: () => ipcRenderer.invoke('doc:reset-all'),

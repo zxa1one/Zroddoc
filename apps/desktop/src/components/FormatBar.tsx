@@ -60,6 +60,7 @@ import type {
   SectionLayoutInfo,
 } from '@intact-office/core';
 import { cmToPt, ptToCm } from './PageRuler';
+import type { ResolvedMultiSelection } from './multiSelection';
 import type { FormatPainterPayload } from './richPaste';
 import { bundledPreview } from '../../fonts.js';
 import { buildFontStack, getFormatAtSelection } from './richText';
@@ -78,7 +79,7 @@ export interface ActiveSelectionContext {
 
 interface FormatBarProps {
   active: ActiveSelectionContext | null;
-  multiSelectionIds?: string[];
+  multiSelection?: ResolvedMultiSelection | null;
   pageSetup: PageSetup;
   sections?: SectionLayoutInfo[];
   activeSectionIndex?: number;
@@ -101,7 +102,7 @@ interface FormatBarProps {
   onOpenFind: () => void;
   onInsertImage: (targetId: string) => Promise<void>;
   onExportPdf: () => Promise<void>;
-  onFormatOp: (op: EditOperation) => Promise<void>;
+  onFormatOp: (op: EditOperation) => Promise<boolean>;
 }
 
 interface FontGroup {
@@ -335,7 +336,7 @@ function detectPaperSizeLabel(pageSetup: PageSetup): string {
 
 export const FormatBar: React.FC<FormatBarProps> = ({
   active,
-  multiSelectionIds = [],
+  multiSelection,
   pageSetup,
   sections = [],
   activeSectionIndex = 0,
@@ -484,13 +485,14 @@ export const FormatBar: React.FC<FormatBarProps> = ({
   }, [fontSearch, installedFonts]);
 
   const p = active?.paragraph;
+  const multiSelectionIds = multiSelection?.targetIds ?? [];
   const hasMulti = multiSelectionIds.length >= 2;
   const disabled = !p && !hasMulti;
   const hasRange = Boolean(
     !hasMulti && active?.selectionRange && active.selectionRange.end > active.selectionRange.start,
   );
 
-  const firstTextFmt = p
+  const firstTextFmt = multiSelection ? multiSelection.format : p
     ? getFormatAtSelection(p, active?.selectionRange, active?.caretOffset)
     : undefined;
   const currentFont = firstTextFmt?.eastAsiaFont ?? firstTextFmt?.fontFamily ?? '';
@@ -510,6 +512,7 @@ export const FormatBar: React.FC<FormatBarProps> = ({
       void onFormatOp({
         type: 'formatMultiParagraphs',
         targetIds: multiSelectionIds,
+        ranges: multiSelection?.ranges,
         format,
       });
       return;
@@ -1832,7 +1835,7 @@ export const FormatBar: React.FC<FormatBarProps> = ({
                   <button
                     className={`small-btn ${pnDiffFirst ? 'active' : ''}`}
                     onClick={() => setPnDiffFirst((v) => !v)}
-                    title="封面 / 第一页不显示页眉页脚与页码 (<w:titlePg/>)"
+                    title="首页独立使用自己的页眉页脚，不添加页码"
                   >
                     {pnDiffFirst ? '✓ 首页不同' : '首页不同'}
                   </button>
@@ -1877,7 +1880,6 @@ export const FormatBar: React.FC<FormatBarProps> = ({
                     void onFormatOp({
                       type: 'configurePageNumbers',
                       enabled: false,
-                      differentFirstPage: false,
                       sectionIndex: sections.length > 1 && !applyToAllSections ? activeSectionIndex : undefined,
                     });
                     setOpenMenu(null);

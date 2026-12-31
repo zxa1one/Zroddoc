@@ -50,3 +50,18 @@ describe('cross-paragraph multi-selection resolution', () => {
     ).toBeNull();
   });
 });
+
+it('copies heading levels faithfully and computes the toggle from selected runs only', () => {
+  const first = makeP('a','left');
+  first.segments.push({kind:'text',text:'bold',format:{bold:true}});
+  first.plainText += 'bold';
+  first.outlineLevel = 0;
+  const second = makeP('b','right',true);
+  second.outlineLevel = 1;
+  const sel = { anchorId:'a',anchorOffset:4,focusId:'b',focusOffset:2 };
+  const resolved = resolveOrderedMultiSelection([first,second],sel)!;
+  expect(resolved.html).toMatch(/^<h1>.*<\/h1><h2>.*<\/h2>$/);
+  expect(resolved.ranges).toEqual({a:{start:4,end:8},b:{start:0,end:2}});
+  expect(resolved.format.bold).toBe(true);
+  expect(resolveOrderedMultiSelection([first,second],{...sel,anchorOffset:3})!.format.bold).toBe(false);
+});

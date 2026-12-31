@@ -9,7 +9,8 @@ import type {
 import { sha256Hex } from '../utils/sha256.js';
 import {
   applyXmlPatches,
-  buildTextTag,
+  collectDescendants,
+  findChild,
   escapeXmlAttr,
   findChildren,
   getAttr,
@@ -18,14 +19,19 @@ import {
   type XmlPatch,
 } from '../xml/surgicalXml.js';
 import {
-  encodeUtf8,
+  encodeXmlPart,
   openSurgicalZip,
   readZipText,
   writeSurgicalZip,
   type SurgicalZipArchive,
 } from '../zip/surgicalZip.js';
-import { parseDocxArchive } from './parser.js';
+import { appendChildXml, orderedProperties } from './propertyOrder.js';
+import { paragraphStyleIds } from './styles.js';
+import { textWidthPt } from './sections.js';
+import { getRelsPathForPart, parseDocxArchive } from './parser.js';
 import {
+  buildRunContentWithLineBreaks,
+  findNextRevisionId,
   patchApplyTablePreset,
   patchAttachCommentToParagraph,
   patchCloneTableRow,
@@ -34,7 +40,8 @@ import {
   patchDeleteParagraph,
   patchDeleteTableColumn,
   patchDeleteTableRow,
-  patchEnsureFooterReference,
+  patchFooterReference,
+  type FooterVariant,
   patchEnsureParagraphBookmark,
   patchFooterPageNumbers,
   patchInsertCaptionAfter,
@@ -66,6 +73,7 @@ import {
   patchSplitParagraph,
   patchSplitTableCell,
   resolveTargetElement,
+  resolveTargets,
 } from './patcher.js';
 
 interface HistorySnapshot {
@@ -111,6 +119,11 @@ export class IntactDocxSession {
   private undoStack: HistorySnapshot[] = [];
   private redoStack: HistorySnapshot[] = [];
   private cachedDoc: DocxDocumentModel | null = null;
+  private cachedStyleIds?: string[];
+  private get styleIds() {
+    return this.cachedStyleIds ??= paragraphStyleIds(this.getCurrentXml('word/styles.xml'));
+  }
+
   private changeSeq = 1;
   private assetSeq = 1;
 
@@ -248,9 +261,7 @@ export class IntactDocxSession {
     );
     if (exists) return;
     const insertTag = `<Default Extension="${escapeXmlAttr(ext)}" ContentType="${escapeXmlAttr(contentType)}"/>`;
-    const nextCt = applyXmlPatches(ctXml, [
-      { start: parsed.root.closeTagStart, end: parsed.root.closeTagStart, replacement: insertTag },
-    ]);
+    const nextCt = appendChildXml(ctXml, parsed.root, insertTag);
     this.xmlOverrides.set('[Content_Types].xml', nextCt);
   }
 
@@ -264,19 +275,17 @@ export class IntactDocxSession {
     );
     if (exists) return;
     const insertTag = `<Override PartName="${escapeXmlAttr(partName)}" ContentType="${escapeXmlAttr(contentType)}"/>`;
-    const nextCt = applyXmlPatches(ctXml, [
-      { start: parsed.root.closeTagStart, end: parsed.root.closeTagStart, replacement: insertTag },
-    ]);
+    const nextCt = appendChildXml(ctXml, parsed.root, insertTag);
     this.xmlOverrides.set('[Content_Types].xml', nextCt);
   }
 
-  private ensureDocumentRelationship(typeUri: string, target: string, targetMode?: 'External'): string {
-    const relsPath = 'word/_rels/document.xml.rels';
+  private ensureRelationship(typeUri: string, target: string, targetMode?: 'External', partPath = 'word/document.xml'): string {
+    const relsPath = getRelsPathForPart(partPath);
     let relsXml =
       this.getCurrentXml(relsPath) ??
       `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>`;
     const parsed = parseXml(relsXml);
-    if (!parsed.root) throw new Error('Invalid document.xml.rels');
+    if (!parsed.root) throw new Error(`Invalid ${relsPath}`);
 
     const rels = findChildren(parsed.root, 'Relationship');
     const existing = rels.find(
@@ -294,18 +303,17 @@ export class IntactDocxSession {
 
     const modeAttr = targetMode ? ` TargetMode="${targetMode}"` : '';
     const relTag = `<Relationship Id="${newId}" Type="${escapeXmlAttr(typeUri)}" Target="${escapeXmlAttr(target)}"${modeAttr}/>`;
-    relsXml = parsed.root.selfClosing
-      ? relsXml.replace(/\/>$/, `>${relTag}</Relationships>`)
-      : applyXmlPatches(relsXml, [
-          { start: parsed.root.closeTagStart, end: parsed.root.closeTagStart, replacement: relTag },
-        ]);
+    relsXml = appendChildXml(relsXml, parsed.root, relTag);
     this.xmlOverrides.set(relsPath, relsXml);
     return newId;
   }
 
   private generateParaId(seed: number): string {
-    const val = ((seed * 2654435761) >>> 0) || 1;
-    return val.toString(16).toUpperCase().padStart(8, '0').slice(0, 8);
+    const existing = this.getCurrentXml('word/comments.xml') ?? '';
+    const used = new Set([...existing.matchAll(/\bparaId\s*=\s*["']([A-F0-9]+)["']/gi)].map(m => parseInt(m[1], 16)));
+    let id = (Math.imul(seed, 2654435761) & 0x7fffffff) || 1;
+    while (used.has(id)) id = (id + 1) & 0x7fffffff || 1;
+    return id.toString(16).toUpperCase().padStart(8, '0');
   }
 
   private ensureCommentParaId(commentId: string): { paraId: string; commentsXml: string } {
@@ -336,11 +344,10 @@ export class IntactDocxSession {
       const pos = targetP.openTagEnd - (targetP.selfClosing ? 2 : 1);
       patches.push({ start: pos, end: pos, replacement: ` w14:paraId="${paraId}"` });
     } else {
-      patches.push({
-        start: cEl.closeTagStart,
-        end: cEl.closeTagStart,
-        replacement: `<w:p w14:paraId="${paraId}"/>`,
-      });
+      const content = `<w:p w14:paraId="${paraId}"/>`;
+      patches.push(cEl.selfClosing
+        ? { start: cEl.openTagEnd - 2, end: cEl.end, replacement: '>' + content + '</w:comment>' }
+        : { start: cEl.closeTagStart, end: cEl.closeTagStart, replacement: content });
     }
     commentsXml = applyXmlPatches(commentsXml, patches);
     this.xmlOverrides.set(commentsPath, commentsXml);
@@ -358,7 +365,7 @@ export class IntactDocxSession {
         '/word/commentsExtended.xml',
         'application/vnd.openxmlformats-officedocument.wordprocessingml.commentsExtended+xml',
       );
-      this.ensureDocumentRelationship(
+      this.ensureRelationship(
         'http://schemas.microsoft.com/office/2011/relationships/commentsExtended',
         'commentsExtended.xml',
       );
@@ -391,12 +398,8 @@ export class IntactDocxSession {
     let nextEx: string;
     if (existing) {
       nextEx = applyXmlPatches(exXml, [{ start: existing.start, end: existing.end, replacement: tag }]);
-    } else if (parsed.root.selfClosing) {
-      nextEx = exXml.replace(/\/>$/, `>${tag}</w15:commentsEx>`);
     } else {
-      nextEx = applyXmlPatches(exXml, [
-        { start: parsed.root.closeTagStart, end: parsed.root.closeTagStart, replacement: tag },
-      ]);
+      nextEx = appendChildXml(exXml, parsed.root, tag);
     }
     this.xmlOverrides.set(exPath, nextEx);
   }
@@ -415,7 +418,7 @@ export class IntactDocxSession {
         '/word/comments.xml',
         'application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml',
       );
-      this.ensureDocumentRelationship(
+      this.ensureRelationship(
         'http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments',
         'comments.xml',
       );
@@ -444,16 +447,10 @@ export class IntactDocxSession {
     }
     const commentNode =
       `<w:comment w:id="${commentId}" w:author="${escapeXmlAttr(author)}" w:date="${escapeXmlAttr(dateIso)}">` +
-      `<w:p w14:paraId="${paraId}"><w:r>${buildTextTag('w:t', text)}</w:r></w:p></w:comment>`;
+      `<w:p w14:paraId="${paraId}"><w:r>${buildRunContentWithLineBreaks(text, 'w:t')}</w:r></w:p></w:comment>`;
 
-    let nextCommentsXml: string;
-    if (parsed.root.selfClosing) {
-      const withNs = patches.length ? applyXmlPatches(commentsXml, patches) : commentsXml;
-      nextCommentsXml = withNs.replace(/\/>$/, `>${commentNode}</w:comments>`);
-    } else {
-      patches.push({ start: parsed.root.closeTagStart, end: parsed.root.closeTagStart, replacement: commentNode });
-      nextCommentsXml = applyXmlPatches(commentsXml, patches);
-    }
+    const withNs = applyXmlPatches(commentsXml, patches);
+    const nextCommentsXml = appendChildXml(withNs, parseXml(withNs).root!, commentNode);
     this.xmlOverrides.set(commentsPath, nextCommentsXml);
     if (parentParaId) {
       this.upsertCommentExtended(paraId, { parentParaId, done: false });
@@ -465,115 +462,45 @@ export class IntactDocxSession {
    * Ensures a valid OOXML bullet or decimal numbering definition exists in
    * word/numbering.xml without altering any pre-existing numbering definitions.
    */
-  private ensureListNumId(kind: 'bullet' | 'decimal'): string {
+  private ensureListNumId(kind: 'bullet' | 'decimal' | 'heading'): string {
     const numPath = 'word/numbering.xml';
     let numXml = this.getCurrentXml(numPath);
     if (!numXml) {
-      numXml =
-        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
-        `<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">` +
-        `<w:abstractNum w:abstractNumId="901"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="bullet"/><w:lvlText w:val="•"/><w:lvlJc w:val="left"/><w:pPr><w:ind w:left="420" w:hanging="240"/></w:pPr></w:lvl></w:abstractNum>` +
-        `<w:abstractNum w:abstractNumId="902"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/><w:lvlJc w:val="left"/><w:pPr><w:ind w:left="420" w:hanging="240"/></w:pPr></w:lvl></w:abstractNum>` +
-        `<w:num w:numId="901"><w:abstractNumId w:val="901"/></w:num>` +
-        `<w:num w:numId="902"><w:abstractNumId w:val="902"/></w:num>` +
-        `</w:numbering>`;
-      this.xmlOverrides.set(numPath, numXml);
-      this.ensureContentTypeOverride(
-        '/word/numbering.xml',
-        'application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml',
-      );
-      this.ensureDocumentRelationship(
-        'http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering',
-        'numbering.xml',
-      );
-      return kind === 'bullet' ? '901' : '902';
+      numXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+        '<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>';
+      this.ensureContentTypeOverride('/word/numbering.xml',
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml');
+      this.ensureRelationship('http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering', 'numbering.xml');
     }
-
-    const parsed = parseXml(numXml);
-    if (!parsed.root) return kind === 'bullet' ? '901' : '902';
-    const desiredId = kind === 'bullet' ? '901' : '902';
-    const hasDesired = findChildren(parsed.root, 'w:num').some(
-      (n) => getAttr(n, 'numId') === desiredId,
-    );
-    if (hasDesired) return desiredId;
-
-    const absEl =
-      kind === 'bullet'
-        ? `<w:abstractNum w:abstractNumId="901"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="bullet"/><w:lvlText w:val="•"/><w:lvlJc w:val="left"/><w:pPr><w:ind w:left="420" w:hanging="240"/></w:pPr></w:lvl></w:abstractNum>`
-        : `<w:abstractNum w:abstractNumId="902"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/><w:lvlJc w:val="left"/><w:pPr><w:ind w:left="420" w:hanging="240"/></w:pPr></w:lvl></w:abstractNum>`;
-    const numEl = `<w:num w:numId="${desiredId}"><w:abstractNumId w:val="${desiredId}"/></w:num>`;
-    // Insert abstractNum before first <w:num> and append <w:num> at end to respect OOXML schema ordering!
-    const firstNum = findChildren(parsed.root, 'w:num')[0];
-    const patches = firstNum
-      ? [
-          { start: firstNum.start, end: firstNum.start, replacement: absEl },
-          { start: parsed.root.closeTagStart, end: parsed.root.closeTagStart, replacement: numEl },
-        ]
-      : [{ start: parsed.root.closeTagStart, end: parsed.root.closeTagStart, replacement: absEl + numEl }];
-    this.xmlOverrides.set(numPath, applyXmlPatches(numXml, patches));
-    return desiredId;
-  }
-
-  /**
-   * Ensures a multi-level hierarchical heading numbering definition
-   * (1 / 1.1 / 1.1.1 / 1.1.1.1) exists in word/numbering.xml.
-   */
-  private ensureHeadingMultiLevelNumId(): string {
-    const numPath = 'word/numbering.xml';
-    let numXml = this.getCurrentXml(numPath);
-    if (!numXml) {
-      numXml =
-        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
-        `<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"></w:numbering>`;
-      this.ensureContentTypeOverride(
-        '/word/numbering.xml',
-        'application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml',
-      );
-      this.ensureDocumentRelationship(
-        'http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering',
-        'numbering.xml',
-      );
+    const root = parseXml(numXml).root;
+    if (!root) throw new Error('Invalid word/numbering.xml');
+    const abstracts = findChildren(root, 'w:abstractNum');
+    const nums = findChildren(root, 'w:num');
+    const isHeading = kind === 'heading';
+    const format = kind === 'bullet' ? 'bullet' : 'decimal';
+    const patterns = isHeading ? ['%1', '%1.%2', '%1.%2.%3', '%1.%2.%3.%4'] : [kind === 'bullet' ? '•' : '%1.'];
+    let id = isHeading ? 710 : kind === 'bullet' ? 901 : 902;
+    // These preferred IDs may already belong to a user-defined list. Only
+    // reuse a definition when both its actual levels and binding match.
+    for (;; id++) {
+      const abs = abstracts.find(n => getAttr(n, 'abstractNumId') === String(id));
+      const num = nums.find(n => getAttr(n, 'numId') === String(id));
+      if (!abs && !num) break;
+      if (!abs || !num || getAttr(findChild(num, 'w:abstractNumId'), 'val') !== String(id)) continue;
+      const levels = findChildren(abs, 'w:lvl');
+      if (levels.length === patterns.length && levels.every((level, i) =>
+        getAttr(findChild(level, 'w:numFmt'), 'val') === format &&
+        getAttr(findChild(level, 'w:lvlText'), 'val') === patterns[i])) return String(id);
     }
-
-    const parsed = parseXml(numXml);
-    if (!parsed.root) throw new Error('Invalid word/numbering.xml');
-
-    const absId = 710;
-    const numId = 710;
-    const hasNum = findChildren(parsed.root, 'w:num').some((n) => getAttr(n, 'numId') === String(numId));
-    if (hasNum) return String(numId);
-
-    const lvls = [
-      { i: 0, text: '%1', ind: 0 },
-      { i: 1, text: '%1.%2', ind: 0 },
-      { i: 2, text: '%1.%2.%3', ind: 0 },
-      { i: 3, text: '%1.%2.%3.%4', ind: 0 },
-    ]
-      .map(
-        (l) =>
-          `<w:lvl w:ilvl="${l.i}"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="${l.text}"/><w:lvlJc w:val="left"/>` +
-          `<w:pPr><w:ind w:left="${l.ind}"/></w:pPr></w:lvl>`,
-      )
-      .join('');
-    const absXml = `<w:abstractNum w:abstractNumId="${absId}"><w:multiLevelType w:val="multilevel"/>${lvls}</w:abstractNum>`;
-    const numDefXml = `<w:num w:numId="${numId}"><w:abstractNumId w:val="${absId}"/></w:num>`;
-
-    const firstNum = findChildren(parsed.root, 'w:num')[0];
-    let nextXml: string;
-    if (parsed.root.selfClosing) {
-      nextXml = numXml.replace(/\/>$/, `>${absXml}${numDefXml}</w:numbering>`);
-    } else if (firstNum) {
-      nextXml = applyXmlPatches(numXml, [
-        { start: firstNum.start, end: firstNum.start, replacement: absXml },
-        { start: parsed.root.closeTagStart, end: parsed.root.closeTagStart, replacement: numDefXml },
-      ]);
-    } else {
-      nextXml = applyXmlPatches(numXml, [
-        { start: parsed.root.closeTagStart, end: parsed.root.closeTagStart, replacement: `${absXml}${numDefXml}` },
-      ]);
-    }
-    this.xmlOverrides.set(numPath, nextXml);
-    return String(numId);
+    const ind = isHeading ? '<w:ind w:left="0"/>' : '<w:ind w:left="420" w:hanging="240"/>';
+    const lvls = patterns.map((pattern, i) =>
+      `<w:lvl w:ilvl="${i}"><w:start w:val="1"/><w:numFmt w:val="${format}"/><w:lvlText w:val="${pattern}"/>` +
+      `<w:lvlJc w:val="left"/><w:pPr>${ind}</w:pPr></w:lvl>`).join('');
+    const mode = isHeading ? '<w:multiLevelType w:val="multilevel"/>' : '';
+    const definition = `<w:abstractNum w:abstractNumId="${id}">${mode}${lvls}</w:abstractNum>` +
+      `<w:num w:numId="${id}"><w:abstractNumId w:val="${id}"/></w:num>`;
+    this.xmlOverrides.set(numPath, orderedProperties(appendChildXml(numXml, root, definition)));
+    return String(id);
   }
 
   private formatTargetLabel(targetId: string): string {
@@ -590,7 +517,124 @@ export class IntactDocxSession {
     return targetId;
   }
 
-  applyEdit(
+  /** Batch operations do not insert or remove paragraphs. Each transform
+   * receives one standalone paragraph and all offsets refer to the source. */
+  private transformParagraphs(
+    ids: string[],
+    transform: (id: string, fragment: string, revisionId?: number) => string,
+    tracked = false,
+  ): boolean {
+    const parts = new Map<string, { xml: string; patches: XmlPatch[]; nextId?: number }>();
+    for (const [id, { partPath, xml, element }] of resolveTargets(ids, this.getCurrentXml)) {
+      if (element.name !== 'w:p') throw new Error('批量编辑仅支持段落。');
+      let part = parts.get(partPath);
+      if (!part) {
+        part = { xml, patches: [], nextId: tracked ? findNextRevisionId(xml) : undefined };
+        parts.set(partPath, part);
+      }
+      const original = xml.slice(element.start, element.end);
+      const replacement = transform(id, original, part.nextId);
+      if (replacement === original) continue;
+      if (part.nextId !== undefined) part.nextId = Math.max(part.nextId, findNextRevisionId(replacement));
+      part.patches.push({ start: element.start, end: element.end, replacement });
+    }
+    let changed = false;
+    for (const [path, { xml, patches }] of parts) {
+      if (!patches.length) continue;
+      this.xmlOverrides.set(path, applyXmlPatches(xml, patches));
+      changed = true;
+    }
+    return changed;
+  }
+
+  private newFooter(xml: string, source?: string) {
+    let index = 1;
+    let path: string;
+    do { path = `word/footer${index++}.xml`; }
+    while (this.getCurrentXml(path) !== null || this.getCurrentXml(getRelsPathForPart(path)) !== null);
+    this.xmlOverrides.set(path, xml);
+    this.ensureContentTypeOverride('/' + path,
+      'application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml');
+    // A detached footer still owns its image and hyperlink relationships.
+    const rels = source && this.getCurrentXml(getRelsPathForPart(source));
+    if (rels) this.xmlOverrides.set(getRelsPathForPart(path), rels);
+    return path;
+  }
+
+  /** A section may share a footer through the same rId or by inheriting it.
+   * Detach only when other users of that part must keep different contents. */
+  private configureFooters(xml: string, op: Extract<EditOperation, { type: 'configurePageNumbers' }>) {
+    const sections = this.getDocument().sections;
+    const empty = '<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p/></w:ftr>';
+    const variants = ['default', 'even', 'first'] as const;
+    const uses = sections.flatMap(s => variants.map(variant => {
+      const path = variant === 'default' ? s.footerPartPath :
+        variant === 'even' ? s.evenFooterPartPath : s.firstFooterPartPath;
+      const selected = op.sectionIndex === undefined || op.sectionIndex === s.sectionIndex;
+      const visible = variant === 'default' || (variant === 'even' && s.evenAndOddHeaders);
+      // A different first page keeps its own content and receives no new page field.
+      const edit = selected && (visible || !op.enabled ||
+        (variant === 'first' && op.differentFirstPage === true));
+      return { index: s.sectionIndex, variant, path, edit, enabled: Boolean(op.enabled && visible) };
+    }));
+    let changed = false;
+    const paths = new Map<string, string>();
+    const previous = new Map<FooterVariant, string | undefined>();
+    let blank: string | undefined;
+    for (const use of uses) {
+      const { index, variant, path, edit, enabled } = use;
+      const key = String(enabled) + ':' + (path ?? '');
+      let desired = path;
+      if (edit && (enabled || path)) {
+        if (paths.has(key)) desired = paths.get(key);
+        else {
+          const original = path ? this.getCurrentXml(path) : null;
+          const patched = patchFooterPageNumbers(original ?? empty, { ...op, enabled });
+          if (patched.changed) {
+            const shared = uses.some(u => u.path === path && (!u.edit || u.enabled !== enabled));
+            if (path && original && !shared) this.xmlOverrides.set(path, patched.xml);
+            else desired = this.newFooter(patched.xml, path);
+            changed = true;
+          }
+          if (desired) paths.set(key, desired);
+        }
+      }
+      // If this section used to inherit the old contents, terminate a newly
+      // introduced link here. Never propagate a local edit to a later section.
+      const inherited = index > 0 && uses[(index - 1) * variants.length + variants.indexOf(variant)].path === path;
+      const prev = previous.get(variant);
+      if (desired !== path || (inherited && prev !== desired)) {
+        if (!desired) desired = blank ??= this.newFooter(empty);
+        const relId = this.ensureRelationship(
+          'http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer',
+          desired.slice('word/'.length),
+        );
+        xml = patchFooterReference(xml, index, variant, relId);
+      }
+      previous.set(variant, desired);
+    }
+    return { xml, changed };
+  }
+
+  /** Roll back every affected part, history and generated IDs on a failed compound edit. */
+  applyEdit(op: EditOperation) {
+    const before = this.snapshot();
+    const undo = this.undoStack.slice();
+    const redo = this.redoStack.slice();
+    const { changeSeq, assetSeq } = this;
+    try {
+      return this.performEdit(op);
+    } catch (error) {
+      this.restore(before);
+      this.undoStack = undo;
+      this.redoStack = redo;
+      this.changeSeq = changeSeq;
+      this.assetSeq = assetSeq;
+      throw error;
+    }
+  }
+
+  private performEdit(
     op: EditOperation,
   ): {
     changed: boolean;
@@ -669,7 +713,7 @@ export class IntactDocxSession {
         spaceAfterPt: op.layout.spaceAfterPt,
         headingLevel: op.layout.headingLevel,
         listNumId,
-      });
+      }, this.styleIds);
       if (!res.changed) {
         this.restore(previous);
         return { changed: false };
@@ -711,7 +755,7 @@ export class IntactDocxSession {
         const reparsedTarget = resolveTargetElement(op.targetId, (partPath) =>
           partPath === target.partPath ? nextXml : this.getCurrentXml(partPath),
         );
-        const layoutRes = patchParagraphLayout(nextXml, reparsedTarget.element, op.paragraphLayout);
+        const layoutRes = patchParagraphLayout(nextXml, reparsedTarget.element, op.paragraphLayout, this.styleIds);
         if (layoutRes.changed) {
           nextXml = layoutRes.xml;
           anyChanged = true;
@@ -745,6 +789,7 @@ export class IntactDocxSession {
         op.endOffset,
         op.paragraphs,
         !isHeaderFooter,
+        this.styleIds,
       );
       if (res.xml === target.xml) return { changed: false };
 
@@ -786,37 +831,16 @@ export class IntactDocxSession {
         listNumId = this.ensureListNumId(op.layout.listType);
       }
 
-      let anyChanged = false;
-      for (const id of uniqueIds) {
-        const target = resolveTargetElement(id, this.getCurrentXml);
-        let curXml = target.xml;
-        if (op.format && Object.keys(op.format).length > 0) {
-          const fmtRes = patchParagraphFormat(curXml, target.element, op.format);
-          if (fmtRes.changed) {
-            curXml = fmtRes.xml;
-            this.xmlOverrides.set(target.partPath, curXml);
-            anyChanged = true;
-          }
+      const anyChanged = this.transformParagraphs(uniqueIds, (id, xml) => {
+        const range = op.ranges?.[id];
+        if (op.format && Object.keys(op.format).length && (!range || range.end > range.start)) {
+          xml = patchParagraphFormat(xml, parseXml(xml).root!, op.format, range).xml;
         }
-        if (op.layout && Object.keys(op.layout).length > 0) {
-          const refreshed = resolveTargetElement(id, this.getCurrentXml);
-          const layRes = patchParagraphLayout(refreshed.xml, refreshed.element, {
-            align: op.layout.align,
-            lineHeight: op.layout.lineHeight,
-            indentFirstLinePt: op.layout.indentFirstLinePt,
-            indentLeftPt: op.layout.indentLeftPt,
-            indentRightPt: op.layout.indentRightPt,
-            spaceBeforePt: op.layout.spaceBeforePt,
-            spaceAfterPt: op.layout.spaceAfterPt,
-            headingLevel: op.layout.headingLevel,
-            listNumId,
-          });
-          if (layRes.changed) {
-            this.xmlOverrides.set(refreshed.partPath, layRes.xml);
-            anyChanged = true;
-          }
+        if (op.layout && Object.keys(op.layout).length) {
+          xml = patchParagraphLayout(xml, parseXml(xml).root!, { ...op.layout, listNumId }, this.styleIds).xml;
         }
-      }
+        return xml;
+      });
 
       if (!anyChanged) {
         this.restore(previous);
@@ -852,8 +876,17 @@ export class IntactDocxSession {
         op.startOffset,
         endTarget.element,
         op.endOffset,
-        op.replacementText,
+        op.replacementParagraphs?.length ? undefined : op.replacementText,
       );
+      let focusTargetId = orderedStartId;
+      if (op.replacementParagraphs?.length) {
+        const target = resolveTargetElement(orderedStartId, () => res.xml);
+        const paste = patchPasteRichContent(res.xml, target.element, res.focusOffset, undefined,
+          op.replacementParagraphs, true, this.styleIds);
+        res.xml = paste.xml;
+        res.focusOffset = paste.focusOffset;
+        focusTargetId = orderedStartId.replace(/\d+$/, n => String(Number(n) + paste.addedParagraphs));
+      }
       if (res.xml === startTarget.xml) return { changed: false };
 
       this.pushUndoSnapshot();
@@ -864,7 +897,7 @@ export class IntactDocxSession {
         targetLabel: '跨段选区',
         kind: op.type,
         before: `跨段内容（删除 ${res.deletedParagraphs} 段）`,
-        after: op.replacementText ? `替换为「${op.replacementText.slice(0, 32)}」` : '跨段删除',
+        after: op.replacementParagraphs?.length ? '跨段粘贴' : op.replacementText ? `替换为「${op.replacementText.slice(0, 32)}」` : '跨段删除',
         timestamp: new Date().toISOString(),
       };
       this.changes.push(record);
@@ -872,7 +905,7 @@ export class IntactDocxSession {
       return {
         changed: true,
         change: record,
-        focusTargetId: orderedStartId,
+        focusTargetId,
         focusOffset: res.focusOffset,
       };
     }
@@ -919,6 +952,9 @@ export class IntactDocxSession {
       const partPath = 'word/document.xml';
       const curXml = this.getCurrentXml(partPath);
       if (!curXml) throw new Error('Missing word/document.xml');
+      if (op.sectionIndex !== undefined && !this.getDocument().sections[op.sectionIndex]) {
+        throw new Error('找不到指定分节。');
+      }
       const previous = this.snapshot();
 
       let docXml = curXml;
@@ -931,60 +967,13 @@ export class IntactDocxSession {
         docXml = patchPageSetup(docXml, sectPatch, {
           sectionIndex: op.sectionIndex,
           applyToAllSections: op.sectionIndex === undefined,
+          continueNumbering: op.sectionIndex === undefined && op.startAt !== undefined,
         }).xml;
       }
 
-      // Resolve or create the default footer part
-      const relsXmlBefore = this.getCurrentXml('word/_rels/document.xml.rels');
-      const relMap = new Map<string, string>();
-      if (relsXmlBefore) {
-        const parsedRels = parseXml(relsXmlBefore);
-        if (parsedRels.root) {
-          for (const r of findChildren(parsedRels.root, 'Relationship')) {
-            const id = getAttr(r, 'Id');
-            const target = getAttr(r, 'Target');
-            if (id && target) relMap.set(id, target);
-          }
-        }
-      }
-
-      const probe = patchEnsureFooterReference(docXml, '__probe__', op.sectionIndex);
-      let footerPartPath: string;
-      if (probe.existingRelId && relMap.has(probe.existingRelId)) {
-        const relTarget = relMap.get(probe.existingRelId)!;
-        footerPartPath = relTarget.startsWith('word/') ? relTarget : `word/${relTarget.replace(/^\//, '')}`;
-      } else {
-        footerPartPath = 'word/footer1.xml';
-        if (!this.getCurrentXml(footerPartPath)) {
-          this.xmlOverrides.set(
-            footerPartPath,
-            `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p/></w:ftr>`,
-          );
-          this.ensureContentTypeOverride(
-            '/word/footer1.xml',
-            'application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml',
-          );
-        }
-        const newRelId = this.ensureDocumentRelationship(
-          'http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer',
-          'footer1.xml',
-        );
-        docXml = patchEnsureFooterReference(docXml, newRelId, op.sectionIndex).xml;
-      }
-
-      const footerXml =
-        this.getCurrentXml(footerPartPath) ??
-        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p/></w:ftr>`;
-      const patchedFooter = patchFooterPageNumbers(footerXml, {
-        enabled: op.enabled,
-        position: op.position,
-        style: op.style,
-      });
-
-      this.xmlOverrides.set(partPath, docXml);
-      if (patchedFooter.changed || !this.archive.entries.has(footerPartPath)) {
-        this.xmlOverrides.set(footerPartPath, patchedFooter.xml);
-      }
+      const footers = this.configureFooters(docXml, op);
+      if (footers.xml !== curXml) this.xmlOverrides.set(partPath, footers.xml);
+      else if (!footers.changed) return { changed: false };
       this.pushUndoSnapshot(previous);
       const record: ChangeRecord = {
         id: `chg-${this.changeSeq++}`,
@@ -1044,6 +1033,7 @@ export class IntactDocxSession {
       const tocRes = patchInsertOrUpdateToc(workXml, entries, {
         title: op.title?.trim() || '目  录',
         maxLevel,
+        widthPt: textWidthPt(docBefore, op.targetId ?? docBefore.blocks[0]?.id),
         insertAfterEl,
       });
 
@@ -1075,7 +1065,7 @@ export class IntactDocxSession {
       );
       if (headings.length === 0) return { changed: false };
 
-      const numId = op.enabled ? this.ensureHeadingMultiLevelNumId() : null;
+      const numId = op.enabled ? this.ensureListNumId('heading') : null;
       let workXml = curXml;
       let anyChanged = false;
       for (const h of headings) {
@@ -1261,9 +1251,11 @@ export class IntactDocxSession {
       const mediaPath = `word/${mediaFile}`;
       this.binaryAdditions.set(mediaPath, new Uint8Array(op.bytes));
       this.ensureContentTypeDefault(ext, mimeMap[ext] ?? 'image/png');
-      const relId = this.ensureDocumentRelationship(
+      const relId = this.ensureRelationship(
         'http://schemas.openxmlformats.org/officeDocument/2006/relationships/image',
         mediaFile,
+        undefined,
+        target.partPath,
       );
       const res = patchInsertImageAfter(
         target.xml,
@@ -1272,6 +1264,7 @@ export class IntactDocxSession {
         op.widthPx,
         op.heightPx,
         op.alt ?? 'Image',
+        textWidthPt(this.getDocument(), op.targetId) * 4 / 3,
       );
       this.xmlOverrides.set(target.partPath, res.xml);
       const record: ChangeRecord = {
@@ -1337,18 +1330,18 @@ export class IntactDocxSession {
     if (op.type === 'replyToComment') {
       const cleanText = op.text.trim();
       if (!cleanText) return { changed: false };
+      const parentComment = this.getDocument().comments.find(c => c.id === op.parentCommentId);
+      if (!parentComment?.targetParagraphId?.startsWith('body:')) {
+        throw new Error('此批注没有有效的正文锚点，无法写入 Word 回复。');
+      }
       const previous = this.snapshot();
       const { paraId: parentParaId } = this.ensureCommentParaId(op.parentCommentId);
       const author = op.author?.trim() || this.defaultAuthor;
       const { commentId: replyId } = this.appendWordComment(cleanText, author, parentParaId);
 
-      const docBefore = this.getDocument();
-      const parentComment = docBefore.comments.find((c) => c.id === op.parentCommentId);
-      if (parentComment?.targetParagraphId) {
-        const target = resolveTargetElement(parentComment.targetParagraphId, this.getCurrentXml);
-        const anchored = patchAttachCommentToParagraph(target.xml, target.element, replyId);
-        this.xmlOverrides.set(target.partPath, anchored.xml);
-      }
+      const target = resolveTargetElement(parentComment.targetParagraphId, this.getCurrentXml);
+      const anchored = patchAttachCommentToParagraph(target.xml, target.element, replyId);
+      this.xmlOverrides.set(target.partPath, anchored.xml);
 
       this.pushUndoSnapshot(previous);
       const record: ChangeRecord = {
@@ -1386,7 +1379,7 @@ export class IntactDocxSession {
 
     if (op.type === 'acceptAllTrackChanges' || op.type === 'rejectAllTrackChanges') {
       const mode = op.type === 'acceptAllTrackChanges' ? 'accept' : 'reject';
-      const candidateParts = this.archive.originalOrder.filter(
+      const candidateParts = [...new Set([...this.archive.originalOrder, ...this.xmlOverrides.keys()])].filter(
         (p) => p === 'word/document.xml' || /^word\/(?:header|footer)\d*\.xml$/i.test(p),
       );
       let totalResolved = 0;
@@ -1438,7 +1431,7 @@ export class IntactDocxSession {
 
     if (op.type === 'splitParagraph') {
       const target = resolveTargetElement(op.targetId, this.getCurrentXml);
-      const res = patchSplitParagraph(target.xml, target.element, op.offset);
+      const res = patchSplitParagraph(target.xml, target.element, op.offset, this.styleIds);
       this.pushUndoSnapshot();
       this.xmlOverrides.set(target.partPath, res.xml);
 
@@ -1556,7 +1549,7 @@ export class IntactDocxSession {
         colCount = Math.max(colCount, r.cells.reduce((s, c) => s + Math.max(1, c.colSpan), 0));
       }
       if (colCount === 0) return { changed: false };
-      const bodyPt = Math.max(144, doc.pageSetup.widthPt - doc.pageSetup.marginLeftPt - doc.pageSetup.marginRightPt);
+      const bodyPt = textWidthPt(doc, op.tableId);
       const base =
         tbl.colWidthsPt && tbl.colWidthsPt.length === colCount
           ? tbl.colWidthsPt
@@ -1714,6 +1707,8 @@ export class IntactDocxSession {
         'square-left': '左浮文字环绕',
         'square-right': '右浮文字环绕',
         'top-bottom': '上下型居中',
+        'behind-text': '衬于文字下方',
+        'in-front': '浮于文字上方',
       };
       const record: ChangeRecord = {
         id: `chg-${this.changeSeq++}`,
@@ -1754,10 +1749,11 @@ export class IntactDocxSession {
       if (!cleanUrl) return { changed: false };
       const target = resolveTargetElement(op.targetId, this.getCurrentXml);
       this.pushUndoSnapshot();
-      const relId = this.ensureDocumentRelationship(
+      const relId = this.ensureRelationship(
         'http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink',
         cleanUrl,
         'External',
+        target.partPath,
       );
       const res = patchInsertHyperlinkInParagraph(
         target.xml,
@@ -1784,6 +1780,11 @@ export class IntactDocxSession {
       const commentText = op.text.trim();
       if (!commentText) return { changed: false };
       const target = resolveTargetElement(op.targetId, this.getCurrentXml);
+      // WordprocessingCommentsPart belongs to the main document. Header and
+      // footer parts cannot own that relationship, even if the ID exists.
+      if (target.partPath !== 'word/document.xml' || target.element.name !== 'w:p') {
+        throw new Error('请在正文或表格段落中添加 Word 批注。');
+      }
       this.pushUndoSnapshot();
       const author = op.author?.trim() || this.defaultAuthor;
       const { commentId } = this.appendWordComment(commentText, author);
@@ -1815,15 +1816,47 @@ export class IntactDocxSession {
       if (!cNode) return { changed: false };
 
       this.pushUndoSnapshot();
-      const nextCommentsXml = applyXmlPatches(commentsXml, [
-        { start: cNode.start, end: cNode.end, replacement: '' },
-      ]);
-      this.xmlOverrides.set(commentsPath, nextCommentsXml);
-
-      const docXml = this.getCurrentXml('word/document.xml');
-      if (docXml) {
-        const cleaned = patchRemoveCommentAnchors(docXml, op.commentId);
-        this.xmlOverrides.set('word/document.xml', cleaned.xml);
+      // Replies are linked by the last paragraph's ID, not the comment ID.
+      const comments = this.getDocument().comments;
+      const ids = new Set([op.commentId]);
+      for (let prev = 0; prev < ids.size;) {
+        prev = ids.size;
+        for (const c of comments) if (c.parentId && ids.has(c.parentId)) ids.add(c.id);
+      }
+      const paraIds = new Set<string>();
+      const removed = findChildren(parsed.root, 'w:comment').filter(c => ids.has(getAttr(c, 'id') ?? ''));
+      for (const c of removed) {
+        for (const p of collectDescendants(c, n => n.name === 'w:p')) {
+          const pid = getAttr(p, 'paraId');
+          if (pid) paraIds.add(pid);
+        }
+      }
+      this.xmlOverrides.set(commentsPath, applyXmlPatches(commentsXml,
+        removed.map(c => ({ start: c.start, end: c.end, replacement: '' }))));
+      const durableIds = new Set<string>();
+      for (const file of ['commentsExtended', 'commentsIds', 'commentsExtensible']) {
+        const path = 'word/' + file + '.xml';
+        const xml = this.getCurrentXml(path);
+        if (!xml) continue;
+        const root = parseXml(xml).root;
+        if (!root) throw new Error('无法读取批注扩展信息 ' + path);
+        const patches: XmlPatch[] = [];
+        for (const el of root.children) {
+          const durableId = getAttr(el, 'durableId');
+          if (!paraIds.has(getAttr(el, 'paraId') ?? '') &&
+              !(file === 'commentsExtensible' && durableId && durableIds.has(durableId))) continue;
+          if (durableId) durableIds.add(durableId);
+          patches.push({ start: el.start, end: el.end, replacement: '' });
+        }
+        if (patches.length) this.xmlOverrides.set(path, applyXmlPatches(xml, patches));
+      }
+      for (const path of new Set([...this.archive.originalOrder, ...this.xmlOverrides.keys()])) {
+        if (!/^word\/(document|header\d*|footer\d*|footnotes|endnotes)\.xml$/i.test(path)) continue;
+        const original = this.getCurrentXml(path);
+        if (!original || !original.includes('w:comment')) continue;
+        let xml = original;
+        for (const id of ids) xml = patchRemoveCommentAnchors(xml, id).xml;
+        if (xml !== original) this.xmlOverrides.set(path, xml);
       }
 
       const record: ChangeRecord = {
@@ -1919,32 +1952,42 @@ export class IntactDocxSession {
       const escapedFind = op.find.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       const regex = new RegExp(escapedFind, op.caseSensitive ? 'g' : 'gi');
 
-      const matching = allParas.filter((p) => regex.test(p.plainText));
-      if (matching.length === 0) return { changed: false, count: 0 };
-
-      let totalReplacements = 0;
-
-      for (const p of matching) {
-        regex.lastIndex = 0;
-        const hits = p.plainText.match(regex)?.length ?? 0;
-        const nextText = p.plainText.replace(regex, op.replace);
-        const target = resolveTargetElement(p.id, this.getCurrentXml);
-        const res = patchParagraphText(target.xml, target.element, nextText, {
-          trackChanges: op.trackChanges,
-          author: op.author ?? this.defaultAuthor,
-        });
-        if (res.changed) {
-          if (!totalReplacements) this.pushUndoSnapshot();
-          this.xmlOverrides.set(target.partPath, res.xml);
-          totalReplacements += hits;
-        }
+      const matches = new Map<string, { text: string; hits: RegExpExecArray[] }>();
+      for (const p of allParas) {
+        const hits = [...p.plainText.matchAll(regex)];
+        if (hits.length) matches.set(p.id, { text: p.plainText, hits });
       }
-
-      if (!totalReplacements) return { changed: false, count: 0 };
+      if (!matches.size) return { changed: false, count: 0 };
+      const previous = this.snapshot();
+      let totalReplacements = 0;
+      let matchingParagraphs = 0;
+      const changed = this.transformParagraphs([...matches.keys()], (id, original, firstRevisionId) => {
+        const { text, hits } = matches.get(id)!;
+        let fragment = original;
+        let current = text;
+        // Editing right to left keeps every earlier match in source coordinates.
+        for (const hit of hits.reverse()) {
+          const start = hit.index;
+          const end = start + hit[0].length;
+          const newText = current.slice(0, start) + op.replace + current.slice(end);
+          const res = patchParagraphText(fragment, parseXml(fragment).root!, newText, {
+            trackChanges: op.trackChanges, author: op.author ?? this.defaultAuthor,
+            firstRevisionId, match: { start, end, text: op.replace },
+          });
+          if (!res.changed) continue;
+          totalReplacements++;
+          current = res.after;
+          fragment = res.xml;
+        }
+        if (fragment !== original) matchingParagraphs++;
+        return fragment;
+      }, op.trackChanges);
+      if (!changed) return { changed: false, count: 0 };
+      this.pushUndoSnapshot(previous);
       const record: ChangeRecord = {
         id: `chg-${this.changeSeq++}`,
         targetId: 'document:all',
-        targetLabel: `全文替换 (${matching.length} 处段落)`,
+        targetLabel: `全文替换 (${matchingParagraphs} 处段落)`,
         kind: op.type,
         before: op.find,
         after: `${op.replace}（共 ${totalReplacements} 处）`,
@@ -2041,7 +2084,7 @@ export class IntactDocxSession {
         }
         if (!modified.has(path)) untouchedEntries++;
         // Verify newly saved parts too, even when they're absent from the original ZIP.
-        const data = xml === undefined ? this.binaryAdditions.get(path) : encodeUtf8(xml);
+        const data = xml === undefined ? this.binaryAdditions.get(path) : encodeXmlPart(xml, this.archive.entries.get(path));
         const expected = data ? sha256Hex(data) : this.archive.originalHashes.get(path);
         if (expected !== outHash) {
           untouchedSha256Verified = false;

@@ -44,12 +44,12 @@ export function openSnapshot(snapshot: Snapshot, options: SessionOptions = {}) {
   });
 }
 
-function writeAtomic(file: string, bytes: Uint8Array) {
+export function writeAtomic(file: string, bytes: Uint8Array, recovery = false) {
   const dir = path.dirname(file);
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (recovery) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const tmp = path.join(dir, `.${randomUUID()}.tmp`);
   try {
-    fs.writeFileSync(tmp, bytes, { flag: 'wx', mode: 0o600, flush: true });
+    fs.writeFileSync(tmp, bytes, { flag: 'wx', mode: recovery ? 0o600 : fs.statSync(file, { throwIfNoEntry: false })?.mode ?? 0o666, flush: true });
     fs.renameSync(tmp, file);
   } finally {
     fs.rmSync(tmp, { force: true });
@@ -114,7 +114,7 @@ export class TabRecovery {
       if (!report.validZip || !report.untouchedSha256Verified || report.xmlErrors.length) {
         throw new Error('恢复副本校验未通过');
       }
-      writeAtomic(this.path, bytes);
+      writeAtomic(this.path, bytes, true);
       this.warned = false;
     } catch (error) {
       // Leave the previous good snapshot intact and retry independently of other tabs.

@@ -11,7 +11,11 @@ import type { WorkspaceStatePayload } from '../electron/main.js';
 let root: string;
 let directory: string;
 let saved: string;
-const contents = Object.assign(new EventEmitter(), { send: vi.fn() });
+const contents = Object.assign(new EventEmitter(), {
+  send: vi.fn(), mainFrame: {}, paste: vi.fn(), selectAll: vi.fn(), undo: vi.fn(), redo: vi.fn(),
+});
+const quit = vi.fn();
+const close = vi.fn();
 const appEvents = new EventEmitter();
 let createdWindows: Array<EventEmitter & { show: ReturnType<typeof vi.fn>; focus: ReturnType<typeof vi.fn> }> = [];
 const handlers = new Map<string, (...args: unknown[]) => unknown>();
@@ -39,7 +43,7 @@ beforeEach(async () => {
   saved = path.join(root, 'saved.docx');
   showMessageBox.mockReset();
   showSaveDialog.mockReset();
-  contents.send.mockReset();
+  vi.clearAllMocks();
   appEvents.removeAllListeners();
   createdWindows = [];
   handlers.clear();
@@ -47,12 +51,14 @@ beforeEach(async () => {
     app: {
       on: (evt: string, fn: (...args: unknown[]) => void) => appEvents.on(evt, fn),
       focus: vi.fn(),
+      quit,
       getPath: () => root,
       whenReady: async () => {},
       requestSingleInstanceLock: () => true,
     },
     BrowserWindow: class extends EventEmitter {
       webContents = contents;
+      close = close;
       show = vi.fn();
       focus = vi.fn();
       isMinimized() { return false; }
@@ -65,7 +71,7 @@ beforeEach(async () => {
         createdWindows.push(this);
       }
     },
-    ipcMain: { on: vi.fn(), handle: (key: string, fn: () => unknown) => handlers.set(key, fn) },
+    ipcMain: { on: (key: string, fn: () => void) => handlers.set(key, fn), handle: (key: string, fn: () => unknown) => handlers.set(key, fn) },
     dialog: { showMessageBox, showSaveDialog },
     Menu: {
       setApplicationMenu: vi.fn(),
@@ -336,4 +342,61 @@ it('opens .docx from macOS open-file even when renderer is loading or all window
     activeSession: expect.objectContaining({ filePath: saved }),
   }));
   expect(createdWindows.at(-1)!.show).toHaveBeenCalled();
+});
+
+it('scopes native editing to the main frame and known editing commands', () => {
+  const event = { sender: contents, senderFrame: contents.mainFrame };
+  const invokeNative = handlers.get('editor:native')!;
+  for (const key of ['paste','selectAll','undo','redo'] as const) {
+    invokeNative({ ...event, senderFrame: {} }, key);
+    invokeNative({ ...event, sender: {} }, key);
+    expect(contents[key]).not.toHaveBeenCalled();
+    invokeNative(event, key);
+    expect(contents[key]).toHaveBeenCalledOnce();
+  }
+  invokeNative(event, 'send');
+  expect(contents.send).not.toHaveBeenCalled();
+});
+
+it('cancels quitting without losing the draft, then resumes only after discarding', async () => {
+  fs.writeFileSync(saved, createSampleDocx());
+  invoke('open-path', saved);
+  handlers.get('doc:recovery-draft')!({sender:contents},workspace().activeTabId,
+    {type:'editParagraphText', targetId:'body:p:1',newText:'unsaved'});
+  const preventDefault = vi.fn();
+  const attempt = () => createdWindows[0].emit('close', {preventDefault});
+  showMessageBox.mockResolvedValueOnce({ response:0 }).mockResolvedValueOnce({ response:0 }).mockResolvedValueOnce({ response:1 });
+  appEvents.emit('before-quit');
+  attempt();
+  await new Promise(resolve => setImmediate(resolve));
+  expect(quit).not.toHaveBeenCalled();
+  expect(showMessageBox.mock.calls[0][1].buttons[1]).toContain('退出');
+  attempt();
+  await new Promise(resolve => setImmediate(resolve));
+  expect(showMessageBox.mock.calls[1][1].buttons[1]).toContain('关闭窗口');
+  appEvents.emit('before-quit');
+  attempt();
+  await new Promise(resolve => setImmediate(resolve));
+  expect(preventDefault).toHaveBeenCalledTimes(3);
+  expect(close).not.toHaveBeenCalled();
+  expect(quit).toHaveBeenCalledOnce();
+});
+
+it('clears pending drafts on reset and removes temp files after a failed rename', async () => {
+  const { writeAtomic } = await import('../electron/recovery.js');
+  fs.writeFileSync(saved, createSampleDocx());
+  invoke('open-path', saved);
+  const original = workspace().activeSession!.document.blocks[1];
+  handlers.get('doc:recovery-draft')!({sender:contents},workspace().activeTabId,
+    {type:'editParagraphText',targetId:'body:p:1',newText:'unsaved'});
+  invoke('reset-all');
+  invoke('undo');
+  expect(workspace().activeSession?.document.blocks[1]).toEqual(original);
+  expect(workspace().activeSession?.canRedo).toBe(false);
+  const rename = vi.spyOn(fs,'renameSync').mockImplementationOnce(() => { throw new Error('rename failed'); });
+  const before = fs.readFileSync(saved);
+  expect(() => writeAtomic(saved,Buffer.from('test'))).toThrow('rename failed');
+  expect(fs.readdirSync(root).filter(f => f.endsWith('.tmp'))).toEqual([]);
+  expect(fs.readFileSync(saved)).toEqual(before);
+  rename.mockRestore();
 });

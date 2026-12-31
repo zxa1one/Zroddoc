@@ -325,7 +325,7 @@
 
 /* Only color editor chrome. The document, print layout and exported files use their own formatting. */
 @media screen {
-  .app-shell :is(.toolbar,.tab-strip,.format-bar,.sidebar-left,.inspector-tabs,.status-bar,.sidebar-right) {
+  .app-shell :is(.toolbar,.tab-strip,.format-bar,.sidebar-left,.inspector-tabs,.status-bar,.sidebar-right,.find-bar,.save-dialog-card,.page-ruler-shell) {
     --text-primary: var(--ink); --text-secondary: color-mix(in srgb,var(--ink) 82%,var(--surface));
     --text-muted: var(--sub); --accent: var(--tone); --accent-soft: var(--soft); --border-subtle: var(--line);
     --border-strong: var(--line); --bg-hover: var(--soft); --bg-active: var(--soft);
@@ -333,6 +333,23 @@
   }
   .app-shell :is(.tab-strip,.stats-footer,.ribbon-tabs) { background: var(--soft); }
   .app-shell :is(.toolbar,.format-bar,.status-bar) { background: var(--panel); }
+  .app-shell[data-dark=true] :is(.find-bar,.save-dialog-card,.page-ruler-shell) { color-scheme: dark; }
+  .app-shell :is(.find-input,.save-text-input,.save-ext-badge,.save-browse-btn,.save-quick-chip,.save-dialog-footer) {
+    color: var(--ink); background: var(--panel); border-color: var(--line);
+  }
+  .app-shell :is(.find-input,.save-text-input,.font-search-input)::placeholder { color: var(--sub); }
+  .app-shell :is(.find-input,.save-text-input):focus { border-color: var(--tone); }
+  .app-shell :is(.find-bar .small-btn.active,.save-quick-chip.active,.save-quick-chip:hover) {
+    color: var(--tone); background: var(--soft); border-color: var(--tone);
+  }
+  .app-shell[data-dark=true] .save-preview-box { background: #48c77415; color: #94edab; }
+  .app-shell[data-dark=true] .save-dialog-error { background: #ee55551a; color: #ffa5a5; }
+  .app-shell .ruler-body-band { background: var(--panel); }
+  .app-shell .ruler-margin-band { background: var(--line); border-color: var(--line); }
+  .app-shell .ruler-label { color: var(--ink); }
+  .app-shell .ruler-label.margin { color: var(--sub); }
+  .app-shell .ruler-tick { background: var(--sub); }
+  .app-shell .ruler-tick.quarter { background: color-mix(in srgb,var(--sub) 44%,transparent); }
   .app-shell .toolbar { box-shadow: inset 0 2px var(--tone); }
   .app-shell .canvas-viewport:not(.read-only-mode) { background: color-mix(in srgb,var(--surface) 94%,#383940); }
   .app-shell :is(.doc-tab.active,.doc-tab:hover,.tab-new-btn,.ribbon-tab.active,.sidebar-mini-btn,.fmt-select,.fmt-font-trigger,.card,.inspector-tabs,.small-btn,.font-actions button,.track-toggle:not(.on)) {

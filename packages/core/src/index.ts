@@ -1,3 +1,4 @@
+export { sectionForTarget, textWidthPt, pageStoryPath } from './docx/sections.js';
 export * from './types.js';
 export { IntactDocxSession, type SessionOptions } from './docx/session.js';
 export { createSampleDocx } from './docx/sample.js';

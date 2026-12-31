@@ -46,16 +46,12 @@ export const FindReplaceBar: React.FC<FindReplaceBarProps> = ({
             if (e.key === 'Escape') onClose();
           }}
         />
-        <span style={{ fontSize: 11.5, color: '#6b7280', minWidth: 46, textAlign: 'center' }}>
+        <span style={{ fontSize: 11.5, color: 'var(--text-muted)', minWidth: 46, textAlign: 'center' }}>
           {query ? `${matchCount} 处` : ''}
         </span>
         <button
           className={`small-btn ${caseSensitive ? 'active' : ''}`}
-          style={
-            caseSensitive
-              ? { background: '#eff6ff', borderColor: '#2563eb', color: '#2563eb' }
-              : undefined
-          }
+          aria-pressed={caseSensitive}
           onClick={onToggleCaseSensitive}
           title="区分大小写"
         >
@@ -73,6 +69,7 @@ export const FindReplaceBar: React.FC<FindReplaceBarProps> = ({
           value={replaceText}
           onChange={(e) => onReplaceTextChange(e.target.value)}
           onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing) return;
             if (e.key === 'Enter' && query) onReplaceAll();
             if (e.key === 'Escape') onClose();
           }}

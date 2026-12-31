@@ -66,9 +66,10 @@ describe('page setup, flow breaks, and table grid parsing', () => {
     );
     const [p0, p1, p2] = session.getDocument().blocks as ParagraphBlock[];
     expect(p0.hasSectionBreak).toBe(true);
-    expect(p0.sectionBreakNextPage).toBe(true);
+    // w:type describes the start of the following section, not the end of this one.
+    expect(p0.sectionBreakNextPage).toBeUndefined();
     expect(p1.hasSectionBreak).toBe(true);
-    expect(p1.sectionBreakNextPage).toBeUndefined();
+    expect(p1.sectionBreakNextPage).toBe(true);
     expect(p2.hasSectionBreak).toBe(false);
   });
 

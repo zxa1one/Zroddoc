@@ -43,8 +43,9 @@ describe('horizontal ruler math and clamping', () => {
     const bodyWidthPt = a4.widthPt - a4.marginLeftPt - a4.marginRightPt;
     expect(bodyWidthPt - 100 - maxIndent).toBeGreaterThanOrEqual(36);
 
-    // First-line indent stays non-negative and within body bounds
-    expect(clampRulerDragPt('first-line', -15, a4, { indentLeftPt: 20 })).toBe(0);
+    // Hanging indents may extend back to the margin, but no further.
+    expect(clampRulerDragPt('first-line', -15, a4, { indentLeftPt: 20 })).toBe(-15);
+    expect(clampRulerDragPt('first-line', -40, a4, { indentLeftPt: 20 })).toBe(-20);
     const maxFirst = clampRulerDragPt('first-line', 500, a4, { indentLeftPt: 40, indentRightPt: 40 });
     expect(bodyWidthPt - 40 - 40 - maxFirst).toBeGreaterThanOrEqual(36);
   });

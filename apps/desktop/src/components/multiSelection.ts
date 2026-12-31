@@ -1,4 +1,5 @@
-import type { DocBlock, ParagraphBlock } from '@intact-office/core';
+import { getFormatAtSelection } from './richText';
+import type { DocBlock, ParagraphBlock, RunFormat } from '@intact-office/core';
 
 export interface MultiParagraphSelection {
   anchorId: string;
@@ -22,6 +23,8 @@ export interface ResolvedMultiSelection {
   endOffset: number;
   paragraphs: SelectedParagraphSlice[];
   targetIds: string[];
+  ranges: Record<string, { start: number; end: number }>;
+  format: RunFormat;
   plainText: string;
   html: string;
 }
@@ -65,7 +68,7 @@ function sliceParagraphHtml(p: ParagraphBlock, start: number, end: number): stri
     }
   }
   const tag =
-    p.outlineLevel && p.outlineLevel >= 1 && p.outlineLevel <= 4 ? `h${p.outlineLevel}` : 'p';
+    p.outlineLevel !== undefined && p.outlineLevel >= 0 && p.outlineLevel < 6 ? `h${p.outlineLevel + 1}` : 'p';
   const alignStyle = p.align ? ` style="text-align:${p.align}"` : '';
   return `<${tag}${alignStyle}>${inner}</${tag}>`;
 }
@@ -105,6 +108,13 @@ export function resolveOrderedMultiSelection(
     });
   }
 
+  const formats = slices.filter(sl => sl.endOffset > sl.startOffset)
+    .map(sl => getFormatAtSelection(sl.paragraph, { start: sl.startOffset, end: sl.endOffset }));
+  const format: RunFormat = { ...formats[0] };
+  for (const key of ['bold','italic','underline','strike','superscript','subscript'] as const) {
+    format[key] = formats.length > 0 && formats.every(f => f[key]);
+  }
+
   const plainText = slices
     .map((sl) => sl.paragraph.plainText.slice(sl.startOffset, sl.endOffset))
     .join('\n');
@@ -117,6 +127,8 @@ export function resolveOrderedMultiSelection(
     endOffset: slices[slices.length - 1].endOffset,
     paragraphs: slices,
     targetIds: slices.map((sl) => sl.id),
+    ranges: Object.fromEntries(slices.map(s => [s.id, { start: s.startOffset, end: s.endOffset }])),
+    format,
     plainText,
     html,
   };

@@ -108,14 +108,15 @@ describe('surgical page setup and right-indent patching', () => {
     expect(p1.indentFirstLinePt).toBeCloseTo(24, 1);
     expect(p1.indentRightPt).toBeCloseTo(36, 1);
 
-    // Clear right indent back to 0 removes w:right cleanly
+    // An explicit zero overrides any nonzero inherited right indent.
     session.applyEdit({
       type: 'formatParagraphLayout',
       targetId: 'body:p:1',
       layout: { indentRightPt: 0 },
     });
     const p1Cleared = session.getDocument().blocks[1] as ParagraphBlock;
-    expect(p1Cleared.indentRightPt).toBeUndefined();
+    expect(p1Cleared.indentRightPt).toBe(0);
+    expect(getDocXml(session)).toContain('w:right="0"');
     expect(p1Cleared.indentLeftPt).toBeCloseTo(28.3, 1);
   });
 });

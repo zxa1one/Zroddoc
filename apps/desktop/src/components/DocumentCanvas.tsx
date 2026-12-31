@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { CopyPlus, Lock, MessageSquare, Trash2 } from 'lucide-react';
 import {
   formatPageNumberValue,
+  pageStoryPath,
+  sectionForTarget,
   type DocxDocumentModel,
   type EditOperation,
   type PageSetup,
@@ -20,7 +22,8 @@ import {
   measureSectionPages,
   pageGeometry,
   resolveTableColumnWidths,
-  rowGroups,
+  printPageRules,
+  tableGroups,
   sectionFlows,
   type Fragment,
   type MeasuredPage,
@@ -35,6 +38,7 @@ import {
   insertPlainTextAtSelection,
   insertTabAtSelection,
   isCaretOnBoundaryLine,
+  layoutTabs,
   paragraphStyleToCss,
   renderRichParagraphInto,
   runFormatToCss,
@@ -42,6 +46,22 @@ import {
   stepOverAdjacentProtected,
 } from './richText';
 import type { ActiveSelectionContext } from './FormatBar';
+
+function offsetAtPoint(wrap: HTMLElement, x: number, y: number, fallback = 0) {
+  const node = wrap.querySelector<HTMLElement>('.doc-paragraph');
+  const range = node?.ownerDocument.caretRangeFromPoint(x, y);
+  if (!node || !range || !node.contains(range.startContainer)) return fallback;
+  range.setStart(node, 0);
+  const prefix = range.cloneContents();
+  prefix.querySelectorAll(
+    '.list-marker, .empty-placeholder, del, .protected-chip, .omml-locked-box, .footnote-ref-chip, .doc-image-box, ' +
+    '.page-break-line, .section-break-line, .live-page-field, [data-rich-noneditable="true"]',
+  ).forEach(el => el.remove());
+  prefix.querySelectorAll('br').forEach(br => br.replaceWith('\n'));
+  prefix.querySelectorAll('[data-rich-break="tab"]').forEach(tab => tab.replaceWith('\t'));
+  const base = node.isContentEditable ? 0 : Number(wrap.dataset.fragStart) || 0;
+  return base + (prefix.textContent ?? '').replaceAll('\u2003\u2003', '\t').length;
+}
 
 interface DocumentCanvasProps {
   document: DocxDocumentModel;
@@ -187,6 +207,23 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
   onEdit,
 }) => {
   const editorRef = useRef<HTMLParagraphElement>(null);
+  const viewRef = useRef<HTMLParagraphElement>(null);
+  React.useLayoutEffect(() => {
+    const el = isEditing ? editorRef.current : viewRef.current;
+    if (!el || !p.tabStops?.length) return;
+    const update = () => layoutTabs(el, p.tabStops);
+    update();
+    let width = el.clientWidth;
+    const resize = new ResizeObserver(() => {
+      if (el.clientWidth !== width) { width = el.clientWidth; update(); }
+    });
+    resize.observe(el);
+    el.ownerDocument.fonts.addEventListener('loadingdone', update);
+    return () => {
+      resize.disconnect();
+      el.ownerDocument.fonts.removeEventListener('loadingdone', update);
+    };
+  }, [p, isEditing, showFormattingMarks]);
   const draftRef = useRef(p.plainText);
   const lastCommittedRef = useRef(p.plainText);
   const isComposingRef = useRef(false);
@@ -249,17 +286,15 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
           ? { start: entryOffset, end: entryOffset }
           : liveSel ?? savedSelectionRef.current ?? { start: p.plainText.length, end: p.plainText.length };
 
-    expectedProtectedCountRef.current = renderRichParagraphInto(el, p, media);
+    expectedProtectedCountRef.current = renderRichParagraphInto(el, p, media, livePageNumber, liveTotalPages);
     draftRef.current = p.plainText;
     lastCommittedRef.current = p.plainText;
 
     const activeEl = document.activeElement as HTMLElement | null;
-    const focusInFormatBarInput = Boolean(
-      activeEl?.closest('[data-format-bar="true"]') &&
-        (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA'),
-    );
+    const focusInForm = activeEl?.matches('input, textarea, select') && !activeEl.hasAttribute('data-multi-input');
+    if (focusInForm && !entering && pendingOff === null) return;
 
-    if ((entering || hadFocus || !focusInFormatBarInput) && document.activeElement !== el) {
+    if ((entering || hadFocus || !focusInForm) && document.activeElement !== el) {
       el.focus({ preventScroll: entryOffset !== undefined });
     }
 
@@ -279,7 +314,7 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
       scrollCaretIntoView(el, range);
     }
     if (pendingOff !== null) onConsumePendingCursorRef.current();
-  }, [isEditing, p, media, historyVersion, scrollCaretIntoView]);
+  }, [isEditing, p, media, livePageNumber, liveTotalPages, historyVersion, scrollCaretIntoView]);
 
   // Apply a pending cursor jump even if the target paragraph was already editing.
   React.useLayoutEffect(() => {
@@ -341,6 +376,7 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
     const el = editorRef.current;
     if (!el) return;
     ensureTrailingSentinel(el);
+    layoutTabs(el, p.tabStops);
     const newText = extractPlainText(el);
     draftRef.current = newText;
     onRecoveryDraft(
@@ -361,7 +397,7 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
     if (currentProtected < expectedProtectedCountRef.current) {
       void commitTextOnly();
     }
-  }, [author, commitTextOnly, onRecoveryDraft, onSelectionRangeChange, p.id, p.plainText, trackChanges]);
+  }, [author, commitTextOnly, onRecoveryDraft, onSelectionRangeChange, p.id, p.plainText, p.tabStops, trackChanges]);
 
   const commitAndExit = async () => {
     await commitTextOnly();
@@ -380,6 +416,7 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
     curW: number;
     curH: number;
     scale: number;
+    limit: number;
   } | null>(null);
   const imgDragRef = useRef<typeof imgDrag>(null);
 
@@ -429,6 +466,7 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
           startH: baseH,
           curW: baseW,
           curH: baseH,
+          limit: imgEl?.closest('.doc-paragraph')?.clientWidth || baseW,
           scale,
         };
         imgDragRef.current = next;
@@ -444,10 +482,10 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
       const dy = (e.clientY - cur.startClientY) / cur.scale;
       const signX = cur.corner === 'nw' || cur.corner === 'sw' ? -1 : 1;
       const signY = cur.corner === 'nw' || cur.corner === 'ne' ? -1 : 1;
-      const nextW = Math.max(40, Math.min(640, Math.round(cur.startW + signX * dx)));
+      const nextW = Math.max(40, Math.min(cur.limit, Math.round(cur.startW + signX * dx)));
       const nextH =
         e.shiftKey && cur.corner !== 'e'
-          ? Math.max(24, Math.min(800, Math.round(cur.startH + signY * dy)))
+          ? Math.max(24, Math.round(cur.startH + signY * dy))
           : Math.max(16, Math.round(nextW * (cur.startH / Math.max(1, cur.startW))));
       if (nextW !== cur.curW || nextH !== cur.curH) {
         const next = { ...cur, curW: nextW, curH: nextH };
@@ -494,8 +532,8 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
           alt={seg.alt ?? 'Embedded image'}
           className="doc-inline-image"
           style={{
-            width: `${Math.min(curW, 640)}px`,
-            height: activeDrag || seg.heightPx ? `${Math.min(curH, 800)}px` : undefined,
+            width: `${curW}px`,
+            aspectRatio: activeDrag || seg.heightPx ? `${curW} / ${curH}` : undefined,
           }}
         />
         {activeDrag && (
@@ -530,6 +568,8 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
                   ['square-left', '左环绕'],
                   ['square-right', '右环绕'],
                   ['top-bottom', '上下居中'],
+                  ['behind-text', '衬于文字下方'],
+                  ['in-front', '浮于文字上方'],
                 ] as const
               ).map(([mode, label]) => (
                 <button
@@ -586,7 +626,7 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
     <div
       id={omitId ? undefined : `block-${p.id}`}
       data-para-id={!inTableCell && !isHeaderFooter && !omitId ? p.id : undefined}
-      data-frag-start={!inTableCell && !isHeaderFooter && !omitId ? fragmentStart : undefined}
+      data-frag-start={!inTableCell && !isHeaderFooter ? fragmentStart : undefined}
       className={`doc-paragraph-wrap ${isEditing ? 'editing' : ''} ${isHighlighted ? 'highlighted' : ''} ${hasComment ? 'has-comment' : ''} ${hasMultiSel ? 'multi-selected' : ''}`}
       style={
         !inTableCell && !isHeaderFooter && (p.keepNext || p.keepLines)
@@ -600,6 +640,11 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
         if (!onContextMenuOpen) return;
         e.preventDefault();
         e.stopPropagation();
+        if (!isEditing && !hasMultiSel) {
+          const ctx = { paragraph: p, inTableCell, isHeaderFooter, tableId, rowIndex, colIndex, canDeleteRow };
+          clickedLocalOffsetRef.current = offsetAtPoint(e.currentTarget, e.clientX, e.clientY, p.plainText.length);
+          onActivate(ctx, e);
+        }
         onContextMenuOpen(
           {
             paragraph: p,
@@ -628,21 +673,7 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
           return;
         }
         if (!isEditing) {
-          const node = e.currentTarget.querySelector('.doc-paragraph');
-          const range = node?.ownerDocument.caretRangeFromPoint(e.clientX, e.clientY);
-          if (node && range && node.contains(range.startContainer)) {
-            range.setStart(node, 0);
-            const prefix = range.cloneContents();
-            prefix
-              .querySelectorAll(
-                '.list-marker, .empty-placeholder, del, .protected-chip, .omml-locked-box, .footnote-ref-chip, .doc-image-box, .page-break-line',
-              )
-              .forEach((el) => el.remove());
-            prefix.querySelectorAll('br').forEach((br) => br.replaceWith('\n'));
-            clickedLocalOffsetRef.current = (prefix.textContent ?? '').replaceAll('\u2003\u2003', '\t').length;
-          } else {
-            clickedLocalOffsetRef.current = undefined;
-          }
+          clickedLocalOffsetRef.current = offsetAtPoint(e.currentTarget, e.clientX, e.clientY, p.plainText.length);
           onActivate({
             paragraph: p,
             inTableCell,
@@ -752,7 +783,7 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
             }}
             onBlur={(e) => {
               const nextEl = e.relatedTarget as HTMLElement | null;
-              if (nextEl?.closest('[data-format-bar="true"], [data-context-menu="true"]')) {
+              if (nextEl?.closest('[data-format-bar="true"], [data-context-menu="true"], .sidebar-right')) {
                 void commitTextOnly();
                 return;
               }
@@ -897,7 +928,7 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
           )}
         </>
       ) : (
-        <p className="doc-paragraph" style={pStyle}>
+        <p ref={viewRef} className="doc-paragraph" style={pStyle}>
           {p.listMarker && <span className="list-marker">{p.listMarker} </span>}
           {p.segments.length === 0 ? (
             p.hasSectionBreak && !omitId && showFormattingMarks ? (
@@ -1072,7 +1103,7 @@ const EditableParagraph: React.FC<EditableParagraphProps> = ({
                   }
                   editableCursor += 1;
                   if (seg.breakType === 'tab') {
-                    return <span key={idx}>&emsp;&emsp;</span>;
+                    return <span key={idx} data-rich-break="tab" className="rich-tab">{'\t'}</span>;
                   }
                   return <br key={idx} />;
                 }
@@ -1168,23 +1199,7 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
     return map;
   }, [document.blocks, multiSelection]);
 
-  const computeOffsetInWrap = useCallback((wrapEl: HTMLElement, clientX: number, clientY: number): number => {
-    const base = Number(wrapEl.getAttribute('data-frag-start') ?? '0') || 0;
-    const node = wrapEl.querySelector('.doc-paragraph');
-    const range = node?.ownerDocument.caretRangeFromPoint(clientX, clientY);
-    if (node && range && node.contains(range.startContainer)) {
-      range.setStart(node, 0);
-      const prefix = range.cloneContents();
-      prefix
-        .querySelectorAll(
-          '.list-marker, .empty-placeholder, del, .protected-chip, .omml-locked-box, .footnote-ref-chip, .doc-image-box, .page-break-line, .section-break-line',
-        )
-        .forEach((el) => el.remove());
-      prefix.querySelectorAll('br').forEach((br) => br.replaceWith('\n'));
-      return base + (prefix.textContent ?? '').replaceAll('\u2003\u2003', '\t').length;
-    }
-    return base;
-  }, []);
+  const computeOffsetInWrap = offsetAtPoint;
 
   const registerCommitDraft = useCallback(
     (fn: (() => Promise<void>) | null) => {
@@ -1412,23 +1427,13 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
     [onSelectionChange],
   );
 
-  const visibleHeaders = expandHeaders ? document.headers : document.headers.slice(0, 1);
-  const visibleFooters = expandFooters ? document.footers : document.footers.slice(0, 1);
-
   const sections = document.sections;
-  const activeSecIndex = useMemo(() => {
-    if (!activeTargetId || sections.length <= 1) return Math.max(0, sections.length - 1);
-    const idx = document.blocks.findIndex((b) =>
-      b.id === activeTargetId || (b.type === 'table' && activeTargetId.startsWith(`${b.id}:`)),
-    );
-    if (idx === -1) return Math.max(0, sections.length - 1);
-    const match = sections.find((s) => idx >= s.startBlockIndex && idx <= s.endBlockIndex);
-    return match ? match.sectionIndex : Math.max(0, sections.length - 1);
-  }, [activeTargetId, document.blocks, sections]);
+  const activeSecIndex = useMemo(() =>
+    sectionForTarget(document, activeTargetId)?.sectionIndex ?? 0, [activeTargetId, document]);
 
   const activeSectionSetup = sections[activeSecIndex]?.pageSetup ?? document.pageSetup;
   const geometry = pageGeometry(activeSectionSetup);
-  const { width, bodyHeight, columnWidth } = geometry;
+  const { width, bodyHeight } = geometry;
   const flows = useMemo(
     () => (pageView ? sectionFlows(document.blocks, sections) : []),
     [pageView, document.blocks, sections],
@@ -1515,7 +1520,7 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
 
   // Compute logical page numbers per sheet respecting section pageNumberStart & format
   const pageNumberMeta = useMemo(() => {
-    const out: Array<{ label: string; isFirstInSection: boolean; totalLabel: string }> = [];
+    const out: Array<{ number: number; label: string; isFirstInSection: boolean; totalLabel: string }> = [];
     let counter = 0;
     let prevSection = -1;
     const totalCount = Math.max(1, blockPages.length);
@@ -1530,6 +1535,7 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
       }
       prevSection = secIdx;
       out.push({
+        number: counter,
         label: formatPageNumberValue(counter, secSetup.pageNumberFormat),
         isFirstInSection,
         totalLabel: formatPageNumberValue(totalCount, secSetup.pageNumberFormat),
@@ -1541,16 +1547,13 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
   const handleContextMenuOpen = useCallback(
     (ctx: ActiveSelectionContext, e: React.MouseEvent<HTMLDivElement>) => {
       if (readOnly) return;
-      if (activeTargetIdRef.current !== ctx.paragraph.id) {
-        handleActivate(ctx);
-      }
       const menuW = 196;
       const menuH = ctx.inTableCell ? 330 : 210;
       const x = Math.min(e.clientX, Math.max(8, window.innerWidth - menuW - 12));
       const y = Math.min(e.clientY, Math.max(8, window.innerHeight - menuH - 12));
       setContextMenu({ x, y, ctx });
     },
-    [handleActivate, readOnly],
+    [readOnly],
   );
 
   const paragraph = (p: ParagraphBlock, measuring: boolean, props: Partial<EditableParagraphProps> = {}) => {
@@ -1596,7 +1599,9 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
     );
   };
 
-  const renderTable = (tbl: TableBlock, measuring: boolean, first: boolean) => {
+  type PageLabels = Pick<EditableParagraphProps, 'livePageNumber' | 'liveTotalPages'>;
+  const renderTable = (tbl: TableBlock, measuring: boolean, first: boolean, repeated = 0, labels?: PageLabels) => {
+    const { columnWidth } = pageGeometry(sectionForTarget(document, tbl.id)?.pageSetup ?? document.pageSetup);
     const source = originals.get(tbl.id) as TableBlock;
     const baseColumns = resolveTableColumnWidths(source);
     const activeResize = !measuring && colResize?.tableId === tbl.id ? colResize : null;
@@ -1717,8 +1722,12 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
             {columns.map((size, i) => <col key={i} style={{width: `${size * 100 / totalWidth}%`}} />)}
             <col style={{width: pageView ? 0 : 58}} />
           </colgroup>}
-          {rowGroups(tbl.rows).map(group => (
-          <tbody key={group[0].id} className={group.some(r => r.isHeader) ? 'table-header-group' : undefined}>
+          {tableGroups(tbl.rows).map(({ rows: group, header }) => {
+            const Group = header ? 'thead' : 'tbody';
+            const isReplica = header && repeated > 0;
+            return (
+          <Group key={group[0].id} className={header ? 'table-header-group' : undefined}
+            data-repeated-header={isReplica || undefined} inert={isReplica || undefined}>
             {group.map(row => {
               const canDeleteRow = source.rows.length > 1 && !row.hasVerticalMerge;
               const isFirstRow = row === source.rows[0];
@@ -1750,7 +1759,7 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
                     const borderLeft = cb?.left ?? (isFirstCol ? b?.left : b?.insideV) ?? fallbackBorder;
                     const borderRight = cb?.right ?? (isLastCol ? b?.right : b?.insideV) ?? fallbackBorder;
                     const boundaryIdx = cellGridEnd - 1;
-                    const canResizeRight = !readOnly && !measuring && boundaryIdx >= 0 && boundaryIdx < columns.length - 1;
+                    const canResizeRight = !isReplica && !readOnly && !measuring && boundaryIdx >= 0 && boundaryIdx < columns.length - 1;
 
                     return (
                       <td
@@ -1766,8 +1775,8 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
                           verticalAlign: cell.verticalAlign === 'center' ? 'middle' : cell.verticalAlign,
                         }}
                       >
-                        {cell.paragraphs.map(cp => paragraph(cp, measuring, {
-                          inTableCell: true, tableId: tbl.id, rowIndex: row.rowIndex,
+                        {cell.paragraphs.map(cp => paragraph(cp, measuring || isReplica, {
+                          ...labels, inTableCell: true, tableId: tbl.id, rowIndex: row.rowIndex,
                           colIndex: cIdx, canDeleteRow,
                         }))}
                         {canResizeRight && (
@@ -1821,20 +1830,22 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
                 </tr>
               );
             })}
-          </tbody>
-          ))}
+          </Group>
+            );
+          })}
         </table>
       </div>
     );
   };
 
-  const renderBlock = (part: Fragment, measuring = false) => {
+  const renderBlock = (part: Fragment, measuring = false, labels?: PageLabels) => {
     const block = part.block;
     if (!originals.has(block.id)) return null;
-    if (block.type === 'table') return renderTable(block, measuring, part.first);
+    if (block.type === 'table') return renderTable(block, measuring, part.first, part.repeatedHeaderCount, labels);
     const source = originals.get(block.id) as ParagraphBlock;
     const editing = !readOnly && !measuring && activePart === part;
     return paragraph(editing ? source : block, measuring, {
+      ...labels,
       omitId: measuring || !part.first,
       fragmentStart: part.start,
       multiSelRange: !measuring ? multiRangeByParaId.get(source.id) : undefined,
@@ -1927,6 +1938,7 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
         }
       }}
     >
+      <style>{printPageRules(sections, document.pageSetup)}</style>
       {showRuler && !readOnly && (
         <PageRuler
           pageSetup={activeSectionSetup}
@@ -1981,27 +1993,20 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
         {blockPages.map((pageObj, pageIdx) => {
           const pageBlocks = pageObj.fragments;
           const { setup: sheetSetup, geo: sheetGeo } = sheetGeos[pageIdx];
-          const pnMeta = pageNumberMeta[pageIdx] ?? { label: String(pageIdx + 1), isFirstInSection: pageIdx === 0, totalLabel: String(blockPages.length) };
-          const suppressHf = Boolean(sheetSetup.differentFirstPage && pnMeta.isFirstInSection);
+          const pnMeta = pageNumberMeta[pageIdx] ?? { number: pageIdx + 1, label: String(pageIdx + 1), isFirstInSection: pageIdx === 0, totalLabel: String(blockPages.length) };
+          const labels = { livePageNumber: pnMeta.label, liveTotalPages: pnMeta.totalLabel };
           const secInfo = sections[pageObj.sectionIndex];
-          const hasSectionHdrMeta = sections.some((s) => s.headerPartPath !== undefined);
-          const hasSectionFtrMeta = sections.some((s) => s.footerPartPath !== undefined);
-          const secHeader = secInfo?.headerPartPath
-            ? document.headers.find((h) => h.partPath === secInfo.headerPartPath)
-            : undefined;
-          const secFooter = secInfo?.footerPartPath
-            ? document.footers.find((f) => f.partPath === secInfo.footerPartPath)
-            : undefined;
-          const pageHeaders = suppressHf
-            ? []
-            : hasSectionHdrMeta
-              ? (expandHeaders && pageIdx === 0 ? document.headers : secHeader ? [secHeader] : [])
-              : (pageIdx === 0 ? visibleHeaders : document.headers.slice(0, 1));
-          const pageFooters = suppressHf
-            ? []
-            : hasSectionFtrMeta
-              ? (expandFooters && pageIdx === blockPages.length - 1 ? document.footers : secFooter ? [secFooter] : [])
-              : (pageIdx === blockPages.length - 1 ? visibleFooters : document.footers.slice(0, 1));
+          const story = (kind: 'header' | 'footer') => {
+            const items = kind === 'header' ? document.headers : document.footers;
+            const expand = kind === 'header' ? expandHeaders && pageIdx === 0
+              : expandFooters && pageIdx === blockPages.length - 1;
+            if (expand && showFormattingMarks) return items;
+            if (!secInfo) return items.slice(0, 1);
+            const path = pageStoryPath(secInfo, kind, pnMeta.isFirstInSection, pnMeta.number);
+            return items.filter(item => item.partPath === path);
+          };
+          const pageHeaders = story('header');
+          const pageFooters = story('footer');
           const editingHeaderOnPage =
             clampedHfPage === pageIdx &&
             pageHeaders.some((hf) => hf.paragraphs.some((p) => p.id === activeTargetId));
@@ -2050,16 +2055,7 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
                     isEditing: activeTargetId === p.id && clampedHfPage === pageIdx,
                     initialOffset: clicked?.id === p.id ? clicked.offset : undefined,
                     onActivate: (ctx, e) => {
-                      const node = e.currentTarget.querySelector('.doc-paragraph');
-                      const range = node?.ownerDocument.caretRangeFromPoint(e.clientX, e.clientY);
-                      let offset = p.plainText.length;
-                      if (node && range && node.contains(range.startContainer)) {
-                        range.setStart(node, 0);
-                        const prefix = range.cloneContents();
-                        prefix.querySelectorAll('.list-marker, .empty-placeholder, del, .protected-chip, .omml-locked-box, .footnote-ref-chip, .doc-image-box, .page-break-line').forEach(el => el.remove());
-                        prefix.querySelectorAll('br').forEach(br => br.replaceWith('\n'));
-                        offset = (prefix.textContent ?? '').replaceAll('\u2003\u2003', '\t').length;
-                      }
+                      const offset = offsetAtPoint(e.currentTarget, e.clientX, e.clientY, p.plainText.length);
                       setActiveHfPage(pageIdx);
                       handleActivate(ctx);
                       setClicked({ id: p.id, offset });
@@ -2097,7 +2093,7 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
                             className="page-fragment"
                             data-block={part.block.id}
                           >
-                            {renderBlock(part)}
+                            {renderBlock(part, false, labels)}
                           </div>
                         ))}
                     </div>
@@ -2105,10 +2101,10 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
                 : pageBlocks.map((part) =>
                     pageView ? (
                       <div key={part.block.id} className="page-fragment" data-block={part.block.id}>
-                        {renderBlock(part)}
+                        {renderBlock(part, false, labels)}
                       </div>
                     ) : (
-                      renderBlock(part)
+                      renderBlock(part, false, labels)
                     ),
                   )}
             </div>
@@ -2141,16 +2137,7 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
                     isEditing: activeTargetId === p.id && clampedHfPage === pageIdx,
                     initialOffset: clicked?.id === p.id ? clicked.offset : undefined,
                     onActivate: (ctx, e) => {
-                      const node = e.currentTarget.querySelector('.doc-paragraph');
-                      const range = node?.ownerDocument.caretRangeFromPoint(e.clientX, e.clientY);
-                      let offset = p.plainText.length;
-                      if (node && range && node.contains(range.startContainer)) {
-                        range.setStart(node, 0);
-                        const prefix = range.cloneContents();
-                        prefix.querySelectorAll('.list-marker, .empty-placeholder, del, .protected-chip, .omml-locked-box, .footnote-ref-chip, .doc-image-box, .page-break-line').forEach(el => el.remove());
-                        prefix.querySelectorAll('br').forEach(br => br.replaceWith('\n'));
-                        offset = (prefix.textContent ?? '').replaceAll('\u2003\u2003', '\t').length;
-                      }
+                      const offset = offsetAtPoint(e.currentTarget, e.clientX, e.clientY, p.plainText.length);
                       setActiveHfPage(pageIdx);
                       handleActivate(ctx);
                       setClicked({ id: p.id, offset });
@@ -2184,6 +2171,21 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
             ? freshTarget.selectionRange
             : undefined;
         const fmt = getFormatAtSelection(targetP, selRange, freshTarget.caretOffset);
+        const nativeEdit = (cmd: 'cut' | 'copy' | 'paste') => {
+          setContextMenu(null);
+          const editor = multiSelection
+            ? window.document.querySelector<HTMLElement>('[data-multi-input]')
+            : viewportRef.current?.querySelector<HTMLElement>('.rich-editor');
+          if (!editor) return;
+          if (editor.ownerDocument.activeElement !== editor) {
+            editor.focus({ preventScroll: true });
+            if (!multiSelection) {
+              const pos = freshTarget.caretOffset ?? targetP.plainText.length;
+              setSelectionOffsets(editor, selRange?.start ?? pos, selRange?.end ?? pos);
+            }
+          }
+          window.intactApi.nativeEdit(cmd);
+        };
         const runCtxEdit = (op: EditOperation) => {
           setContextMenu(null);
           const commit = localCommitRef.current;
@@ -2199,28 +2201,19 @@ export const DocumentCanvas: React.FC<DocumentCanvasProps> = ({
             onClick={(e) => e.stopPropagation()}
           >
             <button
-              onClick={() => {
-                setContextMenu(null);
-                window.document.execCommand('cut');
-              }}
+              onClick={() => nativeEdit('cut')}
             >
               <span>剪切</span>
               <kbd>⌘X</kbd>
             </button>
             <button
-              onClick={() => {
-                setContextMenu(null);
-                window.document.execCommand('copy');
-              }}
+              onClick={() => nativeEdit('copy')}
             >
               <span>拷贝</span>
               <kbd>⌘C</kbd>
             </button>
             <button
-              onClick={() => {
-                setContextMenu(null);
-                window.document.execCommand('paste');
-              }}
+              onClick={() => nativeEdit('paste')}
             >
               <span>粘贴</span>
               <kbd>⌘V</kbd>

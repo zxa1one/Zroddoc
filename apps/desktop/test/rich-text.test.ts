@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { ParagraphBlock, ParagraphSegment } from '@intact-office/core';
 import {
   getFormatAtSelection,
+  tabAdvance,
   paragraphStyleToCss,
   runFormatToCss,
 } from '../src/components/richText.js';
@@ -142,4 +143,11 @@ describe('WYSIWYG rich-text formatting resolution', () => {
       letterSpacing: '1.3px',
     });
   });
+});
+
+it('places leaders using the suffix width, honors clears and keeps narrow tabs non-negative', () => {
+  expect(tabAdvance([{positionPt:72,align:'right',leader:'dot'}],16,24,300)).toEqual({width:55.5,leader:'dot'});
+  expect(tabAdvance([{positionPt:72,align:'center'}],16,24,300)?.width).toBe(67.5);
+  expect(tabAdvance([{positionPt:72,align:'clear'}],16,24,300)).toBeUndefined();
+  expect(tabAdvance([{positionPt:72,align:'right'}],50,95,72)?.width).toBe(0);
 });

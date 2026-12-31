@@ -65,6 +65,9 @@ export interface Fragment {
   top: number;
   height: number;
   colIndex: number;
+  /** On a continued table these rows are view-only replicas of the source header. */
+  repeatedHeaderCount?: number;
+  sectionIndex?: number;
 }
 
 function piece(block: DocBlock): Fragment {
@@ -98,6 +101,15 @@ export interface MeasuredPage {
   fragments: Fragment[];
 }
 
+export function printPageRules(sections: SectionLayoutInfo[], fallback: PageSetup): string {
+  const pages = sections.length ? sections.map(s => s.pageSetup) : [fallback];
+  return pages.map((p, i) => {
+    const name = 'zroddoc' + i;
+    return `@page ${name} { size: ${p.widthPt}pt ${p.heightPt}pt; margin: 0; }\n` +
+      `@media print { .paper-sheet[data-section-index="${i}"] { page: ${name}; } }`;
+  }).join('\n');
+}
+
 export function sectionFlows(blocks: DocBlock[], sections: SectionLayoutInfo[]): SectionFlow[] {
   const secOf = (blockIndex: number): number => {
     for (const s of sections) {
@@ -107,10 +119,17 @@ export function sectionFlows(blocks: DocBlock[], sections: SectionLayoutInfo[]):
   };
 
   const flows: SectionFlow[] = [{ sectionIndex: secOf(0), fragments: [] }];
+  const canContinue = (prev: number, next: number) => {
+    if (sections[next]?.startType !== 'continuous' || !sections[prev]) return false;
+    // Sections with identical geometry can share the same column flow.
+    const a = pageGeometry(sections[prev].pageSetup);
+    const b = pageGeometry(sections[next].pageSetup);
+    return Object.keys(a).every(k => a[k as keyof typeof a] === b[k as keyof typeof b]);
+  };
   blocks.forEach((block, blockIndex) => {
     const isLastBlock = blockIndex === blocks.length - 1;
     const curSec = secOf(blockIndex);
-    if (flows.at(-1)!.sectionIndex !== curSec) {
+    if (flows.at(-1)!.sectionIndex !== curSec && !canContinue(flows.at(-1)!.sectionIndex, curSec)) {
       if (flows.at(-1)!.fragments.length === 0) flows.at(-1)!.sectionIndex = curSec;
       else flows.push({ sectionIndex: curSec, fragments: [] });
     }
@@ -149,6 +168,8 @@ export function sectionFlows(blocks: DocBlock[], sections: SectionLayoutInfo[]):
       flows.push({ sectionIndex: secOf(blockIndex + 1), fragments: [] });
     }
   });
+  const owners = new Map(blocks.map((b, i) => [b.id, secOf(i)]));
+  for (const flow of flows) for (const part of flow.fragments) part.sectionIndex = owners.get(part.block.id);
   return flows;
 }
 
@@ -168,7 +189,8 @@ export function measureSectionPages(
     const fakeRoot = { children: [container] } as unknown as HTMLElement;
     const measured = measurePages(fakeRoot, [flow.fragments], geo.columnWidth, geo.columnCount);
     for (const pageFrags of measured) {
-      allPages.push({ sectionIndex: flow.sectionIndex, fragments: pageFrags });
+      const sectionIndex = pageFrags[0]?.sectionIndex ?? flow.sectionIndex;
+      allPages.push({ sectionIndex, fragments: pageFrags });
     }
   });
   return allPages.length > 0 ? allPages : [{ sectionIndex: 0, fragments: [] }];
@@ -227,6 +249,17 @@ export function rowGroups(rows: TableBlock['rows']) {
     for (const cell of row.cells) end = Math.max(end, index + cell.rowSpan);
   });
   return groups;
+}
+
+/** Only contiguous leading rows can repeat. A vertical merge is indivisible. */
+export function tableGroups(rows: TableBlock['rows']) {
+  const groups = rowGroups(rows);
+  let count = 0;
+  while (count < groups.length && groups[count].every(r => r.isHeader)) count++;
+  const header = groups.slice(0, count).flat();
+  return header.length && header.length < rows.length
+    ? [{ rows: header, header: true }, ...groups.slice(count).map(rows => ({ rows, header: false }))]
+    : groups.map(rows => ({ rows, header: false }));
 }
 
 // Resolve column width proportions from <w:tblGrid> when available, or across all
@@ -436,11 +469,12 @@ export function measurePages(
         const [[col, box]] = boxes.entries();
         placeBox(part, col, box);
       } else if (block.type === 'table') {
-        const groups = rowGroups(block.rows);
+        const groups = tableGroups(block.rows);
+        const header = groups[0]?.header ? groups[0].rows : [];
         const fragments = new Map<number, TableBlock['rows']>();
         const groupBoxes = new Map<number, { top: number; bottom: number }>();
-        const bodies = el.querySelector('table')?.tBodies ?? el.querySelectorAll('tbody');
-        groups.forEach((group, i) => {
+        const bodies = el.querySelectorAll('table > thead, table > tbody');
+        groups.forEach(({ rows: group }, i) => {
           const bodyEl = bodies[i];
           const bRects = bodyEl ? nonEmptyRects(bodyEl.getClientRects()) : [];
           const col = bRects.length ? column(bRects[0]) : 0;
@@ -464,7 +498,10 @@ export function measurePages(
           const rows = fragments.get(col)!;
           const gb = groupBoxes.get(col);
           const box = boxes.get(col) ?? (gb ? { top: gb.top, height: Math.max(0, gb.bottom - gb.top) } : { top: 0, height: 0 });
-          placeBox({ ...part, first: rows[0] === block.rows[0], block: { ...block, rows } }, col, box);
+          const first = rows[0] === block.rows[0];
+          const repeated = first ? [] : header;
+          placeBox({ ...part, first, repeatedHeaderCount: repeated.length,
+            block: { ...block, rows: [...repeated, ...rows] } }, col, box);
         }
       } else {
         const runs = splitParagraph(block, el, column);
@@ -479,7 +516,7 @@ export function measurePages(
         cols.forEach((col, idx) => {
           const segments = runs.get(col)!;
           const box = boxes.get(col) ?? { top: 0, height: 0 };
-          placeBox(paragraphPiece(block, segments, offset, first, idx === cols.length - 1), col, box);
+          placeBox({ ...paragraphPiece(block, segments, offset, first, idx === cols.length - 1), sectionIndex: part.sectionIndex }, col, box);
           offset += segments.map(editableText).join('').length;
           first = false;
         });

@@ -1194,7 +1194,9 @@ body,
   break-inside: avoid;
 }
 
-.paged-layout .doc-table tbody.table-header-group {
+.paged-layout .doc-table thead.table-header-group {
+  display: table-header-group;
+  break-inside: avoid;
   break-after: avoid;
 }
 
@@ -1393,6 +1395,20 @@ body,
   text-indent: 0;
 }
 
+.doc-paragraph:has(.wrap-behind-text, .wrap-in-front) {
+  position: relative;
+  isolation: isolate;
+}
+.doc-image-box.wrap-behind-text,
+.doc-image-box.wrap-in-front {
+  position: absolute;
+  left: 0;
+  top: 0;
+  max-width: 100%;
+  z-index: 1;
+}
+.doc-image-box.wrap-behind-text { z-index: -1; }
+.doc-image-box.wrap-behind-text.selected { z-index: 1; }
 .doc-image-box.wrap-square-left {
   float: left;
   margin: 4px 14px 8px 0;
@@ -1479,6 +1495,9 @@ body,
 }
 
 .image-mini-controls {
+  flex-wrap: wrap;
+  width: max-content;
+  max-width: min(420px, 75vw);
   position: absolute;
   left: 0;
   bottom: -36px;
@@ -1693,6 +1712,13 @@ body,
   justify-content: center;
 }
 
+.omml-lim, .omml-array { display: inline-flex; flex-direction: column; vertical-align: middle; }
+.omml-lim { align-items: center; }
+.omml-upper { flex-direction: column-reverse; }
+.omml-lim-sub { font-size: .75em; }
+.omml-array { align-items: flex-start; gap: .25em; }
+.omml-bar.omml-bar-bottom { border-top: 0; border-bottom: 1px solid currentColor; padding: 0 0 1px; }
+
 .omml-bar {
   border-top: 1px solid #0f172a;
   padding-top: 1px;
@@ -1835,7 +1861,7 @@ body,
   height: auto;
   vertical-align: middle;
   border-radius: 3px;
-  margin: 4px 2px;
+  margin: 4px 0;
 }
 
 .page-break-line {
@@ -1869,8 +1895,28 @@ body,
 }
 
 .rich-tab {
+  display: inline-block;
+  vertical-align: baseline;
+  position: relative;
+  width: 2em;
+  height: 1em;
+  overflow: hidden;
+  text-indent: 0;
+  white-space: pre;
   user-select: all;
 }
+.rich-tab[data-leader]::after {
+  content: "";
+  position: absolute;
+  bottom: .08em;
+  left: .12em;
+  right: .12em;
+  border-bottom: 1px dotted currentColor;
+}
+.rich-tab[data-leader="middleDot"]::after { bottom: .4em; }
+.rich-tab[data-leader="hyphen"]::after { border-bottom-style: dashed; bottom: .3em; }
+.rich-tab[data-leader="underscore"]::after { border-bottom-style: solid; }
+.rich-tab[data-leader="heavy"]::after { border-bottom: 2px solid; }
 
 .inline-protected-hint {
   margin-top: 4px;
@@ -2276,6 +2322,32 @@ body,
 }
 
 /* ---------- Find & Replace Bar ---------- */
+.multi-selection-input {
+  position: fixed;
+  width: 1px;
+  height: 1px;
+  inset: 30% auto auto 40%;
+  opacity: 0;
+  padding: 0;
+  border: 0;
+  pointer-events: none;
+}
+.font-search-input {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  font: inherit;
+  font-size: 13px;
+  padding: 7px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--ink);
+}
+.font-search-input:focus {
+  outline: 2px solid color-mix(in srgb, var(--tone) 30%, transparent);
+  border-color: var(--tone);
+}
 .find-bar {
   position: absolute;
   top: 12px;
@@ -2869,6 +2941,8 @@ body,
 
 /* ---------- Clean Print / Export PDF Styling ---------- */
 @media print {
+  .multi-selection-input,
+  .word-context-menu,
   .page-measure,
   .page-ruler-shell,
   .toolbar,
@@ -2926,7 +3000,7 @@ body,
   }
 
   .paper-sheet.paged-sheet {
-    margin: 0;
+    margin: 0 !important;
     height: calc(var(--body-height) + var(--pad-top) + var(--pad-bottom) - 1px) !important;
     display: block;
     overflow: hidden;

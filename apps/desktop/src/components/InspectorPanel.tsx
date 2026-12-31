@@ -38,8 +38,8 @@ interface InspectorPanelProps {
   lastSavedPath: string | null;
   hasOnlyOffice: boolean;
   onJumpToBlock: (blockId: string) => void;
-  onAddComment: (targetId: string, text: string) => Promise<void>;
-  onReplyComment: (parentCommentId: string, text: string) => Promise<void>;
+  onAddComment: (targetId: string, text: string) => Promise<boolean>;
+  onReplyComment: (parentCommentId: string, text: string) => Promise<boolean>;
   onToggleCommentResolved: (commentId: string, resolved: boolean) => Promise<void>;
   onDeleteComment: (commentId: string) => Promise<void>;
   onResolveRevision: (revisionId: string, partPath: string, action: 'accept' | 'reject') => Promise<void>;
@@ -101,14 +101,14 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   const submitComment = async () => {
     const clean = commentDraft.trim();
     if (!clean || !activeParagraphId) return;
-    await onAddComment(activeParagraphId, clean);
+    if (!await onAddComment(activeParagraphId, clean)) return;
     setCommentDraft('');
   };
 
   const submitReply = async (parentId: string) => {
     const clean = replyDraft.trim();
     if (!clean) return;
-    await onReplyComment(parentId, clean);
+    if (!await onReplyComment(parentId, clean)) return;
     setReplyDraft('');
     setReplyingToId(null);
   };
@@ -255,12 +255,12 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 <span>新增 Word 原生批注</span>
                 <span className="pill-neutral">{author}</span>
               </h3>
-              {activeParagraphId ? (
+              {activeParagraphId?.startsWith('body:') ? (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                   <textarea
                     className="comment-compose"
                     rows={2}
-                    placeholder="给当前选中段落添加微软 Word 原生批注（写入 word/comments.xml）…"
+                    placeholder="为当前段落添加批注…"
                     value={commentDraft}
                     onChange={(e) => setCommentDraft(e.target.value)}
                     onKeyDown={(e) => {
@@ -316,7 +316,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       <button
                         className="small-btn"
                         style={{ height: 22, padding: '0 5px', border: 'none' }}
-                        title="回复此批注（写入 Word 楼中楼回复）"
+                        disabled={!c.targetParagraphId?.startsWith('body:')}
+                        title={c.targetParagraphId?.startsWith('body:') ? '回复此批注' : '此批注没有有效的正文锚点'}
                         onClick={(e) => {
                           e.stopPropagation();
                           setReplyingToId((cur) => (cur === c.id ? null : c.id));
@@ -391,6 +392,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                         value={replyDraft}
                         onChange={(e) => setReplyDraft(e.target.value)}
                         onKeyDown={(e) => {
+                          if (e.nativeEvent.isComposing) return;
                           if (e.key === 'Enter') {
                             e.preventDefault();
                             void submitReply(c.id);

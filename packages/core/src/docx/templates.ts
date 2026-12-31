@@ -97,7 +97,7 @@ function buildPackage(opts: {
     ${hasHeader ? '<w:headerReference w:type="default" r:id="rId3"/>' : ''}
     ${hasFooter ? '<w:footerReference w:type="default" r:id="rId4"/>' : ''}
     <w:pgSz w:w="11906" w:h="16838"/>
-    <w:pgMar w:top="1440" w:right="1800" w:bottom="1440" w:left="1800"/>
+    <w:pgMar w:top="1440" w:right="1800" w:bottom="1440" w:left="1800" w:header="720" w:footer="720" w:gutter="0"/>
   </w:sectPr>`;
 
   const documentXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -119,12 +119,12 @@ function buildPackage(opts: {
 
   if (hasHeader) {
     payload['word/header1.xml'] = enc.encode(
-      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:sz w:val="18"/><w:color w:val="64748B"/></w:rPr><w:t>${opts.headerText}</w:t></w:r></w:p></w:hdr>`,
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:color w:val="64748B"/><w:sz w:val="18"/></w:rPr><w:t>${opts.headerText}</w:t></w:r></w:p></w:hdr>`,
     );
   }
   if (hasFooter) {
     payload['word/footer1.xml'] = enc.encode(
-      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:sz w:val="18"/><w:color w:val="94A3B8"/></w:rPr><w:t>${opts.footerText}</w:t></w:r></w:p></w:ftr>`,
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:color w:val="94A3B8"/><w:sz w:val="18"/></w:rPr><w:t>${opts.footerText}</w:t></w:r></w:p></w:ftr>`,
     );
   }
   if (hasComments) {
@@ -152,15 +152,15 @@ export function createNewDocx(template: DocxTemplateKind = 'blank'): Uint8Array 
         <w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>摘　要</w:t></w:r></w:p>
         <w:p><w:pPr><w:ind w:firstLine="480"/></w:pPr><w:commentRangeStart w:id="1"/><w:r><w:t>针对 macOS 与 Windows 平台间办公文档相互编辑时容易出现版式偏移与结构丢失的问题，本文提出一种字符区间级无损补丁方法，在保持原始 OOXML 样式表、公式与宏逐字节不变的前提下实现毫秒级局部编辑。</w:t></w:r><w:commentRangeEnd w:id="1"/><w:r><w:commentReference w:id="1"/></w:r></w:p>
         <w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>1. 引言与核心公式</w:t></w:r></w:p>
-        <w:p><w:pPr><w:ind w:firstLine="480"/></w:pPr><w:r><w:t>文档补丁复杂度可由下式精确刻画：</w:t></w:r><m:oMath><m:r><m:t>E(n) = </m:t></m:r><m:f><m:num><m:nary><m:naryPr><m:chr m:val="∑"/></m:naryPr><m:sub><m:r><m:t>i=1</m:t></m:r></m:sub><m:sup><m:r><m:t>k</m:t></m:r></m:sup><m:e><m:r><m:t>|Δ</m:t></m:r><m:sSub><m:e><m:r><m:t>x</m:t></m:r></m:e><m:sub><m:r><m:t>i</m:t></m:r></m:sub></m:sSub><m:r><m:t>|</m:t></m:r></m:e></m:nary></m:num><m:den><m:rad><m:e><m:sSup><m:e><m:r><m:t>n</m:t></m:r></m:e><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup><m:r><m:t> + 1</m:t></m:r></m:e></m:rad></m:den></m:f></m:oMath><w:r><w:t>，其中 k 为实际修改段落数。</w:t></w:r></w:p>
+        <w:p><w:pPr><w:ind w:firstLine="480"/></w:pPr><w:r><w:t>文档补丁复杂度可由下式精确刻画：</w:t></w:r><m:oMath><m:r><m:t xml:space="preserve">E(n) = </m:t></m:r><m:f><m:num><m:nary><m:naryPr><m:chr m:val="∑"/></m:naryPr><m:sub><m:r><m:t>i=1</m:t></m:r></m:sub><m:sup><m:r><m:t>k</m:t></m:r></m:sup><m:e><m:r><m:t>|Δ</m:t></m:r><m:sSub><m:e><m:r><m:t>x</m:t></m:r></m:e><m:sub><m:r><m:t>i</m:t></m:r></m:sub></m:sSub><m:r><m:t>|</m:t></m:r></m:e></m:nary></m:num><m:den><m:rad><m:radPr><m:degHide m:val="1"/></m:radPr><m:deg/><m:e><m:sSup><m:e><m:r><m:t>n</m:t></m:r></m:e><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup><m:r><m:t xml:space="preserve"> + 1</m:t></m:r></m:e></m:rad></m:den></m:f></m:oMath><w:r><w:t>，其中 k 为实际修改段落数。</w:t></w:r></w:p>
         <w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>2. 实验对比（标准三线表）</w:t></w:r></w:p>
         <w:tbl>
           <w:tblPr>
             <w:tblW w:w="9000" w:type="dxa"/>
             <w:tblBorders>
               <w:top w:val="single" w:sz="12" w:space="0" w:color="000000"/>
-              <w:bottom w:val="single" w:sz="12" w:space="0" w:color="000000"/>
-              <w:left w:val="none"/><w:right w:val="none"/><w:insideH w:val="none"/><w:insideV w:val="none"/>
+              <w:left w:val="none"/>
+              <w:bottom w:val="single" w:sz="12" w:space="0" w:color="000000"/><w:right w:val="none"/><w:insideH w:val="none"/><w:insideV w:val="none"/>
             </w:tblBorders>
           </w:tblPr>
           <w:tblGrid><w:gridCol w:w="3000"/><w:gridCol w:w="3000"/><w:gridCol w:w="3000"/></w:tblGrid>
@@ -214,7 +214,7 @@ export function createNewDocx(template: DocxTemplateKind = 'blank'): Uint8Array 
         </w:tr>
         <w:tr>
           <w:tc><w:p><w:r><w:t>核心模块交付</w:t></w:r></w:p></w:tc>
-          <w:tc><w:p><w:r><w:rPr><w:color w:val="15803D"/><w:b/></w:rPr><w:t>已完成</w:t></w:r></w:p></w:tc>
+          <w:tc><w:p><w:r><w:rPr><w:b/><w:color w:val="15803D"/></w:rPr><w:t>已完成</w:t></w:r></w:p></w:tc>
           <w:tc><w:p><w:r><w:t>通过全部回归测试</w:t></w:r></w:p></w:tc>
         </w:tr>
       </w:tbl>

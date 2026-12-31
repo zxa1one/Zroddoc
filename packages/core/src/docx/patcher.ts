@@ -1,8 +1,11 @@
 import type { ImageWrapMode, PageSetup, RichPasteParagraph, RichPasteRun, RunFormat } from '../types.js';
+import { appendChildXml, orderedProperties, positionForChild } from './propertyOrder.js';
+import { paragraphFields, storyParagraphs } from './fields.js';
 import { parsePageSetup } from './styles.js';
 import {
   applyXmlPatches,
   buildTextTag,
+  cleanXmlText,
   collectDescendants,
   escapeXmlAttr,
   escapeXmlText,
@@ -17,7 +20,7 @@ import {
 } from '../xml/surgicalXml.js';
 
 interface EditableTextSlot {
-  /** The <w:t> element inside an editable run */
+  /** A text, tab or line-break element in an editable run. */
   tEl: XmlElement;
   /** The owning <w:r> element */
   rEl: XmlElement;
@@ -38,94 +41,76 @@ export interface TargetLookupResult {
   previousParagraph?: XmlElement;
 }
 
-/**
- * Resolves a stable target ID (e.g. "body:p:3", "body:t:0:r:1:c:2:p:0", "hdr:header1.xml:p:0")
- * directly to its exact XmlElement span inside the target XML string.
- */
-export function resolveTargetElement(
-  targetId: string,
+/** Resolve IDs against one immutable view of each part. Batch edits can then
+ * splice disjoint paragraphs without parsing the full document for every hit. */
+export function resolveTargets(
+  ids: readonly string[],
   getXml: (partPath: string) => string | null,
-): TargetLookupResult {
-  // Header/Footer paragraph: hdr:<filename>:p:<idx> or ftr:<filename>:p:<idx>
-  const hfMatch = /^(hdr|ftr):([^:]+):p:(\d+)$/.exec(targetId);
-  if (hfMatch) {
-    const partPath = `word/${hfMatch[2]}`;
-    const pIdx = Number.parseInt(hfMatch[3], 10);
+): Map<string, TargetLookupResult> {
+  const byPart = new Map<string, Set<string>>();
+  for (const id of ids) {
+    const story = /^(hdr|ftr):([^:]+):p:\d+$/.exec(id);
+    const path = story ? 'word/' + story[2] : 'word/document.xml';
+    const requested = byPart.get(path) ?? new Set<string>();
+    requested.add(id);
+    byPart.set(path, requested);
+  }
+  const result = new Map<string, TargetLookupResult>();
+  for (const [partPath, requested] of byPart) {
     const xml = getXml(partPath);
     if (!xml) throw new Error(`Part not found: ${partPath}`);
     const parsed = parseXml(xml);
     if (!parsed.root) throw new Error(`Cannot parse ${partPath}: ${parsed.error}`);
-    const pEls = findChildren(parsed.root, 'w:p');
-    const target = pEls[pIdx];
-    if (!target) throw new Error(`Paragraph not found: ${targetId}`);
-    return { partPath, element: target, xml };
-  }
-
-  const partPath = 'word/document.xml';
-  const xml = getXml(partPath);
-  if (!xml) throw new Error('Missing word/document.xml');
-  const parsed = parseXml(xml);
-  if (!parsed.root) throw new Error(`Cannot parse word/document.xml: ${parsed.error}`);
-  const body = findChild(parsed.root, 'w:body');
-  if (!body) throw new Error('Missing <w:body>');
-
-  // Paragraph IDs skip tables and flatten content controls. Check the original
-  // siblings before filtering elements, including inside table cells.
-  const paragraphTarget = (parent: XmlElement, element: XmlElement): TargetLookupResult => {
-    const previous = parent.children[parent.children.indexOf(element) - 1];
-    return {
-      partPath, element, xml,
-      previousParagraph: previous?.name === 'w:p' ? previous : undefined,
+    const register = (id: string, element: XmlElement, previous?: XmlElement) => {
+      if (!requested.delete(id)) return;
+      result.set(id, { partPath, element, xml, previousParagraph: previous?.name === 'w:p' ? previous : undefined });
     };
-  };
-
-  const pMatch = /^body:p:(\d+)$/.exec(targetId);
-  const requestedIndex = pMatch ? Number(pMatch[1]) : -1;
-  let paragraphIndex = 0;
-  const bodyTables: XmlElement[] = [];
-
-  const collectBody = (container: XmlElement): TargetLookupResult | undefined => {
-    for (const child of container.children) {
-      if (child.name === 'w:p') {
-        if (paragraphIndex === requestedIndex) return paragraphTarget(container, child);
-        paragraphIndex++;
-      } else if (child.name === 'w:tbl') {
-        bodyTables.push(child);
-      } else if (child.name === 'w:sdt') {
-        const content = findChild(child, 'w:sdtContent');
-        const match = content && collectBody(content);
-        if (match) return match;
+    if (partPath !== 'word/document.xml') {
+      const prefix = partPath.startsWith('word/header') ? 'hdr:' : 'ftr:';
+      storyParagraphs(parsed.root).forEach((el, i) => register(prefix + partPath.slice(5) + ':p:' + i, el));
+    } else {
+      const body = findChild(parsed.root, 'w:body');
+      if (!body) throw new Error('Missing <w:body>');
+      // IDs flatten block-level controls, whereas merges require adjacent
+      // paragraphs with the same actual parent (never across a table or sdt).
+      let pIndex = 0;
+      let tIndex = 0;
+      const needCells = [...requested].some(id => id.includes(':r:'));
+      function visit(parent: XmlElement) {
+        for (const [index, child] of parent.children.entries()) {
+          if (!requested.size) break;
+          if (child.name === 'w:p') {
+            register('body:p:' + pIndex++, child, parent.children[index - 1]);
+          } else if (child.name === 'w:tbl') {
+            const id = 'body:t:' + tIndex++;
+            register(id, child);
+            if (!needCells) continue;
+            for (const [r, row] of findChildren(child, 'w:tr').entries()) {
+              for (const [c, cell] of findChildren(row, 'w:tc').entries()) {
+                let p = 0;
+                for (const [i, node] of cell.children.entries()) {
+                  if (node.name === 'w:p') register(`${id}:r:${r}:c:${c}:p:${p++}`, node, cell.children[i - 1]);
+                }
+              }
+            }
+          } else if (child.name === 'w:sdt') {
+            const content = findChild(child, 'w:sdtContent');
+            if (content) visit(content);
+          }
+        }
       }
+      visit(body);
     }
-  };
-  const targetParagraph = collectBody(body);
-
-  if (pMatch) {
-    if (!targetParagraph) throw new Error(`Paragraph not found: ${targetId}`);
-    return targetParagraph;
+    if (requested.size) throw new Error('Target not found: ' + requested.values().next().value);
   }
+  return result;
+}
 
-  const tMatch = /^body:t:(\d+)$/.exec(targetId);
-  if (tMatch) {
-    const el = bodyTables[Number.parseInt(tMatch[1], 10)];
-    if (!el) throw new Error(`Table not found: ${targetId}`);
-    return { partPath, element: el, xml };
-  }
-
-  const cellPMatch = /^body:t:(\d+):r:(\d+):c:(\d+):p:(\d+)$/.exec(targetId);
-  if (cellPMatch) {
-    const tbl = bodyTables[Number.parseInt(cellPMatch[1], 10)];
-    if (!tbl) throw new Error(`Table not found for ${targetId}`);
-    const tr = findChildren(tbl, 'w:tr')[Number.parseInt(cellPMatch[2], 10)];
-    if (!tr) throw new Error(`Row not found for ${targetId}`);
-    const tc = findChildren(tr, 'w:tc')[Number.parseInt(cellPMatch[3], 10)];
-    if (!tc) throw new Error(`Cell not found for ${targetId}`);
-    const p = findChildren(tc, 'w:p')[Number.parseInt(cellPMatch[4], 10)];
-    if (!p) throw new Error(`Cell paragraph not found for ${targetId}`);
-    return paragraphTarget(tc, p);
-  }
-
-  throw new Error(`Unsupported targetId: ${targetId}`);
+export function resolveTargetElement(
+  targetId: string,
+  getXml: (partPath: string) => string | null,
+): TargetLookupResult {
+  return resolveTargets([targetId], getXml).get(targetId)!;
 }
 
 /**
@@ -138,13 +123,14 @@ function collectEditableSlots(
   xml: string,
   // Only a paragraph split needs the visible text range of each enclosing element.
   ranges?: Map<XmlElement, { start: number; end: number }>,
-): { slots: EditableTextSlot[]; plainText: string } {
+) {
   const slots: EditableTextSlot[] = [];
+  const fields = paragraphFields(pEl);
   let plainText = '';
 
   const walk = (container: XmlElement) => {
     for (const child of container.children) {
-      if (child.name === 'w:pPr' || child.name === 'w:del') continue;
+      if (child.name === 'w:pPr' || child.name === 'w:del' || fields.hidden.has(child)) continue;
       if (child.localName === 'oMath' || child.localName === 'oMathPara') continue;
 
       const start = plainText.length;
@@ -152,23 +138,15 @@ function collectEditableSlots(
         const rPr = findChild(child, 'w:rPr');
         const rPrXml = rPr ? xml.slice(rPr.start, rPr.end) : '';
         for (const rChild of child.children) {
+          if (fields.hidden.has(rChild)) continue;
           const charStart = plainText.length;
-          if (rChild.name === 'w:t') {
-            const text = rChild.directText;
-            plainText += text;
-            slots.push({
-              tEl: rChild,
-              rEl: child,
-              rPrXml,
-              charStart,
-              charEnd: plainText.length,
-              text,
-            });
-          } else if (rChild.name === 'w:br' && getAttr(rChild, 'type') !== 'page') {
-            plainText += '\n';
-          } else if (rChild.name === 'w:tab') {
-            plainText += '\t';
-          }
+          const text = rChild.name === 'w:t' ? rChild.directText
+            : rChild.name === 'w:tab' ? '\t'
+            : rChild.name === 'w:cr' || (rChild.name === 'w:br' && getAttr(rChild, 'type') !== 'page') ? '\n'
+            : undefined;
+          if (text === undefined) continue;
+          plainText += text;
+          slots.push({ tEl: rChild, rEl: child, rPrXml, charStart, charEnd: plainText.length, text });
           if (plainText.length > charStart) ranges?.set(rChild, { start: charStart, end: plainText.length });
         }
       } else if (
@@ -187,10 +165,10 @@ function collectEditableSlots(
   };
 
   walk(pEl);
-  return { slots, plainText };
+  return { slots, plainText, fields };
 }
 
-function findNextRevisionId(xml: string): number {
+export function findNextRevisionId(xml: string): number {
   let maxId = 0;
   const re = /<w:(?:ins|del)\b[^>]*\bw:id\s*=\s*["'](\d+)["']/g;
   let m: RegExpExecArray | null;
@@ -213,6 +191,7 @@ function computeMinimalDiff(oldText: string, newText: string): {
     prefixLen++;
   }
 
+  if (insidePair(oldText, prefixLen)) prefixLen--;
   let suffixLen = 0;
   while (
     suffixLen < minLen - prefixLen &&
@@ -221,6 +200,7 @@ function computeMinimalDiff(oldText: string, newText: string): {
     suffixLen++;
   }
 
+  if (insidePair(oldText, oldText.length - suffixLen)) suffixLen--;
   const oldChangeEnd = oldText.length - suffixLen;
   const newChangeEnd = newText.length - suffixLen;
 
@@ -235,14 +215,20 @@ function computeMinimalDiff(oldText: string, newText: string): {
 function getParagraphDefaultRPrXml(pEl: XmlElement, xml: string): string {
   const pPr = findChild(pEl, 'w:pPr');
   const pPrRPr = pPr ? findChild(pPr, 'w:rPr') : undefined;
-  if (pPrRPr) return xml.slice(pPrRPr.start, pPrRPr.end);
+  if (pPrRPr) {
+    const marks = pPrRPr.children.filter(n => ['w:ins','w:del','w:moveFrom','w:moveTo','w:rPrChange'].includes(n.name));
+    return applyXmlPatches(xml.slice(pPrRPr.start, pPrRPr.end), marks.map(n => ({
+      start: n.start - pPrRPr.start, end: n.end - pPrRPr.start, replacement: '',
+    })));
+  }
   const firstRun = findChild(pEl, 'w:r');
   const firstRPr = firstRun ? findChild(firstRun, 'w:rPr') : undefined;
   if (firstRPr) return xml.slice(firstRPr.start, firstRPr.end);
   return '';
 }
 
-function buildRunContentWithLineBreaks(text: string, tagName: 'w:t' | 'w:delText'): string {
+export function buildRunContentWithLineBreaks(text: string, tagName: 'w:t' | 'w:delText'): string {
+  text = cleanXmlText(text);
   if (!text.includes('\n') && !text.includes('\t')) {
     return buildTextTag(tagName, text);
   }
@@ -269,6 +255,56 @@ function buildRunContentWithLineBreaks(text: string, tagName: 'w:t' | 'w:delText
   return parts.join('');
 }
 
+function insidePair(text: string, pos: number) {
+  return /[\uD800-\uDBFF]/.test(text.charAt(pos - 1)) && /[\uDC00-\uDFFF]/.test(text.charAt(pos));
+}
+
+function touchedSlots(slots: EditableTextSlot[], text: string, start: number, end: number) {
+  if (insidePair(text, start) || insidePair(text, end)) throw new Error('无法拆开一个字符。');
+  if (start === end) {
+    const at = slots.find(s => s.charStart <= start && start <= s.charEnd);
+    return at ? [at] : [];
+  }
+  return slots.filter(s => s.charEnd > start && s.charStart < end && s.text.length);
+}
+
+// A single run can mix text, breaks, cached fields, drawings and references.
+// Split only at touched leaves. The intervening XML is copied exactly once.
+function rewriteRuns(
+  xml: string, slots: EditableTextSlot[], start: number, end: number,
+  replace: (slot: EditableTextSlot, selected: string, run: (inner: string, props?: string) => string) => string,
+): XmlPatch[] {
+  const groups = new Map<XmlElement, EditableTextSlot[]>();
+  for (const slot of slots) {
+    const group = groups.get(slot.rEl) ?? [];
+    group.push(slot);
+    groups.set(slot.rEl, group);
+  }
+  const patches: XmlPatch[] = [];
+  for (const [el, group] of groups) {
+    const props = findChild(el, 'w:rPr');
+    const run = (inner: string, rPr = group[0].rPrXml) =>
+      inner.trim() ? xml.slice(el.start, el.openTagEnd) + rPr + inner + '</w:r>' : '';
+    let cursor = props?.end ?? el.openTagEnd;
+    let out = '';
+    for (const slot of group) {
+      const a = Math.max(0, start - slot.charStart);
+      const b = Math.min(slot.text.length, end - slot.charStart);
+      const left = slot.text.slice(0, a);
+      const right = slot.text.slice(b);
+      const part = (t: string) => !t ? '' : t === slot.text
+        ? xml.slice(slot.tEl.start, slot.tEl.end) : splitTextTag(slot.tEl, t);
+      out += run(xml.slice(cursor, slot.tEl.start) + part(left));
+      out += replace(slot, slot.text.slice(a, b), run);
+      out += run(part(right));
+      cursor = slot.tEl.end;
+    }
+    out += run(xml.slice(cursor, el.closeTagStart));
+    patches.push({ start: el.start, end: el.end, replacement: out });
+  }
+  return patches;
+}
+
 /**
  * Surgically edits a paragraph's text while preserving run-level formatting
  * (<w:rPr>), untouched runs, drawings, equations, comments, and bookmarks.
@@ -278,9 +314,10 @@ export function patchParagraphText(
   xml: string,
   pEl: XmlElement,
   newText: string,
-  options: { trackChanges?: boolean; author?: string; dateIso?: string } = {},
+  options: { firstRevisionId?: number; trackChanges?: boolean; author?: string; dateIso?: string; match?: { start: number; end: number; text: string } } = {},
 ): { xml: string; before: string; after: string; changed: boolean } {
   const { slots, plainText: oldText } = collectEditableSlots(pEl, xml);
+  newText = cleanXmlText(newText);
   if (oldText === newText) {
     return { xml, before: oldText, after: newText, changed: false };
   }
@@ -293,7 +330,7 @@ export function patchParagraphText(
     const rPrXml = getParagraphDefaultRPrXml(pEl, xml);
     let innerRun = `<w:r>${rPrXml}${buildRunContentWithLineBreaks(newText, 'w:t')}</w:r>`;
     if (options.trackChanges && newText.length > 0) {
-      const revId = findNextRevisionId(xml);
+      const revId = Math.max(options.firstRevisionId ?? 1, findNextRevisionId(xml));
       innerRun = `<w:ins w:id="${revId}" w:author="${author}" w:date="${dateIso}">${innerRun}</w:ins>`;
     }
 
@@ -314,119 +351,37 @@ export function patchParagraphText(
     return { xml: nextXml, before: oldText, after: newText, changed: true };
   }
 
-  const diff = computeMinimalDiff(oldText, newText);
-  const { prefixLen, oldChangeEnd, removed, inserted } = diff;
-
-  // Find which editable slots intersect the changed range [prefixLen, oldChangeEnd)
-  const affectedIndices: number[] = [];
-  for (let i = 0; i < slots.length; i++) {
-    const s = slots[i];
-    if (removed.length === 0) {
-      // Pure insertion: pick the slot containing prefixLen (prefer end of preceding slot)
-      if (prefixLen >= s.charStart && prefixLen <= s.charEnd) {
-        affectedIndices.push(i);
-        break;
-      }
-    } else {
-      if (s.charEnd > prefixLen && s.charStart < oldChangeEnd) {
-        affectedIndices.push(i);
-      }
-    }
-  }
-
-  if (affectedIndices.length === 0) {
-    // Fallback to last slot (e.g., edit at very end after a trailing <w:br/>)
-    affectedIndices.push(slots.length - 1);
-  }
-
-  const patches: XmlPatch[] = [];
-
+  const match = options.match;
+  const { prefixLen, oldChangeEnd, inserted } = match
+    ? { prefixLen: match.start, oldChangeEnd: match.end, inserted: cleanXmlText(match.text) }
+    : computeMinimalDiff(oldText, newText);
+  const affected = touchedSlots(slots, oldText, prefixLen, oldChangeEnd);
+  if (!affected.length) throw new Error('找不到可编辑的文字范围。');
+  let patches: XmlPatch[];
   if (!options.trackChanges) {
-    // Normal surgical mode: mutate ONLY the touched <w:t> tags!
-    // Every untouched run, every <w:rPr>, every drawing/math/comment stays verbatim.
-    for (let k = 0; k < affectedIndices.length; k++) {
-      const idx = affectedIndices[k];
-      const slot = slots[idx];
-      const localDelStart = Math.max(0, Math.min(slot.text.length, prefixLen - slot.charStart));
-      const localDelEnd = Math.max(localDelStart, Math.min(slot.text.length, oldChangeEnd - slot.charStart));
-
-      const keptPrefix = slot.text.slice(0, localDelStart);
-      const keptSuffix = slot.text.slice(localDelEnd);
-      const replacementText = k === 0 ? keptPrefix + inserted + keptSuffix : keptPrefix + keptSuffix;
-
-      patches.push({
-        start: slot.tEl.start,
-        end: slot.tEl.end,
-        replacement: buildRunContentWithLineBreaks(replacementText, 'w:t'),
-      });
-    }
+    patches = affected.map((slot, i) => {
+      const a = Math.max(0, prefixLen - slot.charStart);
+      const b = Math.min(slot.text.length, oldChangeEnd - slot.charStart);
+      const original = xml.slice(slot.tEl.start, slot.tEl.end);
+      const keep = (text: string) => !text ? '' : text === slot.text ? original : splitTextTag(slot.tEl, text);
+      const add = i === 0 ? inserted : '';
+      const next = slot.text.slice(0, a) + add + slot.text.slice(b);
+      const replacement = slot.tEl.name === 'w:t' && !/[\n\t]/.test(next)
+        ? splitTextTag(slot.tEl, next)
+        : keep(slot.text.slice(0, a)) + (add ? buildRunContentWithLineBreaks(add, 'w:t') : '') + keep(slot.text.slice(b));
+      return { start: slot.tEl.start, end: slot.tEl.end, replacement };
+    });
   } else {
-    // Native Word Track Changes mode:
-    // Emit genuine <w:del> and <w:ins> elements preserving the exact <w:rPr> of affected runs!
-    // Only wrap direct child <w:r> elements cleanly; if a slot's <w:r> also holds non-text
-    // nodes (like <w:drawing>), keep that <w:r> untouched and insert siblings around it safely.
-    let nextRevId = findNextRevisionId(xml);
-
-    // Group affected slots by their parent <w:r> to prevent overlapping patches on the same <w:r>
-    const processedRuns = new Set<XmlElement>();
-    let insertedEmitted = false;
-
-    for (let k = 0; k < affectedIndices.length; k++) {
-      const slot = slots[affectedIndices[k]];
-      const rEl = slot.rEl;
-      const runHasOtherNonTextChildren = rEl.children.some(
-        (c) => c.name !== 'w:rPr' && c.name !== 'w:t',
-      );
-      const runIsDirectChildOfP = pEl.children.includes(rEl);
-
-      const localDelStart = Math.max(0, Math.min(slot.text.length, prefixLen - slot.charStart));
-      const localDelEnd = Math.max(localDelStart, Math.min(slot.text.length, oldChangeEnd - slot.charStart));
-      const keptPrefix = slot.text.slice(0, localDelStart);
-      const removedSlice = slot.text.slice(localDelStart, localDelEnd);
-      const keptSuffix = slot.text.slice(localDelEnd);
-
-      if (runIsDirectChildOfP && !runHasOtherNonTextChildren && !processedRuns.has(rEl)) {
-        processedRuns.add(rEl);
-        const pieces: string[] = [];
-
-        if (keptPrefix.length > 0) {
-          pieces.push(`<w:r>${slot.rPrXml}${buildRunContentWithLineBreaks(keptPrefix, 'w:t')}</w:r>`);
-        }
-        if (removedSlice.length > 0) {
-          const delId = nextRevId++;
-          pieces.push(
-            `<w:del w:id="${delId}" w:author="${author}" w:date="${dateIso}"><w:r>${slot.rPrXml}${buildRunContentWithLineBreaks(removedSlice, 'w:delText')}</w:r></w:del>`,
-          );
-        }
-        if (!insertedEmitted && inserted.length > 0) {
-          insertedEmitted = true;
-          const insId = nextRevId++;
-          pieces.push(
-            `<w:ins w:id="${insId}" w:author="${author}" w:date="${dateIso}"><w:r>${slot.rPrXml}${buildRunContentWithLineBreaks(inserted, 'w:t')}</w:r></w:ins>`,
-          );
-        }
-        if (keptSuffix.length > 0) {
-          pieces.push(`<w:r>${slot.rPrXml}${buildRunContentWithLineBreaks(keptSuffix, 'w:t')}</w:r>`);
-        }
-
-        patches.push({
-          start: rEl.start,
-          end: rEl.end,
-          replacement: pieces.join(''),
-        });
-      } else {
-        // Safe fallback for runs inside hyperlinks/existing <w:ins> or runs with drawings:
-        // update <w:t> cleanly without breaking parent wrapper schema.
-        const replacementText =
-          !insertedEmitted ? keptPrefix + inserted + keptSuffix : keptPrefix + keptSuffix;
-        if (!insertedEmitted) insertedEmitted = true;
-        patches.push({
-          start: slot.tEl.start,
-          end: slot.tEl.end,
-          replacement: buildRunContentWithLineBreaks(replacementText, 'w:t'),
-        });
-      }
-    }
+    let nextId = Math.max(options.firstRevisionId ?? 1, findNextRevisionId(xml));
+    const mark = (kind: 'ins' | 'del', content: string) =>
+      '<w:' + kind + ' w:id="' + nextId++ + '" w:author="' + author + '" w:date="' + dateIso + '">' +
+      content + '</w:' + kind + '>';
+    patches = rewriteRuns(xml, affected, prefixLen, oldChangeEnd, (slot, selected, run) => {
+      const deleted = slot.tEl.name === 'w:t' ? buildRunContentWithLineBreaks(selected, 'w:delText')
+        : xml.slice(slot.tEl.start, slot.tEl.end);
+      return (selected ? mark('del', run(deleted)) : '') +
+        (slot === affected[0] && inserted ? mark('ins', run(buildRunContentWithLineBreaks(inserted, 'w:t'))) : '');
+    });
   }
 
   const nextXml = applyXmlPatches(xml, patches);
@@ -486,10 +441,9 @@ export function patchParagraphFormat(
       if (!createIfMissing) return null;
       const created = updateRPrXml('<w:rPr></w:rPr>', format);
       if (pPr.selfClosing) {
-        return { start: pPr.start, end: pPr.end, replacement: `<w:pPr>${created}</w:pPr>` };
+        return { start: pPr.start, end: pPr.end, replacement: `<w:pPr${pPr.rawAttrs}>${created}</w:pPr>` };
       }
-      const sectAnchor = findChild(pPr, 'w:sectPr');
-      const insertAt = sectAnchor ? sectAnchor.start : pPr.closeTagStart;
+      const insertAt = positionForChild(pPr, 'w:rPr');
       return { start: insertAt, end: insertAt, replacement: created };
     }
     if (!createIfMissing) return null;
@@ -504,70 +458,23 @@ export function patchParagraphFormat(
     return { start: pEl.openTagEnd, end: pEl.openTagEnd, replacement: created };
   };
 
-  // Range-scoped formatting: surgically split only the touched direct <w:r> runs
-  if (range && range.end > range.start) {
-    const { slots, plainText } = collectEditableSlots(pEl, xml);
-    if (slots.length === 0) return { xml, changed: false };
-
-    const patches: XmlPatch[] = [];
-    const processedRuns = new Set<XmlElement>();
-
-    // When the selection covers the whole paragraph, also sync <w:pPr><w:rPr> like Word
-    // so stale paragraph-mark formatting (e.g. underline) doesn't linger on future edits.
-    if (range.start <= 0 && range.end >= plainText.length) {
-      const pPrPatch = buildPPrRPrPatch(false);
-      if (pPrPatch) patches.push(pPrPatch);
-    }
-
-    for (const slot of slots) {
-      if (slot.charEnd <= range.start || slot.charStart >= range.end) continue;
-      const rEl = slot.rEl;
-      const runIsDirect = pEl.children.includes(rEl);
-      const runHasNonText = rEl.children.some((c) => c.name !== 'w:rPr' && c.name !== 'w:t');
-
-      if (runIsDirect && !runHasNonText && !processedRuns.has(rEl)) {
-        processedRuns.add(rEl);
-        const localStart = Math.max(0, range.start - slot.charStart);
-        const localEnd = Math.min(slot.text.length, range.end - slot.charStart);
-        const before = slot.text.slice(0, localStart);
-        const middle = slot.text.slice(localStart, localEnd);
-        const after = slot.text.slice(localEnd);
-
-        const nextRPr = updateRPrXml(slot.rPrXml || '<w:rPr></w:rPr>', format);
-        const pieces: string[] = [];
-        if (before) pieces.push(`<w:r>${slot.rPrXml}${buildRunContentWithLineBreaks(before, 'w:t')}</w:r>`);
-        if (middle) pieces.push(`<w:r>${nextRPr}${buildRunContentWithLineBreaks(middle, 'w:t')}</w:r>`);
-        if (after) pieces.push(`<w:r>${slot.rPrXml}${buildRunContentWithLineBreaks(after, 'w:t')}</w:r>`);
-
-        patches.push({ start: rEl.start, end: rEl.end, replacement: pieces.join('') });
-      } else if (!processedRuns.has(rEl)) {
-        processedRuns.add(rEl);
-        const rPr = findChild(rEl, 'w:rPr');
-        if (rPr) {
-          patches.push({
-            start: rPr.start,
-            end: rPr.end,
-            replacement: updateRPrXml(xml.slice(rPr.start, rPr.end), format),
-          });
-        } else {
-          patches.push({
-            start: rEl.openTagEnd,
-            end: rEl.openTagEnd,
-            replacement: updateRPrXml('<w:rPr></w:rPr>', format),
-          });
-        }
-      }
-    }
-
-    if (patches.length === 0) return { xml, changed: false };
+  const { slots, plainText } = collectEditableSlots(pEl, xml);
+  if (range && range.end > range.start && (range.start > 0 || range.end < plainText.length)) {
+    const touched = touchedSlots(slots, plainText, range.start, range.end);
+    if (!touched.length) return { xml, changed: false };
+    const patches = rewriteRuns(xml, touched, range.start, range.end, (slot, text, run) => {
+      const props = updateRPrXml(slot.rPrXml || '<w:rPr/>', format);
+      const content = text === slot.text ? xml.slice(slot.tEl.start, slot.tEl.end) : splitTextTag(slot.tEl, text);
+      return run(content, props);
+    });
     const nextXml = applyXmlPatches(xml, patches);
     assertValidXml(nextXml);
-    return { xml: nextXml, changed: true };
+    return { xml: nextXml, changed: nextXml !== xml };
   }
 
   // Whole-paragraph formatting: update every editable <w:r> AND <w:pPr><w:rPr>
   // (including empty paragraphs so formatting before typing matches Word).
-  const runs = collectDescendants(pEl, (c) => c.name === 'w:r' && Boolean(findChild(c, 'w:t')));
+  const runs = [...new Set(slots.map(slot => slot.rEl))];
   const patches: XmlPatch[] = [];
 
   const pPrPatch = buildPPrRPrPatch(runs.length === 0);
@@ -599,6 +506,7 @@ export function patchParagraphLayout(
   xml: string,
   pEl: XmlElement,
   layout: ParagraphLayoutPatch,
+  styleIds: readonly string[] = [],
 ): { xml: string; changed: boolean } {
   const existingPPr = findChild(pEl, 'w:pPr');
   const rawPPr = existingPPr ? xml.slice(existingPPr.start, existingPPr.end) : '<w:pPr></w:pPr>';
@@ -621,10 +529,10 @@ export function patchParagraphLayout(
 
   if (layout.headingLevel !== undefined) {
     if (layout.headingLevel === 0) {
-      upsertTag('w:pStyle', '<w:pStyle w:val="Normal"/>', true);
+      upsertTag('w:pStyle', `<w:pStyle w:val="${escapeXmlAttr(styleIds[0] ?? 'Normal')}"/>`, true);
       upsertTag('w:outlineLvl', null);
     } else {
-      upsertTag('w:pStyle', `<w:pStyle w:val="Heading${layout.headingLevel}"/>`, true);
+      upsertTag('w:pStyle', `<w:pStyle w:val="${escapeXmlAttr(styleIds[layout.headingLevel] ?? 'Heading' + layout.headingLevel)}"/>`, true);
       upsertTag('w:outlineLvl', `<w:outlineLvl w:val="${layout.headingLevel - 1}"/>`);
     }
   }
@@ -669,23 +577,21 @@ export function patchParagraphLayout(
       delete attrs['w:firstLineChars'];
       delete attrs['w:hanging'];
       delete attrs['w:hangingChars'];
-      const twips = Math.max(0, Math.round(layout.indentFirstLinePt * 20));
-      if (twips > 0) attrs['w:firstLine'] = String(twips);
-      else delete attrs['w:firstLine'];
+      delete attrs['w:firstLine'];
+      const twips = Math.round(layout.indentFirstLinePt * 20);
+      attrs[twips < 0 ? 'w:hanging' : 'w:firstLine'] = String(Math.abs(twips));
     }
     if (layout.indentLeftPt !== undefined) {
       delete attrs['w:leftChars'];
+      delete attrs['w:startChars'];
       delete attrs['w:start'];
-      const twips = Math.max(0, Math.round(layout.indentLeftPt * 20));
-      if (twips > 0) attrs['w:left'] = String(twips);
-      else delete attrs['w:left'];
+      attrs['w:left'] = String(Math.round(layout.indentLeftPt * 20));
     }
     if (layout.indentRightPt !== undefined) {
       delete attrs['w:rightChars'];
+      delete attrs['w:endChars'];
       delete attrs['w:end'];
-      const twips = Math.max(0, Math.round(layout.indentRightPt * 20));
-      if (twips > 0) attrs['w:right'] = String(twips);
-      else delete attrs['w:right'];
+      attrs['w:right'] = String(Math.round(layout.indentRightPt * 20));
     }
     const entries = Object.entries(attrs);
     const rep =
@@ -712,7 +618,7 @@ export function patchParagraphLayout(
 
   let updatedPPr: string;
   if (root.selfClosing) {
-    updatedPPr = `<w:pPr>${toPrepend.join('')}${toAppend.join('')}</w:pPr>`;
+    updatedPPr = `<w:pPr${root.rawAttrs}>${toPrepend.join('')}${toAppend.join('')}</w:pPr>`;
   } else {
     if (toPrepend.length > 0) {
       patches.push({ start: root.openTagEnd, end: root.openTagEnd, replacement: toPrepend.join('') });
@@ -726,6 +632,7 @@ export function patchParagraphLayout(
     updatedPPr = applyXmlPatches(rawPPr, patches);
   }
 
+  updatedPPr = orderedProperties(updatedPPr);
   let nextXml: string;
   if (existingPPr) {
     nextXml = applyXmlPatches(xml, [{ start: existingPPr.start, end: existingPPr.end, replacement: updatedPPr }]);
@@ -755,7 +662,22 @@ function mapHighlightToWordName(val: string): string {
     '#f5d0fe': 'magenta',
     '#e5e7eb': 'lightGray',
   };
-  return hexMap[clean] ?? val;
+  if (hexMap[clean]) return hexMap[clean];
+  const palette: Record<string, number> = {
+    black: 0x000000, blue: 0x0000ff, cyan: 0x00ffff, green: 0x00ff00, magenta: 0xff00ff,
+    red: 0xff0000, yellow: 0xffff00, white: 0xffffff, darkBlue: 0x000080, darkCyan: 0x008080,
+    darkGreen: 0x008000, darkMagenta: 0x800080, darkRed: 0x800000, darkYellow: 0x808000,
+    darkGray: 0x808080, lightGray: 0xc0c0c0,
+  };
+  const names = Object.keys(palette);
+  const name = names.find(key => key.toLowerCase() === clean);
+  if (name) return name;
+  const hex = clean.replace(/^#/, '').replace(/^([a-f\d])([a-f\d])([a-f\d])$/, '$1$1$2$2$3$3');
+  if (!/^[a-f\d]{6}$/.test(hex)) return 'none';
+  const rgb = parseInt(hex, 16);
+  const distance = (key: string) => [0, 8, 16].reduce((sum, shift) =>
+    sum + (((palette[key] >> shift) & 255) - ((rgb >> shift) & 255)) ** 2, 0);
+  return names.reduce((best, key) => distance(key) < distance(best) ? key : best);
 }
 
 function isCjkFontName(name: string): boolean {
@@ -793,7 +715,7 @@ function updateRPrXml(rPrXml: string, format: ParagraphFormatPatch): string {
         patches.push({ start: child.start, end: child.end, replacement: '' });
       }
     }
-    return applyXmlPatches(rPrXml, patches);
+    return orderedProperties(applyXmlPatches(rPrXml, patches));
   }
 
   const handleToggle = (tagName: string, value: boolean | undefined, onXml: string, offXml: string) => {
@@ -826,7 +748,7 @@ function updateRPrXml(rPrXml: string, format: ParagraphFormatPatch): string {
   if (format.color !== undefined) {
     const cleanHex = format.color.replace(/^#/, '').toUpperCase();
     const colorTag =
-      cleanHex === 'AUTO' || cleanHex === ''
+      !/^[0-9A-F]{6}$/.test(cleanHex)
         ? '<w:color w:val="auto"/>'
         : `<w:color w:val="${escapeXmlAttr(cleanHex)}"/>`;
     const existing = findChild(root, 'w:color');
@@ -865,13 +787,18 @@ function updateRPrXml(rPrXml: string, format: ParagraphFormatPatch): string {
     const fn = format.fontFamily.trim();
     const existing = findChild(root, 'w:rFonts');
     const attrs: Record<string, string> = existing ? { ...existing.attrs } : {};
+    delete attrs['w:asciiTheme'];
+    delete attrs['w:hAnsiTheme'];
     if (isCjkFontName(fn)) {
+      delete attrs['w:eastAsiaTheme'];
       attrs['w:eastAsia'] = fn;
       if (!attrs['w:ascii']) attrs['w:ascii'] = fn;
       if (!attrs['w:hAnsi']) attrs['w:hAnsi'] = fn;
     } else {
       attrs['w:ascii'] = fn;
       attrs['w:hAnsi'] = fn;
+      delete attrs['w:cstheme'];
+      delete attrs['w:csTheme'];
       attrs['w:cs'] = fn;
     }
     const fontTag = `<w:rFonts ${Object.entries(attrs)
@@ -886,12 +813,12 @@ function updateRPrXml(rPrXml: string, format: ParagraphFormatPatch): string {
 
   if (toAppend.length > 0) {
     if (root.selfClosing) {
-      return `<w:rPr>${toAppend.join('')}</w:rPr>`;
+      return orderedProperties(appendChildXml(rPrXml, root, toAppend.join('')));
     }
     patches.push({ start: root.closeTagStart, end: root.closeTagStart, replacement: toAppend.join('') });
   }
 
-  return applyXmlPatches(rPrXml, patches);
+  return orderedProperties(applyXmlPatches(rPrXml, patches));
 }
 
 /**
@@ -942,10 +869,20 @@ export function patchDeleteParagraph(
   const pPr = findChild(pEl, 'w:pPr');
   const hasSectPr = Boolean(pPr && findChild(pPr, 'w:sectPr'));
 
-  if (hasSectPr) {
+  const root = parseXml(xml).root;
+  const owner = (node: XmlElement): XmlElement | undefined => {
+    for (const c of node.children) {
+      if (c.start === pEl.start && c.end === pEl.end) return node;
+      if (c.start < pEl.start && c.end > pEl.end) return owner(c);
+    }
+  };
+  const parent = root && owner(root);
+  const lastParagraph = parent && ['w:tc', 'w:hdr', 'w:ftr', 'w:body', 'w:sdtContent'].includes(parent.name)
+    && findChildren(parent, 'w:p').length === 1;
+  if (hasSectPr || lastParagraph) {
     const pPrXml = pPr ? xml.slice(pPr.start, pPr.end) : '';
     const nextXml = applyXmlPatches(xml, [
-      { start: pEl.start, end: pEl.end, replacement: `<w:p>${pPrXml}</w:p>` },
+      { start: pEl.start, end: pEl.end, replacement: `<w:p${pEl.rawAttrs}>${pPrXml}</w:p>` },
     ]);
     assertValidXml(nextXml);
     return { xml: nextXml, clearedOnly: true };
@@ -985,45 +922,33 @@ export function patchCloneTableRow(
     }
   }
 
+  const { grid } = analyzeTableGrid(tblEl);
   const cells = findChildren(parsedRow.root, 'w:tc');
-  for (let cIdx = 0; cIdx < cells.length; cIdx++) {
-    const tc = cells[cIdx];
+  for (const [cIdx, tc] of cells.entries()) {
+    const meta = grid[afterRowIndex][cIdx];
+    const continues = !!meta.vMerge && grid[afterRowIndex + 1]?.some(
+      next => next.gridCol === meta.gridCol && next.colSpan === meta.colSpan && next.vMerge === 'continue',
+    );
     const desiredText = cellTexts?.[cIdx] ?? '';
-
-    // Clear vMerge on cloned cell so it starts cleanly as a normal cell
+    if (continues && desiredText) throw new Error('不能在纵向合并区域的延续单元格中写入文字。');
     const tcPr = findChild(tc, 'w:tcPr');
-    if (tcPr) {
-      const vMerge = findChild(tcPr, 'w:vMerge');
-      if (vMerge) rowPatches.push({ start: vMerge.start, end: vMerge.end, replacement: '' });
+    if (meta.vMerge) {
+      rowPatches.push(applyTcPrPatchToCell(clonedRowXml, tc, { vMerge: continues ? 'continue' : null }));
     }
 
-    const pEls = findChildren(tc, 'w:p');
-    for (let pIdx = 0; pIdx < pEls.length; pIdx++) {
-      const p = pEls[pIdx];
-      if (pIdx > 0) {
-        // Keep only first paragraph in cloned row cell
-        rowPatches.push({ start: p.start, end: p.end, replacement: '' });
-        continue;
-      }
-
-      const pPr = findChild(p, 'w:pPr');
-      const pPrXml = pPr ? clonedRowXml.slice(pPr.start, pPr.end) : '';
-      const firstRun = collectDescendants(p, (n) => n.name === 'w:r')[0];
-      const rPr = firstRun ? findChild(firstRun, 'w:rPr') : undefined;
-      const rPrXml = rPr ? clonedRowXml.slice(rPr.start, rPr.end) : '';
-      const runXml = desiredText
-        ? `<w:r>${rPrXml}${buildRunContentWithLineBreaks(desiredText, 'w:t')}</w:r>`
-        : '';
-
-      rowPatches.push({
-        start: p.start,
-        end: p.end,
-        replacement: `<w:p>${pPrXml}${runXml}</w:p>`,
-      });
-    }
+    // Copy formatting only. Never duplicate images, bookmarks or nested content.
+    const p = findChild(tc, 'w:p');
+    const pPr = p && findChild(p, 'w:pPr');
+    const pPrXml = pPr ? clonedRowXml.slice(pPr.start, pPr.end) : '';
+    const firstRun = p && findChild(p, 'w:r');
+    const rPr = firstRun && findChild(firstRun, 'w:rPr');
+    const rPrXml = rPr ? clonedRowXml.slice(rPr.start, rPr.end) : '';
+    const run = desiredText ? `<w:r>${rPrXml}${buildRunContentWithLineBreaks(desiredText, 'w:t')}</w:r>` : '';
+    rowPatches.push({ start: tcPr?.end ?? tc.openTagEnd, end: tc.closeTagStart, replacement: `<w:p>${pPrXml}${run}</w:p>` });
   }
 
-  clonedRowXml = applyXmlPatches(clonedRowXml, rowPatches);
+  clonedRowXml = applyXmlPatches(clonedRowXml, rowPatches)
+    .replace(/\s+w14:(?:paraId|textId)\s*=\s*(?:"[^"]*"|'[^']*')/g, '');
   assertValidXml(clonedRowXml);
 
   const nextXml = applyXmlPatches(xml, [
@@ -1077,6 +1002,18 @@ export function patchInsertPageBreakAfter(xml: string, refEl: XmlElement): { xml
  * Inserts a genuine Word section break (<w:p><w:pPr><w:sectPr>...) after `refEl`,
  * cloning the body's current page geometry so Windows Word preserves section layout.
  */
+function sectionElements(body: XmlElement) {
+  const sections: XmlElement[] = [];
+  for (const p of storyParagraphs(body)) {
+    const props = findChild(p, 'w:pPr');
+    const sect = props && findChild(props, 'w:sectPr');
+    if (sect) sections.push(sect);
+  }
+  const last = findChild(body, 'w:sectPr');
+  if (last) sections.push(last);
+  return sections;
+}
+
 export function patchInsertSectionBreakAfter(
   xml: string,
   refEl: XmlElement,
@@ -1084,19 +1021,22 @@ export function patchInsertSectionBreakAfter(
 ): { xml: string } {
   const parsedDoc = parseXml(xml);
   const bodyEl = parsedDoc.root ? findChild(parsedDoc.root, 'w:body') : undefined;
-  const bodySect = bodyEl ? findChild(bodyEl, 'w:sectPr') : undefined;
-  const pgSz = bodySect ? findChild(bodySect, 'w:pgSz') : undefined;
-  const pgMar = bodySect ? findChild(bodySect, 'w:pgMar') : undefined;
-  const cols = bodySect ? findChild(bodySect, 'w:cols') : undefined;
-
-  const pgSzXml = pgSz ? xml.slice(pgSz.start, pgSz.end) : '<w:pgSz w:w="11906" w:h="16838"/>';
-  const pgMarXml = pgMar
-    ? xml.slice(pgMar.start, pgMar.end)
-    : '<w:pgMar w:top="1440" w:right="1800" w:bottom="1440" w:left="1800" w:header="851" w:footer="992" w:gutter="0"/>';
-  const colsXml = cols ? xml.slice(cols.start, cols.end) : '';
-
-  const secXml = `<w:p><w:pPr><w:sectPr><w:type w:val="${breakType}"/>${pgSzXml}${pgMarXml}${colsXml}</w:sectPr></w:pPr></w:p>`;
-  const nextXml = applyXmlPatches(xml, [{ start: refEl.end, end: refEl.end, replacement: secXml }]);
+  if (!bodyEl) throw new Error('找不到正文。');
+  const active = sectionElements(bodyEl).find(el => el.start >= refEl.end);
+  const original = active ? xml.slice(active.start, active.end) : '<w:sectPr/>';
+  // The new boundary closes the original section with its current layout.
+  // The break type belongs to the *following* section, including the final one.
+  const root = parseXml(original).root!;
+  const type = findChild(root, 'w:type');
+  const typeXml = `<w:type w:val="${breakType}"/>`;
+  const following = type
+    ? applyXmlPatches(original, [{ start: type.start, end: type.end, replacement: typeXml }])
+    : orderedProperties(appendChildXml(original, root, typeXml));
+  const boundary = `<w:p><w:pPr>${original}</w:pPr></w:p>`;
+  const nextXml = applyXmlPatches(xml, [
+    { start: refEl.end, end: refEl.end, replacement: boundary },
+    { start: active?.start ?? bodyEl.closeTagStart, end: active?.end ?? bodyEl.closeTagStart, replacement: following },
+  ]);
   assertValidXml(nextXml);
   return { xml: nextXml };
 }
@@ -1164,7 +1104,7 @@ export function patchSetTableCellShading(
 
   const clean = fillHex.replace(/^#/, '').toUpperCase();
   const shdTag =
-    clean === 'NONE' || clean === 'AUTO' || clean === ''
+    !/^[0-9A-F]{6}$/.test(clean)
       ? '<w:shd w:val="clear" w:color="auto" w:fill="auto"/>'
       : `<w:shd w:val="clear" w:color="auto" w:fill="${escapeXmlAttr(clean)}"/>`;
 
@@ -1182,7 +1122,7 @@ export function patchSetTableCellShading(
         : applyXmlPatches(rawTcPr, [
             { start: parsed.root.closeTagStart, end: parsed.root.closeTagStart, replacement: shdTag },
           ]);
-    nextXml = applyXmlPatches(xml, [{ start: tcPr.start, end: tcPr.end, replacement: updatedTcPr }]);
+    nextXml = applyXmlPatches(xml, [{ start: tcPr.start, end: tcPr.end, replacement: orderedProperties(updatedTcPr) }]);
   } else {
     nextXml = applyXmlPatches(xml, [
       { start: tc.openTagEnd, end: tc.openTagEnd, replacement: `<w:tcPr>${shdTag}</w:tcPr>` },
@@ -1199,9 +1139,9 @@ export function patchInsertImageAfter(
   widthPx: number,
   heightPx: number,
   alt: string,
+  maxWidthPx: number,
 ): { xml: string } {
-  // Clamp displayed width inside A4 printable width (~560px) while keeping exact aspect ratio
-  const safeW = Math.max(16, Math.min(560, Math.round(widthPx || 320)));
+  const safeW = Math.max(16, Math.min(Math.round(maxWidthPx), Math.round(widthPx || 320)));
   const ratio = heightPx > 0 && widthPx > 0 ? heightPx / widthPx : 0.6;
   const safeH = Math.max(16, Math.round(safeW * ratio));
   const cx = safeW * 9525;
@@ -1227,7 +1167,11 @@ export function patchInsertImageAfter(
     }
   }
 
-  const docPrId = Math.floor(10000 + Math.random() * 80000);
+  const usedIds = new Set(parsedDoc.root
+    ? collectDescendants(parsedDoc.root, n => n.localName === 'docPr').map(n => getAttr(n, 'id'))
+    : []);
+  let docPrId = 1;
+  while (usedIds.has(String(docPrId))) docPrId++;
   const safeAlt = escapeXmlAttr(alt || 'Inserted Image');
   const imgPara =
     `<w:p><w:r><w:drawing>` +
@@ -1259,48 +1203,36 @@ export function patchResolveAllTrackChanges(
   const parsed = parseXml(xml);
   if (!parsed.root) return { xml, count: 0 };
 
-  const targets: XmlElement[] = [];
-  const walk = (node: XmlElement) => {
-    for (const c of node.children) {
-      if (c.name === 'w:ins' || c.name === 'w:del') {
-        targets.push(c);
-      } else {
-        walk(c);
-      }
-    }
-  };
-  walk(parsed.root);
-  if (targets.length === 0) return { xml, count: 0 };
-
+  let count = 0;
+  // Inner revisions must be resolved before an enclosing revision is unwrapped.
   const patches: XmlPatch[] = [];
-  for (const el of targets) {
-    if (mode === 'accept') {
-      if (el.name === 'w:del') {
-        patches.push({ start: el.start, end: el.end, replacement: '' });
+  function walk(node: XmlElement, restoring: boolean) {
+    for (const child of node.children) {
+      if (child.name === 'w:ins' || child.name === 'w:del') {
+        count++;
+        if ((child.name === 'w:ins') !== (mode === 'accept') || child.selfClosing) {
+          patches.push({ start: child.start, end: child.end, replacement: '' });
+          continue;
+        }
+        patches.push({ start: child.start, end: child.openTagEnd, replacement: '' },
+          { start: child.closeTagStart, end: child.end, replacement: '' });
+        walk(child, child.name === 'w:del' || restoring);
+      } else if (restoring && (child.name === 'w:delText' || child.name === 'w:delInstrText')) {
+        patches.push({ start: child.start, end: child.end, replacement: restoreDeletedText(xml.slice(child.start, child.end)) });
       } else {
-        // Unwrap <w:ins> keeping inner runs verbatim
-        const inner = el.selfClosing ? '' : xml.slice(el.openTagEnd, el.closeTagStart);
-        patches.push({ start: el.start, end: el.end, replacement: inner });
-      }
-    } else {
-      if (el.name === 'w:ins') {
-        patches.push({ start: el.start, end: el.end, replacement: '' });
-      } else {
-        // Unwrap <w:del> and convert <w:delText ...> back to <w:t ...>
-        const inner = el.selfClosing
-          ? ''
-          : xml
-              .slice(el.openTagEnd, el.closeTagStart)
-              .replace(/<w:delText\b/g, '<w:t')
-              .replace(/<\/w:delText>/g, '</w:t>');
-        patches.push({ start: el.start, end: el.end, replacement: inner });
+        walk(child, restoring);
       }
     }
   }
-
+  walk(parsed.root, false);
   const nextXml = applyXmlPatches(xml, patches);
   assertValidXml(nextXml);
-  return { xml: nextXml, count: targets.length };
+  return { xml: nextXml, count };
+}
+
+function restoreDeletedText(xml: string) {
+  return xml.replace(/(<\/?w:)del(Text|InstrText)\b/g, (_, prefix, name) =>
+    prefix + (name === 'Text' ? 't' : 'instrText'));
 }
 
 // Keep extension attributes on a split text node. A space in the middle of
@@ -1321,9 +1253,10 @@ export function patchSplitParagraph(
   xml: string,
   pEl: XmlElement,
   offset: number,
+  styleIds: readonly string[] = [],
 ): { xml: string; leftText: string; rightText: string } {
   const ranges = new Map<XmlElement, { start: number; end: number }>();
-  const { plainText } = collectEditableSlots(pEl, xml, ranges);
+  const { plainText, fields } = collectEditableSlots(pEl, xml, ranges);
   const cut = Math.max(0, Math.min(plainText.length, Math.floor(offset)));
   const splitsSurrogatePair = /[\uD800-\uDBFF]/.test(plainText.charAt(cut - 1)) &&
     /[\uDC00-\uDFFF]/.test(plainText.charAt(cut));
@@ -1387,10 +1320,15 @@ export function patchSplitParagraph(
     }
     const style = findChild(pPr, 'w:pStyle');
     const edits: XmlPatch[] = [];
-    if (cut === plainText.length && style && /^(Heading|标题)\d+$/i.test(getAttr(style, 'val') ?? '')) {
-      edits.push({ start: style.start - pPr.start, end: style.end - pPr.start,
-        replacement: '<w:pStyle w:val="Normal"/>' });
-      const level = findChild(pPr, 'w:outlineLvl');
+    const level = findChild(pPr, 'w:outlineLvl');
+    const id = getAttr(style, 'val') ?? '';
+    if (cut === plainText.length && (styleIds.indexOf(id) > 0 ||
+        /^(Heading|标题)\s*\d+$/i.test(id) || Number(getAttr(level, 'val')) < 9)) {
+      const pos = (style?.start ?? pPr.openTagEnd) - pPr.start;
+      edits.push({ start: pos, end: style ? style.end - pPr.start : pos,
+        replacement: `<w:pStyle w:val="${escapeXmlAttr(styleIds[0] ?? 'Normal')}"/>` });
+      const num = findChild(pPr, 'w:numPr');
+      if (num) remove.push(num);
       if (level) remove.push(level);
     }
     for (const el of remove) {
@@ -1412,7 +1350,11 @@ export function patchSplitParagraph(
     const start = pPr?.end ?? pEl.openTagEnd;
     patches.push({ start, end: start, replacement: separator });
   } else {
-    patches.push(splitInside(pEl, separator));
+    const split = splitInside(pEl, separator);
+    if (fields.spans.some(field => split.start > field.start && split.start < field.end)) {
+      throw new Error('无法在域内分段，请将光标移到域的前后。');
+    }
+    patches.push(split);
   }
   const nextXml = applyXmlPatches(xml, patches);
   assertValidXml(nextXml);
@@ -1619,6 +1561,8 @@ function patchTcPrElement(
     widthTwips?: number;
     gridSpan?: number | null;
     vMerge?: 'restart' | 'continue' | null;
+    borders?: string | null;
+    clearShading?: boolean;
   },
 ): string {
   const parsed = parseXml(rawTcPr || '<w:tcPr></w:tcPr>');
@@ -1636,6 +1580,10 @@ function patchTcPrElement(
     }
   };
 
+  if (updates.borders !== undefined) upsert('w:tcBorders', updates.borders);
+  if (updates.clearShading && findChild(root, 'w:shd')) {
+    upsert('w:shd', '<w:shd w:val="clear" w:color="auto" w:fill="auto"/>');
+  }
   if (updates.widthTwips !== undefined) {
     upsert('w:tcW', `<w:tcW w:w="${Math.max(240, Math.round(updates.widthTwips))}" w:type="dxa"/>`);
   }
@@ -1654,12 +1602,12 @@ function patchTcPrElement(
   }
 
   if (root.selfClosing) {
-    return `<w:tcPr>${toPrepend.join('')}</w:tcPr>`;
+    return orderedProperties(appendChildXml(rawTcPr, root, toPrepend.join('')));
   }
   if (toPrepend.length > 0) {
     patches.push({ start: root.openTagEnd, end: root.openTagEnd, replacement: toPrepend.join('') });
   }
-  return applyXmlPatches(rawTcPr, patches);
+  return orderedProperties(applyXmlPatches(rawTcPr, patches));
 }
 
 function applyTcPrPatchToCell(
@@ -1739,7 +1687,8 @@ export function patchResizeTableColumns(
     } else if (tblPr.selfClosing) {
       patches.push({ start: tblPr.start, end: tblPr.end, replacement: `<w:tblPr>${tblWXml}</w:tblPr>` });
     } else {
-      patches.push({ start: tblPr.openTagEnd, end: tblPr.openTagEnd, replacement: tblWXml });
+      const pos = positionForChild(tblPr, 'w:tblW');
+      patches.push({ start: pos, end: pos, replacement: tblWXml });
     }
   } else {
     patches.push({ start: tblEl.openTagEnd, end: tblEl.openTagEnd, replacement: `<w:tblPr>${tblWXml}</w:tblPr>` });
@@ -1973,82 +1922,42 @@ export function patchApplyTablePreset(
   tblEl: XmlElement,
   preset: 'grid' | 'three-line' | 'borderless',
 ): { xml: string } {
-  const bordersXml =
-    preset === 'three-line'
-      ? `<w:tblBorders><w:top w:val="single" w:sz="12" w:space="0" w:color="000000"/><w:bottom w:val="single" w:sz="12" w:space="0" w:color="000000"/><w:left w:val="none" w:sz="0" w:space="0" w:color="auto"/><w:right w:val="none" w:sz="0" w:space="0" w:color="auto"/><w:insideH w:val="none" w:sz="0" w:space="0" w:color="auto"/><w:insideV w:val="none" w:sz="0" w:space="0" w:color="auto"/></w:tblBorders>`
-      : preset === 'borderless'
-        ? `<w:tblBorders><w:top w:val="none" w:sz="0" w:space="0" w:color="auto"/><w:bottom w:val="none" w:sz="0" w:space="0" w:color="auto"/><w:left w:val="none" w:sz="0" w:space="0" w:color="auto"/><w:right w:val="none" w:sz="0" w:space="0" w:color="auto"/><w:insideH w:val="none" w:sz="0" w:space="0" w:color="auto"/><w:insideV w:val="none" w:sz="0" w:space="0" w:color="auto"/></w:tblBorders>`
-        : `<w:tblBorders><w:top w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/><w:bottom w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/><w:left w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/><w:right w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/><w:insideH w:val="single" w:sz="4" w:space="0" w:color="E2E8F0"/><w:insideV w:val="single" w:sz="4" w:space="0" w:color="E2E8F0"/></w:tblBorders>`;
-
+  const border = (side: string) => {
+    const outer = side === 'top' || side === 'bottom';
+    if (preset === 'borderless' || (preset === 'three-line' && !outer)) {
+      return `<w:${side} w:val="none"/>`;
+    }
+    const size = preset === 'three-line' ? 12 : 4;
+    const color = preset === 'three-line' ? '000000' : side.startsWith('inside') ? 'E2E8F0' : 'CBD5E1';
+    return `<w:${side} w:val="single" w:sz="${size}" w:space="0" w:color="${color}"/>`;
+  };
+  const sides = ['top', 'left', 'bottom', 'right', 'insideH', 'insideV'];
+  const bordersXml = `<w:tblBorders>${sides.map(border).join('')}</w:tblBorders>`;
   const patches: XmlPatch[] = [];
   const tblPr = findChild(tblEl, 'w:tblPr');
   if (tblPr) {
-    const existingBorders = findChild(tblPr, 'w:tblBorders');
-    if (existingBorders) {
-      patches.push({ start: existingBorders.start, end: existingBorders.end, replacement: bordersXml });
-    } else if (tblPr.selfClosing) {
-      patches.push({ start: tblPr.start, end: tblPr.end, replacement: `<w:tblPr>${bordersXml}</w:tblPr>` });
-    } else {
-      patches.push({ start: tblPr.closeTagStart, end: tblPr.closeTagStart, replacement: bordersXml });
-    }
+    const props = xml.slice(tblPr.start, tblPr.end);
+    const root = parseXml(props).root!;
+    const old = findChild(root, 'w:tblBorders');
+    const next = old
+      ? applyXmlPatches(props, [{ start: old.start, end: old.end, replacement: bordersXml }])
+      : appendChildXml(props, root, bordersXml);
+    patches.push({ start: tblPr.start, end: tblPr.end, replacement: orderedProperties(next) });
   } else {
     patches.push({ start: tblEl.openTagEnd, end: tblEl.openTagEnd, replacement: `<w:tblPr>${bordersXml}</w:tblPr>` });
   }
 
-  // Update header row cell borders & shading for three-line / reset for grid
-  const rows = findChildren(tblEl, 'w:tr');
-  if (rows.length > 0) {
-    const headerCells = findChildren(rows[0], 'w:tc');
-    for (const tc of headerCells) {
+  // Direct borders on any cell override table borders. Preserve nested tables.
+  for (const [rowIndex, row] of findChildren(tblEl, 'w:tr').entries()) {
+    const header = rowIndex === 0 && preset === 'three-line';
+    const bottom = '<w:tcBorders><w:bottom w:val="single" w:sz="6" w:space="0" w:color="000000"/></w:tcBorders>';
+    for (const tc of findChildren(row, 'w:tc')) {
       const tcPr = findChild(tc, 'w:tcPr');
-      const headerBottomXml =
-        preset === 'three-line'
-          ? '<w:tcBorders><w:bottom w:val="single" w:sz="6" w:space="0" w:color="000000"/></w:tcBorders>'
-          : '';
-      if (tcPr) {
-        const rawTcPr = xml.slice(tcPr.start, tcPr.end);
-        const parsedTcPr = parseXml(rawTcPr);
-        if (parsedTcPr.root) {
-          const innerPatches: XmlPatch[] = [];
-          const existingTcBorders = findChild(parsedTcPr.root, 'w:tcBorders');
-          if (existingTcBorders) {
-            innerPatches.push({
-              start: existingTcBorders.start,
-              end: existingTcBorders.end,
-              replacement: headerBottomXml,
-            });
-          } else if (headerBottomXml && !parsedTcPr.root.selfClosing) {
-            innerPatches.push({
-              start: parsedTcPr.root.closeTagStart,
-              end: parsedTcPr.root.closeTagStart,
-              replacement: headerBottomXml,
-            });
-          }
-          if (preset === 'three-line') {
-            const shd = findChild(parsedTcPr.root, 'w:shd');
-            if (shd) {
-              innerPatches.push({
-                start: shd.start,
-                end: shd.end,
-                replacement: '<w:shd w:val="clear" w:color="auto" w:fill="auto"/>',
-              });
-            }
-          }
-          if (innerPatches.length > 0) {
-            patches.push({
-              start: tcPr.start,
-              end: tcPr.end,
-              replacement: applyXmlPatches(rawTcPr, innerPatches),
-            });
-          }
-        }
-      } else if (headerBottomXml) {
-        patches.push({
-          start: tc.openTagEnd,
-          end: tc.openTagEnd,
-          replacement: `<w:tcPr>${headerBottomXml}</w:tcPr>`,
-        });
-      }
+      if (!header && !(tcPr && findChild(tcPr, 'w:tcBorders'))) continue;
+      patches.push(applyTcPrPatchToCell(xml, tc, {
+        borders: header ? bottom : null,
+        clearShading: header,
+      }));
     }
   }
 
@@ -2082,7 +1991,7 @@ export function patchSetTableCellVerticalAlign(
       : parsed.root.selfClosing
         ? `<w:tcPr>${vAlignTag}</w:tcPr>`
         : applyXmlPatches(raw, [{ start: parsed.root.closeTagStart, end: parsed.root.closeTagStart, replacement: vAlignTag }]);
-    nextXml = applyXmlPatches(xml, [{ start: tcPr.start, end: tcPr.end, replacement: updated }]);
+    nextXml = applyXmlPatches(xml, [{ start: tcPr.start, end: tcPr.end, replacement: orderedProperties(updated) }]);
   } else {
     nextXml = applyXmlPatches(xml, [
       { start: tc.openTagEnd, end: tc.openTagEnd, replacement: `<w:tcPr>${vAlignTag}</w:tcPr>` },
@@ -2166,20 +2075,25 @@ export function patchSetImageWrapMode(
     const cNvXml = cNv ? xml.slice(cNv.start, cNv.end) : '<wp:cNvGraphicFramePr/>';
     const graphicXml = xml.slice(graphic.start, graphic.end);
 
+    const ns = Object.fromEntries(Object.entries(wrapper.attrs)
+      .filter(([name]) => name === 'xmlns' || name.startsWith('xmlns:')));
+    ns['xmlns:wp'] ??= 'http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing';
+    const namespaces = serializeXmlAttrs(ns);
     let replacement: string;
     if (wrapMode === 'inline') {
       replacement =
-        `<wp:inline distT="0" distB="0" distL="0" distR="0">` +
+        `<wp:inline ${namespaces} distT="0" distB="0" distL="0" distR="0">` +
         `${extentXml}${effectExtentXml}${docPrXml}${cNvXml}${graphicXml}</wp:inline>`;
     } else {
       const align =
         wrapMode === 'square-right' ? 'right' : wrapMode === 'top-bottom' ? 'center' : 'left';
-      const wrapEl =
-        wrapMode === 'top-bottom'
+      const wrapEl = wrapMode === 'behind-text' || wrapMode === 'in-front'
+        ? '<wp:wrapNone/>'
+        : wrapMode === 'top-bottom'
           ? '<wp:wrapTopAndBottom/>'
           : '<wp:wrapSquare wrapText="bothSides"/>';
       replacement =
-        `<wp:anchor distT="0" distB="0" distL="114300" distR="114300" simplePos="0" relativeHeight="251658240" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1">` +
+        `<wp:anchor ${namespaces} distT="0" distB="0" distL="114300" distR="114300" simplePos="0" relativeHeight="251658240" behindDoc="${wrapMode === 'behind-text' ? 1 : 0}" locked="0" layoutInCell="1" allowOverlap="1">` +
         `<wp:simplePos x="0" y="0"/>` +
         `<wp:positionH relativeFrom="column"><wp:align>${align}</wp:align></wp:positionH>` +
         `<wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset></wp:positionV>` +
@@ -2225,7 +2139,7 @@ export function patchInsertHyperlinkInParagraph(
   relId: string,
   linkText: string,
 ): { xml: string } {
-  const hlXml = `<w:hyperlink r:id="${escapeXmlAttr(relId)}" w:history="1"><w:r><w:rPr><w:color w:val="2563EB"/><w:u w:val="single"/></w:rPr>${buildTextTag('w:t', linkText)}</w:r></w:hyperlink>`;
+  const hlXml = `<w:hyperlink r:id="${escapeXmlAttr(relId)}" w:history="1" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:r><w:rPr><w:color w:val="2563EB"/><w:u w:val="single"/></w:rPr>${buildTextTag('w:t', linkText)}</w:r></w:hyperlink>`;
   const patch: XmlPatch = pEl.selfClosing
     ? { start: pEl.start, end: pEl.end, replacement: `<${pEl.name}${pEl.rawAttrs}>${hlXml}</${pEl.name}>` }
     : { start: pEl.closeTagStart, end: pEl.closeTagStart, replacement: hlXml };
@@ -2285,39 +2199,6 @@ export function patchRemoveCommentAnchors(xml: string, commentId: string): { xml
   assertValidXml(nextXml);
   return { xml: nextXml };
 }
-
-const SECTPR_AFTER_PGSZ = new Set([
-  'w:pgMar',
-  'w:paperSrc',
-  'w:pgBorders',
-  'w:lnNumType',
-  'w:pgNumType',
-  'w:cols',
-  'w:formProt',
-  'w:vAlign',
-  'w:noEndnote',
-  'w:titlePg',
-  'w:textDirection',
-  'w:bidi',
-  'w:rtlGutter',
-  'w:docGrid',
-]);
-
-const SECTPR_AFTER_PGMAR = new Set([
-  'w:paperSrc',
-  'w:pgBorders',
-  'w:lnNumType',
-  'w:pgNumType',
-  'w:cols',
-  'w:formProt',
-  'w:vAlign',
-  'w:noEndnote',
-  'w:titlePg',
-  'w:textDirection',
-  'w:bidi',
-  'w:rtlGutter',
-  'w:docGrid',
-]);
 
 function serializeXmlAttrs(attrs: Record<string, string>): string {
   return Object.entries(attrs)
@@ -2398,17 +2279,16 @@ function patchSingleSectPrXml(rawSectPr: string, patch: Partial<PageSetup>): str
 
   let pgMarXml: string | null = null;
   if (touchMargins || marginsClamped) {
-    const attrs: Record<string, string> = existingPgMar
-      ? { ...existingPgMar.attrs }
-      : {
-          'w:top': String(Math.round(cur.marginTopPt * 20)),
-          'w:right': String(Math.round(cur.marginRightPt * 20)),
-          'w:bottom': String(Math.round(cur.marginBottomPt * 20)),
-          'w:left': String(Math.round(cur.marginLeftPt * 20)),
-          'w:header': '851',
-          'w:footer': '992',
-          'w:gutter': '0',
-        };
+    const attrs: Record<string, string> = {
+      'w:top': String(Math.round(cur.marginTopPt * 20)),
+      'w:right': String(Math.round(cur.marginRightPt * 20)),
+      'w:bottom': String(Math.round(cur.marginBottomPt * 20)),
+      'w:left': String(Math.round(cur.marginLeftPt * 20)),
+      'w:header': '851',
+      'w:footer': '992',
+      'w:gutter': '0',
+      ...existingPgMar?.attrs,
+    };
     if (patch.marginTopPt !== undefined || marginsClamped) attrs['w:top'] = String(Math.round(nextTop * 20));
     if (patch.marginRightPt !== undefined || marginsClamped) attrs['w:right'] = String(Math.round(nextRight * 20));
     if (patch.marginBottomPt !== undefined || marginsClamped) attrs['w:bottom'] = String(Math.round(nextBottom * 20));
@@ -2443,93 +2323,23 @@ function patchSingleSectPrXml(rawSectPr: string, patch: Partial<PageSetup>): str
     colsXml = `<w:cols ${serializeXmlAttrs(attrs)}/>`;
   }
 
-  const SECTPR_AFTER_PGNUM = new Set([
-    'w:cols',
-    'w:formProt',
-    'w:vAlign',
-    'w:noEndnote',
-    'w:titlePg',
-    'w:textDirection',
-    'w:bidi',
-    'w:rtlGutter',
-    'w:docGrid',
-  ]);
-  const SECTPR_AFTER_COLS = new Set([
-    'w:formProt',
-    'w:vAlign',
-    'w:noEndnote',
-    'w:titlePg',
-    'w:textDirection',
-    'w:bidi',
-    'w:rtlGutter',
-    'w:docGrid',
-  ]);
-  const SECTPR_AFTER_TITLEPG = new Set([
-    'w:textDirection',
-    'w:bidi',
-    'w:rtlGutter',
-    'w:docGrid',
-  ]);
-
-  if (sectRoot.selfClosing) {
-    const titleTag = touchTitlePg && patch.differentFirstPage ? '<w:titlePg/>' : '';
-    return `<w:sectPr>${pgSzXml ?? ''}${pgMarXml ?? ''}${pgNumXml ?? ''}${colsXml ?? ''}${titleTag}</w:sectPr>`;
+  const properties = [
+    [existingPgSz, pgSzXml],
+    [existingPgMar, pgMarXml],
+    [existingPgNumType, pgNumXml],
+    [existingCols, colsXml],
+    [existingTitlePg, touchTitlePg ? (patch.differentFirstPage ? '<w:titlePg/>' : '') : null],
+  ] as const;
+  let added = '';
+  for (const [node, replacement] of properties) {
+    if (replacement === null) continue;
+    if (node) sectPatches.push({ start: node.start, end: node.end, replacement });
+    else added += replacement;
   }
-
-  const insertAtPos = new Map<number, string>();
-  const addInsertion = (pos: number, chunk: string) => {
-    insertAtPos.set(pos, (insertAtPos.get(pos) ?? '') + chunk);
-  };
-  if (pgSzXml) {
-    if (existingPgSz) {
-      sectPatches.push({ start: existingPgSz.start, end: existingPgSz.end, replacement: pgSzXml });
-    } else {
-      const anchor = sectRoot.children.find((c) => SECTPR_AFTER_PGSZ.has(c.name));
-      addInsertion(anchor ? anchor.start : sectRoot.closeTagStart, pgSzXml);
-    }
-  }
-  if (pgMarXml) {
-    if (existingPgMar) {
-      sectPatches.push({ start: existingPgMar.start, end: existingPgMar.end, replacement: pgMarXml });
-    } else if (existingPgSz) {
-      addInsertion(existingPgSz.end, pgMarXml);
-    } else {
-      const anchor = sectRoot.children.find((c) => SECTPR_AFTER_PGMAR.has(c.name));
-      addInsertion(anchor ? anchor.start : sectRoot.closeTagStart, pgMarXml);
-    }
-  }
-  if (pgNumXml) {
-    if (existingPgNumType) {
-      sectPatches.push({ start: existingPgNumType.start, end: existingPgNumType.end, replacement: pgNumXml });
-    } else {
-      const anchor = sectRoot.children.find((c) => SECTPR_AFTER_PGNUM.has(c.name));
-      addInsertion(anchor ? anchor.start : sectRoot.closeTagStart, pgNumXml);
-    }
-  }
-  if (colsXml) {
-    if (existingCols) {
-      sectPatches.push({ start: existingCols.start, end: existingCols.end, replacement: colsXml });
-    } else {
-      const anchor = sectRoot.children.find((c) => SECTPR_AFTER_COLS.has(c.name));
-      addInsertion(anchor ? anchor.start : sectRoot.closeTagStart, colsXml);
-    }
-  }
-  if (touchTitlePg) {
-    if (patch.differentFirstPage) {
-      if (!existingTitlePg) {
-        const anchor = sectRoot.children.find((c) => SECTPR_AFTER_TITLEPG.has(c.name));
-        addInsertion(anchor ? anchor.start : sectRoot.closeTagStart, '<w:titlePg/>');
-      } else {
-        sectPatches.push({ start: existingTitlePg.start, end: existingTitlePg.end, replacement: '<w:titlePg/>' });
-      }
-    } else if (existingTitlePg) {
-      sectPatches.push({ start: existingTitlePg.start, end: existingTitlePg.end, replacement: '' });
-    }
-  }
-  for (const [pos, chunk] of insertAtPos.entries()) {
-    sectPatches.push({ start: pos, end: pos, replacement: chunk });
-  }
-  return applyXmlPatches(rawSectPr, sectPatches);
+  // The same property order applies to existing, missing and self-closing sections.
+  if (added && sectRoot.selfClosing) return orderedProperties(appendChildXml(rawSectPr, sectRoot, added));
+  if (added) sectPatches.push({ start: sectRoot.closeTagStart, end: sectRoot.closeTagStart, replacement: added });
+  return orderedProperties(applyXmlPatches(rawSectPr, sectPatches));
 }
 
 /**
@@ -2540,24 +2350,19 @@ function patchSingleSectPrXml(rawSectPr: string, patch: Partial<PageSetup>): str
 export function patchPageSetup(
   xml: string,
   patch: Partial<PageSetup>,
-  options?: { sectionIndex?: number; applyToAllSections?: boolean },
+  options?: { sectionIndex?: number; applyToAllSections?: boolean; continueNumbering?: boolean },
 ): { xml: string; changed: boolean } {
   const parsedDoc = parseXml(xml);
   if (!parsedDoc.root) return { xml, changed: false };
   const bodyEl = findChild(parsedDoc.root, 'w:body');
   if (!bodyEl) return { xml, changed: false };
 
-  const allSectPrs: XmlElement[] = [];
-  for (const child of bodyEl.children) {
-    if (child.name === 'w:p') {
-      const pPr = findChild(child, 'w:pPr');
-      const pSect = pPr ? findChild(pPr, 'w:sectPr') : undefined;
-      if (pSect) allSectPrs.push(pSect);
-    }
-  }
-  const bodySectPr = findChild(bodyEl, 'w:sectPr');
-  if (bodySectPr) allSectPrs.push(bodySectPr);
+  const allSectPrs = sectionElements(bodyEl);
 
+  if (!findChild(bodyEl, 'w:sectPr') && allSectPrs.length &&
+      (options?.applyToAllSections || options?.sectionIndex === undefined || options.sectionIndex === allSectPrs.length)) {
+    return patchPageSetup(appendChildXml(xml, bodyEl, '<w:sectPr/>'), patch, options);
+  }
   if (allSectPrs.length === 0) {
     const created = patchSingleSectPrXml('<w:sectPr></w:sectPr>', patch);
     if (created === '<w:sectPr></w:sectPr>') return { xml, changed: false };
@@ -2582,7 +2387,9 @@ export function patchPageSetup(
   const patches: XmlPatch[] = [];
   for (const sectEl of targets) {
     const raw = xml.slice(sectEl.start, sectEl.end);
-    const updated = patchSingleSectPrXml(raw, patch);
+    // One document-wide starting number must not restart every section.
+    const local = options?.continueNumbering && sectEl !== targets[0] ? { ...patch, pageNumberStart: 0 } : patch;
+    const updated = patchSingleSectPrXml(raw, local);
     if (updated !== raw) {
       patches.push({ start: sectEl.start, end: sectEl.end, replacement: updated });
     }
@@ -2594,48 +2401,29 @@ export function patchPageSetup(
   return { xml: nextXml, changed: true };
 }
 
-/**
- * Ensures the target <w:sectPr> (or body's main <w:sectPr>) contains a default
- * <w:footerReference w:type="default" r:id="..."/> pointing to `relId`.
- */
-export function patchEnsureFooterReference(
-  xml: string,
-  relId: string,
-  sectionIndex?: number,
-): { xml: string; existingRelId?: string } {
-  const parsedDoc = parseXml(xml);
-  const bodyEl = parsedDoc.root ? findChild(parsedDoc.root, 'w:body') : undefined;
-  if (!bodyEl) return { xml };
+export type FooterVariant = 'default' | 'even' | 'first';
 
-  const allSectPrs: XmlElement[] = [];
-  for (const child of bodyEl.children) {
-    if (child.name === 'w:p') {
-      const pPr = findChild(child, 'w:pPr');
-      const pSect = pPr ? findChild(pPr, 'w:sectPr') : undefined;
-      if (pSect) allSectPrs.push(pSect);
-    }
+/** Set only the references that must change. Inherited parts stay linked where possible. */
+export function patchFooterReference(
+  xml: string, sectionIndex: number, variant: FooterVariant, relId: string,
+): string {
+  const root = parseXml(xml).root;
+  const body = root && findChild(root, 'w:body');
+  if (!body) throw new Error('找不到正文。');
+  const sections = sectionElements(body);
+  if (!findChild(body, 'w:sectPr') && sectionIndex === sections.length) {
+    return patchFooterReference(appendChildXml(xml, body, '<w:sectPr/>'), sectionIndex, variant, relId);
   }
-  const bodySect = findChild(bodyEl, 'w:sectPr');
-  if (bodySect) allSectPrs.push(bodySect);
-  const targetSect =
-    sectionIndex !== undefined && allSectPrs[sectionIndex]
-      ? allSectPrs[sectionIndex]
-      : allSectPrs[allSectPrs.length - 1];
-  if (!targetSect) return { xml };
-
-  const existingFooterRef = findChildren(targetSect, 'w:footerReference').find(
-    (ref) => (getAttr(ref, 'type') ?? 'default').toLowerCase() === 'default',
-  );
-  if (existingFooterRef) {
-    return { xml, existingRelId: getAttr(existingFooterRef, 'id') };
-  }
-
-  const tag = `<w:footerReference w:type="default" r:id="${escapeXmlAttr(relId)}"/>`;
-  const nextXml = targetSect.selfClosing
-    ? applyXmlPatches(xml, [{ start: targetSect.start, end: targetSect.end, replacement: `<w:sectPr>${tag}</w:sectPr>` }])
-    : applyXmlPatches(xml, [{ start: targetSect.openTagEnd, end: targetSect.openTagEnd, replacement: tag }]);
-  assertValidXml(nextXml);
-  return { xml: nextXml };
+  const section = sections[sectionIndex];
+  if (!section) throw new Error('找不到指定分节。');
+  const existing = findChildren(section, 'w:footerReference')
+    .find(ref => (getAttr(ref, 'type') ?? 'default') === variant);
+  if (existing && getAttr(existing, 'id') === relId) return xml;
+  const ns = root?.attrs['xmlns:r'] ? '' : ' xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"';
+  const tag = `<w:footerReference w:type="${variant}" r:id="${escapeXmlAttr(relId)}"${ns}/>`;
+  if (section.selfClosing) return appendChildXml(xml, section, tag);
+  const start = existing?.start ?? positionForChild(section, 'w:footerReference');
+  return applyXmlPatches(xml, [{ start, end: existing?.end ?? start, replacement: tag }]);
 }
 
 /**
@@ -2653,22 +2441,9 @@ export function patchFooterPageNumbers(
   const parsed = parseXml(footerXml);
   if (!parsed.root) return { xml: footerXml, changed: false };
 
-  const isPageNumberParagraph = (pEl: XmlElement) => {
-    const instrs = collectDescendants(pEl, (n) => n.name === 'w:instrText').map((n) => n.directText);
-    const simpleInstrs = collectDescendants(pEl, (n) => n.name === 'w:fldSimple').map((n) => getAttr(n, 'instr') ?? '');
-    return [...instrs, ...simpleInstrs].some((s) => /\bPAGE\b/i.test(s));
-  };
-
-  const pEls = findChildren(parsed.root, 'w:p');
-  const existingPn = pEls.find(isPageNumberParagraph);
-
-  if (!options.enabled) {
-    if (!existingPn) return { xml: footerXml, changed: false };
-    const replacement = pEls.length === 1 ? '<w:p/>' : '';
-    const nextXml = applyXmlPatches(footerXml, [{ start: existingPn.start, end: existingPn.end, replacement }]);
-    assertValidXml(nextXml);
-    return { xml: nextXml, changed: true };
-  }
+  const pEls = storyParagraphs(parsed.root);
+  const numbered = pEls.filter(p => paragraphFields(p).pageSpans.length);
+  if (!options.enabled && !numbered.length) return { xml: footerXml, changed: false };
 
   const align =
     options.position === 'bottom-left' ? 'left' : options.position === 'bottom-right' ? 'right' : 'center';
@@ -2698,15 +2473,68 @@ export function patchFooterPageNumbers(
   }
 
   const newPXml = `<w:p><w:pPr><w:jc w:val="${align}"/></w:pPr>${runsXml}</w:p>`;
-  let nextXml: string;
-  if (existingPn) {
-    nextXml = applyXmlPatches(footerXml, [{ start: existingPn.start, end: existingPn.end, replacement: newPXml }]);
-  } else if (parsed.root.selfClosing) {
-    nextXml = footerXml.replace(/\/>$/, `>${newPXml}</${parsed.root.name}>`);
-  } else {
-    nextXml = applyXmlPatches(footerXml, [
-      { start: parsed.root.closeTagStart, end: parsed.root.closeTagStart, replacement: newPXml },
-    ]);
+  const patches: XmlPatch[] = [];
+  for (const [i, p] of numbered.entries()) {
+    // A custom footer may also contain logos, labels, references and hyperlinks.
+    // Remove only page field leaves, never a whole mixed paragraph or control.
+    let fragment = footerXml.slice(p.start, p.end);
+    const el = parseXml(fragment).root!;
+    const { fields: { pageSpans }, slots } = collectEditableSlots(el, fragment);
+    const removals: XmlPatch[] = [];
+    const labels = new Set<XmlElement>();
+    // Match only the adjacent label runs emitted by the two page-of-total
+    // presets. Other text in the same footer (including slashes) is unrelated.
+    for (const [k, page] of pageSpans.entries()) {
+      const total = pageSpans[k + 1];
+      if (page.kind !== 'page' || total?.kind !== 'numpages') continue;
+      const middle = slots.filter(s => s.tEl.start >= page.end && s.tEl.end <= total.start);
+      if (middle.length !== 1) continue;
+      if (middle[0].text.trim() === '/') {
+        labels.add(middle[0].tEl);
+      } else if (middle[0].text.replace(/\s/g, '') === '页/共') {
+        const before = slots.filter(s => s.tEl.end <= page.start).at(-1);
+        const after = slots.find(s => s.tEl.start >= total.end);
+        if (before?.text.trim() === '第' && after?.text.trim() === '页') {
+          labels.add(before.tEl);
+          labels.add(middle[0].tEl);
+          labels.add(after.tEl);
+        }
+      }
+    }
+    const inside = (node: XmlElement) => labels.has(node) ||
+      pageSpans.some(f => node.start >= f.start && node.end <= f.end);
+    let inserted = false;
+    function strip(node: XmlElement) {
+      for (const child of node.children) {
+        const run = child.name === 'w:r';
+        const simple = child.name === 'w:fldSimple';
+        const content = run ? child.children.filter(c => c.name !== 'w:rPr') : [];
+        const removeRun = content.length > 0 && content.every(inside);
+        if (removeRun || ((simple || node.name === 'w:r') && inside(child))) {
+          const replaceHere = i === 0 && options.enabled && !inserted && (simple || run);
+          removals.push({ start: child.start, end: child.end, replacement: replaceHere ? runsXml : '' });
+          if (replaceHere) inserted = true;
+        } else if (child.name !== 'w:pPr' && child.name !== 'w:rPr' &&
+          (pageSpans.some(f => child.start < f.end && child.end > f.start) ||
+            [...labels].some(label => child.start <= label.start && child.end >= label.end))) {
+          strip(child);
+        }
+      }
+    }
+    strip(el);
+    fragment = applyXmlPatches(fragment, removals);
+    if (i === 0 && options.enabled) {
+      fragment = patchParagraphLayout(fragment, parseXml(fragment).root!, { align }).xml;
+      if (!inserted) fragment = appendChildXml(fragment, parseXml(fragment).root!, runsXml);
+    }
+    patches.push({ start: p.start, end: p.end, replacement: fragment });
+  }
+  let nextXml = applyXmlPatches(footerXml, patches);
+  if (!numbered.length && options.enabled) {
+    const blank = pEls.find(p => !p.children.length);
+    nextXml = blank
+      ? applyXmlPatches(footerXml, [{ start: blank.start, end: blank.end, replacement: newPXml }])
+      : appendChildXml(footerXml, parsed.root, newPXml);
   }
   assertValidXml(nextXml);
   return { xml: nextXml, changed: nextXml !== footerXml };
@@ -2754,54 +2582,8 @@ function spliceRunsIntoParagraph(
     return nextXml;
   }
 
-  const patches: XmlPatch[] = [];
-  let inserted = false;
-
-  for (const slot of slots) {
-    const overlaps =
-      e > s
-        ? slot.charEnd > s && slot.charStart < e
-        : s >= slot.charStart && s <= slot.charEnd && !inserted;
-    if (!overlaps) continue;
-
-    const rEl = slot.rEl;
-    const isDirectCleanRun =
-      pEl.children.includes(rEl) &&
-      rEl.children.every((c) => c.name === 'w:rPr' || c.name === 'w:t');
-
-    const localStart = Math.max(0, Math.min(slot.text.length, s - slot.charStart));
-    const localEnd = Math.max(localStart, Math.min(slot.text.length, e - slot.charStart));
-    const before = slot.text.slice(0, localStart);
-    const after = slot.text.slice(localEnd);
-
-    if (isDirectCleanRun) {
-      const pieces: string[] = [];
-      if (before) pieces.push(`<w:r>${slot.rPrXml}${buildRunContentWithLineBreaks(before, 'w:t')}</w:r>`);
-      if (!inserted) {
-        pieces.push(runsXml);
-        inserted = true;
-      }
-      if (after) pieces.push(`<w:r>${slot.rPrXml}${buildRunContentWithLineBreaks(after, 'w:t')}</w:r>`);
-      patches.push({ start: rEl.start, end: rEl.end, replacement: pieces.join('') });
-    } else {
-      // Fallback for runs inside hyperlinks/ins/drawings: trim selected text and insert runs after run
-      patches.push({
-        start: slot.tEl.start,
-        end: slot.tEl.end,
-        replacement: buildRunContentWithLineBreaks(before + after, 'w:t'),
-      });
-      if (!inserted) {
-        const anchorEnd = pEl.children.includes(rEl) ? rEl.end : pEl.closeTagStart;
-        patches.push({ start: anchorEnd, end: anchorEnd, replacement: runsXml });
-        inserted = true;
-      }
-    }
-  }
-
-  if (!inserted) {
-    patches.push({ start: pEl.closeTagStart, end: pEl.closeTagStart, replacement: runsXml });
-  }
-
+  const touched = touchedSlots(slots, plainText, s, e);
+  const patches = rewriteRuns(xml, touched, s, e, slot => slot === touched[0] ? runsXml : '');
   const nextXml = applyXmlPatches(xml, patches);
   assertValidXml(nextXml);
   return nextXml;
@@ -2819,16 +2601,26 @@ export function patchPasteRichContent(
   endOffset: number | undefined,
   paragraphs: RichPasteParagraph[],
   allowMultiParagraph = true,
+  styleIds: readonly string[] = [],
 ): { xml: string; addedParagraphs: number; focusOffset: number; insertedSummary: string } {
   const validParas = paragraphs
-    .map((p) => ({ ...p, runs: p.runs.filter((r) => r.text.length > 0) }))
+    .map(p => ({ ...p, runs: p.runs.map(r => ({ ...r, text: cleanXmlText(r.text) })).filter(r => r.text.length > 0) }))
     .filter((p) => p.runs.length > 0 || paragraphs.length > 1);
   if (validParas.length === 0) {
     return { xml, addedParagraphs: 0, focusOffset: offset, insertedSummary: '' };
   }
 
   const baseRPrXml = getParagraphDefaultRPrXml(pEl, xml);
-  const s = Math.max(0, offset);
+  const length = collectEditableSlots(pEl, xml).plainText.length;
+  const s = Math.max(0, Math.min(offset, length));
+  function applyPastedLayout(source: string, pos: number, para: RichPasteParagraph) {
+    if (para.headingLevel === undefined && !para.align) return source;
+    const root = parseXml(source).root!;
+    const target = collectDescendants(root, n => n.name === 'w:p' && n.start === pos)[0];
+    return target ? patchParagraphLayout(source, target, {
+      headingLevel: para.headingLevel, align: para.align,
+    }, styleIds).xml : source;
+  }
   const e = endOffset !== undefined ? Math.max(s, endOffset) : s;
 
   if (validParas.length === 1 || !allowMultiParagraph) {
@@ -2838,7 +2630,8 @@ export function patchPasteRichContent(
       mergedRuns.push(...p.runs);
     });
     const runsXml = buildRichRunsXml(mergedRuns, baseRPrXml);
-    const nextXml = spliceRunsIntoParagraph(xml, pEl, s, e, runsXml);
+    let nextXml = spliceRunsIntoParagraph(xml, pEl, s, e, runsXml);
+    if (s === 0 && e >= length) nextXml = applyPastedLayout(nextXml, pEl.start, validParas[0]);
     const plainInserted = mergedRuns.map((r) => r.text).join('');
     return {
       xml: nextXml,
@@ -2864,7 +2657,7 @@ export function patchPasteRichContent(
   if (!trimmedPEl) throw new Error('Target paragraph not found during rich paste');
 
   // 2) Split trimmedPEl at offset s into leftHalf + rightHalf
-  const splitRes = patchSplitParagraph(workXml, trimmedPEl, s);
+  const splitRes = patchSplitParagraph(workXml, trimmedPEl, s, styleIds);
   workXml = splitRes.xml;
 
   // Locate leftHalf (at pEl.start) and rightHalf (immediately following sibling <w:p>)
@@ -2888,16 +2681,18 @@ export function patchPasteRichContent(
 
   // Build clean middle paragraphs inheriting base paragraph layout + pasted heading/alignment
   const basePPr = findChild(leftP, 'w:pPr');
-  const basePPrXml = basePPr ? workXml.slice(basePPr.start, basePPr.end) : '';
+  const basePPrXml = basePPr ? applyXmlPatches(workXml.slice(basePPr.start, basePPr.end), basePPr.children
+    .filter(c => ['w:sectPr', 'w:pageBreakBefore', 'w:pPrChange'].includes(c.name))
+    .map(c => ({ start: c.start - basePPr.start, end: c.end - basePPr.start, replacement: '' }))) : '';
   const buildStyledParaXml = (para: RichPasteParagraph): string => {
     let paraXml = `<w:p>${basePPrXml}${buildRichRunsXml(para.runs, baseRPrXml)}</w:p>`;
-    if (para.align !== undefined || (para.headingLevel !== undefined && para.headingLevel > 0)) {
+    if (para.align !== undefined || para.headingLevel !== undefined) {
       const parsedOne = parseXml(paraXml);
       if (parsedOne.root) {
         paraXml = patchParagraphLayout(paraXml, parsedOne.root, {
           align: para.align,
           headingLevel: para.headingLevel,
-        }).xml;
+        }, styleIds).xml;
       }
     }
     return paraXml;
@@ -2937,7 +2732,14 @@ export function patchPasteRichContent(
     }
   }
 
-  const nextXml = applyXmlPatches(workXml, finalPatches);
+  let nextXml = applyXmlPatches(workXml, finalPatches);
+  if (e >= length && (lastPara.headingLevel !== undefined || lastPara.align)) {
+    const root = parseXml(nextXml).root!;
+    const candidates = collectDescendants(root, n => n.name === 'w:p' && n.start >= leftP.start);
+    const last = candidates[validParas.length - 1];
+    if (last) nextXml = applyPastedLayout(nextXml, last.start, lastPara);
+  }
+  if (s === 0) nextXml = applyPastedLayout(nextXml, leftP.start, validParas[0]);
   assertValidXml(nextXml);
   const summary = validParas.map((p) => p.runs.map((r) => r.text).join('')).join(' / ').slice(0, 48);
   return {
@@ -3157,7 +2959,15 @@ export function patchEnsureParagraphBookmark(
     return { xml, bookmarkName: getAttr(existing, 'name')! };
   }
   const bmId = findNextBookmarkId(xml);
-  const safeName = preferredName.replace(/[^A-Za-z0-9_]/g, '_').slice(0, 38) || `_Ref_${bmId}`;
+  const base = preferredName.replace(/[^A-Za-z0-9_]/g, '_').slice(0, 38) || `_Ref_${bmId}`;
+  const root = parseXml(xml).root!;
+  const used = new Set(collectDescendants(root, n => n.name === 'w:bookmarkStart')
+    .map(n => getAttr(n, 'name')?.toLowerCase()));
+  let safeName = base;
+  for (let suffix = 2; used.has(safeName.toLowerCase()); suffix++) {
+    const tail = '_' + suffix;
+    safeName = base.slice(0, 40 - tail.length) + tail;
+  }
   const startTag = `<w:bookmarkStart w:id="${bmId}" w:name="${escapeXmlAttr(safeName)}"/>`;
   const endTag = `<w:bookmarkEnd w:id="${bmId}"/>`;
   if (pEl.selfClosing) {
@@ -3184,7 +2994,7 @@ export function patchEnsureParagraphBookmark(
 export function patchInsertOrUpdateToc(
   xml: string,
   entries: Array<{ level: number; text: string; bookmarkName: string; pageLabel: string }>,
-  options: { title: string; maxLevel: number; insertAfterEl?: XmlElement },
+  options: { title: string; maxLevel: number; widthPt: number; insertAfterEl?: XmlElement },
 ): { xml: string; updatedExisting: boolean } {
   const parsed = parseXml(xml);
   const bodyEl = parsed.root ? findChild(parsed.root, 'w:body') : undefined;
@@ -3197,8 +3007,8 @@ export function patchInsertOrUpdateToc(
   });
 
   const titleP =
-    `<w:p><w:pPr><w:jc w:val="center"/><w:spacing w:before="120" w:after="160"/></w:pPr>` +
-    `<w:r><w:rPr><w:b/><w:sz w:val="28"/><w:szCs w:val="28"/><w:color w:val="1E293B"/></w:rPr>` +
+    `<w:p><w:pPr><w:spacing w:before="120" w:after="160"/><w:jc w:val="center"/></w:pPr>` +
+    `<w:r><w:rPr><w:b/><w:color w:val="1E293B"/><w:sz w:val="28"/><w:szCs w:val="28"/></w:rPr>` +
     `${buildTextTag('w:t', options.title)}</w:r></w:p>`;
 
   const entryPs = entries.map((entry, idx) => {
@@ -3213,12 +3023,12 @@ export function patchInsertOrUpdateToc(
     const fieldEnd = idx === entries.length - 1 ? `<w:r><w:fldChar w:fldCharType="end"/></w:r>` : '';
     const linkRun =
       `<w:hyperlink w:anchor="${escapeXmlAttr(entry.bookmarkName)}" w:history="1">` +
-      `<w:r><w:rPr>${boldTag}<w:sz w:val="21"/><w:szCs w:val="21"/><w:color w:val="1D4ED8"/></w:rPr>` +
+      `<w:r><w:rPr>${boldTag}<w:color w:val="1D4ED8"/><w:sz w:val="21"/><w:szCs w:val="21"/></w:rPr>` +
       `${buildTextTag('w:t', entry.text)}</w:r>` +
-      `<w:r><w:rPr><w:sz w:val="19"/><w:szCs w:val="19"/><w:color w:val="94A3B8"/></w:rPr>` +
-      `${buildTextTag('w:t', `  ······  ${entry.pageLabel}`)}</w:r>` +
+      `<w:r><w:rPr><w:color w:val="94A3B8"/><w:sz w:val="19"/><w:szCs w:val="19"/></w:rPr>` +
+      `<w:tab/>${buildTextTag('w:t', entry.pageLabel)}</w:r>` +
       `</w:hyperlink>`;
-    return `<w:p><w:pPr><w:ind w:left="${indentTwips}"/><w:spacing w:before="40" w:after="60"/></w:pPr>${fieldStart}${linkRun}${fieldEnd}</w:p>`;
+    return `<w:p><w:pPr><w:tabs><w:tab w:val="right" w:leader="dot" w:pos="${Math.round(options.widthPt * 20)}"/></w:tabs><w:spacing w:before="40" w:after="60"/><w:ind w:left="${indentTwips}"/></w:pPr>${fieldStart}${linkRun}${fieldEnd}</w:p>`;
   });
 
   const emptyHint =
@@ -3260,11 +3070,11 @@ export function patchInsertCaptionAfter(
   const bmName = `_Ref_Caption_${seqField}_${bmId}`;
   const cleanTitle = title.trim();
   const captionLabel = cleanTitle ? `${prefix} ${seqNum} ${cleanTitle}` : `${prefix} ${seqNum}`;
-  const rPr = '<w:rPr><w:b/><w:sz w:val="20"/><w:szCs w:val="20"/><w:color w:val="334155"/></w:rPr>';
-  const titleRPr = '<w:rPr><w:sz w:val="20"/><w:szCs w:val="20"/><w:color w:val="334155"/></w:rPr>';
+  const rPr = '<w:rPr><w:b/><w:color w:val="334155"/><w:sz w:val="20"/><w:szCs w:val="20"/></w:rPr>';
+  const titleRPr = '<w:rPr><w:color w:val="334155"/><w:sz w:val="20"/><w:szCs w:val="20"/></w:rPr>';
 
   const captionXml =
-    `<w:p><w:pPr><w:jc w:val="center"/><w:spacing w:before="80" w:after="120"/></w:pPr>` +
+    `<w:p><w:pPr><w:spacing w:before="80" w:after="120"/><w:jc w:val="center"/></w:pPr>` +
     `<w:bookmarkStart w:id="${bmId}" w:name="${bmName}"/>` +
     `<w:r>${rPr}${buildTextTag('w:t', `${prefix} `)}</w:r>` +
     `<w:r>${rPr}<w:fldChar w:fldCharType="begin"/></w:r>` +
@@ -3333,10 +3143,9 @@ export function patchParagraphNumPr(
     return { xml: nextXml, changed: nextXml !== xml };
   }
   if (pPr) {
-    const pStyle = findChild(pPr, 'w:pStyle');
-    const insertPos = pStyle ? pStyle.end : pPr.openTagEnd;
+    const insertPos = positionForChild(pPr, 'w:numPr');
     const nextXml = pPr.selfClosing
-      ? applyXmlPatches(xml, [{ start: pPr.start, end: pPr.end, replacement: `<w:pPr>${newTag}</w:pPr>` }])
+      ? applyXmlPatches(xml, [{ start: pPr.start, end: pPr.end, replacement: `<w:pPr${pPr.rawAttrs}>${newTag}</w:pPr>` }])
       : applyXmlPatches(xml, [{ start: insertPos, end: insertPos, replacement: newTag }]);
     assertValidXml(nextXml);
     return { xml: nextXml, changed: true };
@@ -3383,9 +3192,7 @@ export function patchResolveSingleTrackChange(
       });
     } else {
       // w:del
-      const restored = inner
-        .replace(/<w:delText(\s[^>]*)?>/g, '<w:t$1>')
-        .replace(/<\/w:delText>/g, '</w:t>');
+      const restored = restoreDeletedText(inner);
       patches.push({
         start: el.start,
         end: el.end,

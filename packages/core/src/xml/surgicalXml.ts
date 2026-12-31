@@ -46,19 +46,25 @@ export function unescapeXml(input: string): string {
       default:
         if (entity.startsWith('#x')) {
           const cp = Number.parseInt(entity.slice(2), 16);
-          return Number.isFinite(cp) ? String.fromCodePoint(cp) : full;
+          return cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : full;
         }
         if (entity.startsWith('#')) {
           const cp = Number.parseInt(entity.slice(1), 10);
-          return Number.isFinite(cp) ? String.fromCodePoint(cp) : full;
+          return cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : full;
         }
         return full;
     }
   });
 }
 
+export function cleanXmlText(input: string): string {
+  // Normalize pasted separators, drop disallowed XML 1.0 controls and isolated surrogates.
+  return input.replace(/\r\n?|\u000b|\u000c/g, '\n')
+    .replace(/[\u0000-\u0008\u000e-\u001f\ud800-\udfff\ufffe\uffff]/gu, '');
+}
+
 export function escapeXmlText(input: string): string {
-  return input
+  return cleanXmlText(input)
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;');
@@ -305,7 +311,8 @@ export function collectDescendants(el: XmlElement, predicate: (node: XmlElement)
   return out;
 }
 
-export function getAttr(el: XmlElement, key: string): string | undefined {
+export function getAttr(el: XmlElement | undefined, key: string): string | undefined {
+  if (!el) return undefined;
   if (key in el.attrs) return el.attrs[key];
   const suffix = ':' + key;
   for (const [k, v] of Object.entries(el.attrs)) {

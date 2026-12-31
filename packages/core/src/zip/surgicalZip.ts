@@ -1,8 +1,40 @@
-import { unzipSync, zipSync, type Zippable } from 'fflate';
+import { strFromU8, unzipSync, zipSync, type Zippable } from 'fflate';
 import { sha256Hex } from '../utils/sha256.js';
 
-const textDecoder = new TextDecoder('utf-8');
+const textDecoder = new TextDecoder('utf-8', { fatal: true });
 const textEncoder = new TextEncoder();
+
+// fflate invokes this only for names without the UTF-8 flag. Chinese ZIP
+// writers may use UTF-8 without a flag, or the legacy GBK code page.
+function decodeFilename(bytes: Uint8Array) {
+  try { return textDecoder.decode(bytes); } catch {
+    try { return new TextDecoder('gb18030', { fatal: true }).decode(bytes); }
+    catch { return strFromU8(bytes, true); }
+  }
+}
+
+function xmlEncoding(bytes?: Uint8Array) {
+  if (!bytes) return 'utf-8';
+  if ((bytes[0] === 0xff && bytes[1] === 0xfe) || (bytes[0] === 60 && bytes[1] === 0)) return 'utf-16le';
+  if ((bytes[0] === 0xfe && bytes[1] === 0xff) || (bytes[0] === 0 && bytes[1] === 60)) return 'utf-16be';
+  return 'utf-8';
+}
+
+/** Retain the source byte order, declaration and BOM on edited parts. */
+export function encodeXmlPart(text: string, original?: Uint8Array): Uint8Array {
+  const encoding = xmlEncoding(original);
+  if (encoding === 'utf-8') {
+    const bom = original?.[0] === 0xef && original[1] === 0xbb && original[2] === 0xbf;
+    return textEncoder.encode(bom ? '\uFEFF' + text : text);
+  }
+  const bom = original?.[0] === 0xff || original?.[0] === 0xfe;
+  const result = new Uint8Array((text.length + Number(bom)) * 2);
+  const view = new DataView(result.buffer);
+  const le = encoding === 'utf-16le';
+  if (bom) view.setUint16(0, 0xfeff, le);
+  for (let i = 0; i < text.length; i++) view.setUint16((i + Number(bom)) * 2, text.charCodeAt(i), le);
+  return result;
+}
 
 export interface SurgicalZipArchive {
   entries: Map<string, Uint8Array>;
@@ -12,7 +44,15 @@ export interface SurgicalZipArchive {
 }
 
 export function openSurgicalZip(bytes: Uint8Array): SurgicalZipArchive {
-  const raw = unzipSync(bytes);
+  const names = new Set<string>();
+  const raw = unzipSync(bytes, {
+    filenameDecoder: decodeFilename,
+    filter: ({ name }) => {
+      if (names.has(name)) throw new Error('文档含有重复的部件路径，无法安全保存 ' + name);
+      names.add(name);
+      return true;
+    },
+  });
   const entries = new Map<string, Uint8Array>();
   const originalHashes = new Map<string, string>();
   const originalOrder: string[] = [];
@@ -35,13 +75,8 @@ export function openSurgicalZip(bytes: Uint8Array): SurgicalZipArchive {
 export function readZipText(archive: SurgicalZipArchive, path: string): string | null {
   const buf = archive.entries.get(path);
   if (!buf) return null;
-  // Strip UTF-8 BOM only if present when decoding, preserving cleanly
-  const text = textDecoder.decode(buf);
-  return text.startsWith('\uFEFF') ? text.slice(1) : text;
-}
-
-export function encodeUtf8(text: string): Uint8Array {
-  return textEncoder.encode(text);
+  const encoding = xmlEncoding(buf);
+  return (encoding === 'utf-8' ? textDecoder : new TextDecoder(encoding, { fatal: true })).decode(buf);
 }
 
 /**
@@ -54,35 +89,14 @@ export function writeSurgicalZip(
   modifiedTextEntries: Map<string, string>,
   addedBinaryEntries?: Map<string, Uint8Array>,
 ): Uint8Array {
-  const payload: Zippable = {};
-
-  for (const path of archive.originalOrder) {
-    if (modifiedTextEntries.has(path)) {
-      payload[path] = [encodeUtf8(modifiedTextEntries.get(path)!), { level: 6 }];
-    } else if (addedBinaryEntries?.has(path)) {
-      const bin = addedBinaryEntries.get(path)!;
-      const isAlreadyCompressed = /\.(png|jpe?g|gif|webp|mp4|zip|emf|wmf|bin)$/i.test(path);
-      payload[path] = [bin, { level: isAlreadyCompressed ? 0 : 6 }];
-    } else {
-      const raw = archive.entries.get(path)!;
-      const isAlreadyCompressed = /\.(png|jpe?g|gif|webp|mp4|zip|emf|wmf|bin)$/i.test(path);
-      payload[path] = [raw, { level: isAlreadyCompressed ? 0 : 6 }];
-    }
-  }
-
-  for (const [path, xml] of modifiedTextEntries.entries()) {
-    if (!archive.entries.has(path)) {
-      payload[path] = [encodeUtf8(xml), { level: 6 }];
-    }
-  }
-
-  if (addedBinaryEntries) {
-    for (const [path, bin] of addedBinaryEntries.entries()) {
-      if (!archive.entries.has(path)) {
-        const isAlreadyCompressed = /\.(png|jpe?g|gif|webp|mp4|zip|emf|wmf|bin)$/i.test(path);
-        payload[path] = [bin, { level: isAlreadyCompressed ? 0 : 6 }];
-      }
-    }
+  const payload: Zippable = Object.create(null);
+  const paths = new Set([...archive.originalOrder, ...modifiedTextEntries.keys(), ...(addedBinaryEntries?.keys() ?? [])]);
+  for (const path of paths) {
+    const xml = modifiedTextEntries.get(path);
+    const original = archive.entries.get(path);
+    const data = xml !== undefined ? encodeXmlPart(xml, original) : addedBinaryEntries?.get(path) ?? original!;
+    const store = data.length === 0 || /\.(png|jpe?g|gif|webp|mp4|zip|emf|wmf|bin)$/i.test(path);
+    payload[path] = [data, { level: store ? 0 : 6 }];
   }
 
   return zipSync(payload);

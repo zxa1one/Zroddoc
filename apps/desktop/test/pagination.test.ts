@@ -1,9 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import type { PageSetup, ParagraphBlock, ParagraphSegment, TableBlock } from '@intact-office/core';
+import type { PageSetup, SectionLayoutInfo, ParagraphBlock, ParagraphSegment, TableBlock } from '@intact-office/core';
 import {
   graphemeBoundaries,
   pageFlows,
   pageGeometry,
+  printPageRules,
+  sectionFlows,
+  tableGroups,
   resolveTableColumnWidths,
   rowGroups,
 } from '../src/components/pagination.js';
@@ -190,5 +193,40 @@ describe('pagination geometry and flow splitting', () => {
     const bounds = graphemeBoundaries(text);
     const pieces = bounds.slice(0, -1).map((start, i) => text.slice(start, bounds[i + 1]));
     expect(pieces).toEqual(['A', '🌍', 'B', '👨‍👩‍👧‍👦', 'C']);
+  });
+});
+
+describe('section and table pagination', () => {
+  const portrait: PageSetup = { widthPt: 612, heightPt: 792, marginTopPt: 36, marginLeftPt: 36,
+    marginBottomPt: 36, marginRightPt: 36, orientation: 'portrait' };
+  const landscape: PageSetup = { ...portrait, widthPt: 792, heightPt: 612, orientation: 'landscape' };
+  const sections: SectionLayoutInfo[] = [portrait,portrait,landscape].map((pageSetup,i) => ({
+    sectionIndex: i, startBlockIndex: i, endBlockIndex: i, startType: i === 0 ? 'nextPage' : 'continuous', pageSetup,
+  }));
+  it('keeps a continuous section on the same page until a geometry change', () => {
+    const paragraphs = ['A','B','C'].map((text,i) =>
+      makeParagraph('p'+i,[{ kind: 'text', text, format: {} }]));
+    const flows = sectionFlows(paragraphs, sections);
+    expect(flows.map(f => f.fragments.map(p => p.sectionIndex))).toEqual([[0,1],[2]]);
+    paragraphs[1].pageBreakBefore = true;
+    expect(sectionFlows(paragraphs,sections).map(f => f.sectionIndex)).toEqual([0,1,2]);
+  });
+  it('prints each section on the correct named sheet including a single-page fallback', () => {
+    const result = printPageRules(sections, portrait);
+    expect(result).toContain('@page zroddoc0 { size: 612pt 792pt; margin: 0; }');
+    expect(result).toContain('@page zroddoc2 { size: 792pt 612pt; margin: 0; }');
+    expect(result).toContain('[data-section-index="2"] { page: zroddoc2; }');
+    expect(printPageRules([],portrait)).toContain('@page zroddoc0');
+  });
+  it('repeats only leading header groups and keeps vertical merges indivisible', () => {
+    const t = makeTable([[{}],[{}],[{ rowSpan: 2 }],[{ vMergedContinuation: true }],[{}]]);
+    t.rows[1].isHeader = true;
+    t.rows[4].isHeader = true;
+    expect(tableGroups(t.rows).map(g => [g.header,g.rows.length])).toEqual([[true,2],[false,2],[false,1]]);
+    t.rows[1].cells[0].rowSpan = 2;
+    expect(tableGroups(t.rows).map(g => [g.header,g.rows.length])).toEqual([[true,1],[false,3],[false,1]]);
+    t.rows[0].isHeader = false;
+    expect(tableGroups(t.rows).some(g => g.header)).toBe(false);
+    expect(tableGroups(t.rows.map(r => ({...r,isHeader:true}))).some(g => g.header)).toBe(false);
   });
 });

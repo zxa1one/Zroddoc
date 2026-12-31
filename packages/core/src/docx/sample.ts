@@ -152,6 +152,7 @@ export function createSampleDocx(): Uint8Array {
           <w:insideV w:val="single" w:sz="4" w:color="E2E8F0"/>
         </w:tblBorders>
       </w:tblPr>
+      <w:tblGrid><w:gridCol w:w="3350"/><w:gridCol w:w="1600"/><w:gridCol w:w="3350"/></w:tblGrid>
       <w:tr>
         <w:trPr><w:tblHeader/></w:trPr>
         <w:tc><w:tcPr><w:shd w:val="clear" w:fill="EFF6FF"/></w:tcPr><w:p><w:r><w:rPr><w:b/><w:color w:val="1D4ED8"/></w:rPr><w:t>模块名称</w:t></w:r></w:p></w:tc>
@@ -161,7 +162,7 @@ export function createSampleDocx(): Uint8Array {
       <w:tr>
         <w:tc><w:p><w:r><w:t>无损 XML 补丁内核</w:t></w:r></w:p></w:tc>
         <w:tc><w:p><w:r><w:t>架构组</w:t></w:r></w:p></w:tc>
-        <w:tc><w:p><w:r><w:rPr><w:color w:val="15803D"/><w:b/></w:rPr><w:t>已完成并验证</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:rPr><w:b/><w:color w:val="15803D"/></w:rPr><w:t>已完成并验证</w:t></w:r></w:p></w:tc>
       </w:tr>
       <w:tr>
         <w:tc><w:p><w:r><w:t>原生修订模式 (Track Changes)</w:t></w:r></w:p></w:tc>
@@ -188,7 +189,9 @@ export function createSampleDocx(): Uint8Array {
             <a:graphic>
               <a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">
                 <pic:pic>
-                  <pic:blipFill><a:blip r:embed="rId5"/></pic:blipFill>
+                  <pic:nvPicPr><pic:cNvPr id="1" name="SampleBadge"/><pic:cNvPicPr/></pic:nvPicPr>
+                  <pic:blipFill><a:blip r:embed="rId5"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>
+                  <pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1524000" cy="457200"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr>
                 </pic:pic>
               </a:graphicData>
             </a:graphic>
@@ -200,7 +203,7 @@ export function createSampleDocx(): Uint8Array {
       <w:headerReference w:type="default" r:id="rId3"/>
       <w:footerReference w:type="default" r:id="rId4"/>
       <w:pgSz w:w="11906" w:h="16838"/>
-      <w:pgMar w:top="1440" w:right="1800" w:bottom="1440" w:left="1800"/>
+      <w:pgMar w:top="1440" w:right="1800" w:bottom="1440" w:left="1800" w:header="720" w:footer="720" w:gutter="0"/>
     </w:sectPr>
   </w:body>
 </w:document>`;

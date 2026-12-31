@@ -2,7 +2,7 @@ import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, shell } from 'e
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { listSnapshots, openSnapshot, TabRecovery, type ParagraphDraft, type Snapshot } from './recovery.js';
+import { writeAtomic, listSnapshots, openSnapshot, TabRecovery, type ParagraphDraft, type Snapshot } from './recovery.js';
 import { listMacFonts, openInFontBook } from './fontManager.js';
 import { resolveCustomSaveTarget } from './saveTarget.js';
 import {
@@ -56,6 +56,8 @@ interface RecentItem {
 }
 
 let mainWindow: BrowserWindow | null = null;
+let quitRequested = false;
+app.on('before-quit', () => { quitRequested = true; });
 let appReady = false;
 let rendererReady = false;
 const openTabs = new Map<string, OpenTab>();
@@ -365,13 +367,6 @@ function newBlankDocument(): WorkspaceStatePayload {
   return addTab(session, null);
 }
 
-function atomicWriteFile(destPath: string, data: Uint8Array): void {
-  const dir = path.dirname(destPath);
-  const tmpPath = path.join(dir, `.intactoffice-tmp-${process.pid}-${Date.now()}.tmp`);
-  fs.writeFileSync(tmpPath, data);
-  fs.renameSync(tmpPath, destPath);
-}
-
 function saveTabToPath(
   tab: OpenTab,
   destPath: string,
@@ -384,7 +379,7 @@ function saveTabToPath(
   if (!report.validZip || !report.untouchedSha256Verified || report.xmlErrors.length > 0) {
     throw new Error(`无损校验未通过，已中止写入以保护原文件：\n${report.xmlErrors.join('\n')}`);
   }
-  atomicWriteFile(destPath, bytes);
+  writeAtomic(destPath, bytes);
   tab.lastSaveReport = report;
   tab.lastSavedPath = destPath;
   tab.filePath = destPath;
@@ -554,7 +549,7 @@ function createWindow(startup = false): void {
     void dialog
       .showMessageBox(mainWindow!, {
         type: 'warning',
-        buttons: ['返回保存', '放弃全部修改并退出'],
+        buttons: ['返回保存', quitRequested ? '放弃全部修改并退出' : '放弃全部修改并关闭窗口'],
         defaultId: 0,
         cancelId: 0,
         message: `还有 ${dirtyTabs.length} 个文档未保存`,
@@ -564,8 +559,16 @@ function createWindow(startup = false): void {
         if (res.response === 1) {
           for (const t of dirtyTabs) t.recovery.clear();
           forceQuitConfirmed = true;
-          mainWindow?.close();
+          // preventDefault cancelled the original app.quit(). Resume it only
+          // after explicit discard. A red window button closes just the window.
+          if (quitRequested) app.quit();
+          else win.close();
+        } else {
+          quitRequested = false;
         }
+      }).catch(error => {
+        quitRequested = false;
+        console.error('无法确认关闭文档', error);
       }).finally(() => { confirmingClose = false; });
   });
 
@@ -623,7 +626,7 @@ function buildAppMenu(): void {
         { role: 'cut', label: '剪切' },
         { role: 'copy', label: '拷贝' },
         { role: 'paste', label: '粘贴' },
-        { role: 'selectAll', label: '全选' },
+        { label: '全选', accelerator: 'CmdOrCtrl+A', click: () => sendCmd('selectAll') },
         { type: 'separator' },
         { label: '查找与无损替换…', accelerator: 'CmdOrCtrl+F', click: () => sendCmd('find') },
       ],
@@ -742,6 +745,20 @@ function registerIpcHandlers(): void {
     return { ...result, workspace: getWorkspacePayload() };
   });
 
+  // Renderer resolves which editor owns focus. Keep native clipboard and
+  // undo operations scoped to the main window and a small fixed command set.
+  ipcMain.on('editor:native', (event, cmd: string) => {
+    if (event.sender !== mainWindow?.webContents || event.senderFrame !== event.sender.mainFrame) return;
+    switch (cmd) {
+      case 'paste': event.sender.paste(); break;
+      case 'cut': event.sender.cut(); break;
+      case 'copy': event.sender.copy(); break;
+      case 'selectAll': event.sender.selectAll(); break;
+      case 'undo': event.sender.undo(); break;
+      case 'redo': event.sender.redo(); break;
+    }
+  });
+
   ipcMain.handle('doc:undo', () => {
     const tab = getActiveTab();
     if (tab) {
@@ -763,8 +780,9 @@ function registerIpcHandlers(): void {
   ipcMain.handle('doc:reset-all', () => {
     const tab = getActiveTab();
     if (tab) {
-      tab.session.resetAllChanges();
       tab.recovery.setDraft(null);
+      tab.session.resetAllChanges();
+      tab.recovery.changed();
     }
     return getWorkspacePayload();
   });
@@ -924,10 +942,10 @@ function registerIpcHandlers(): void {
 
     const pdfBuf = await mainWindow.webContents.printToPDF({
       printBackground: true,
-      pageSize: { width: doc.pageSetup.widthPt / 72, height: doc.pageSetup.heightPt / 72 },
+      preferCSSPageSize: true,
       margins: { top: 0, bottom: 0, left: 0, right: 0 },
     });
-    fs.writeFileSync(finalPdfPath, pdfBuf);
+    writeAtomic(finalPdfPath, pdfBuf);
     shell.showItemInFolder(finalPdfPath);
     return { pdfPath: finalPdfPath };
   });

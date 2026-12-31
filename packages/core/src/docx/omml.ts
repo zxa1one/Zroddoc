@@ -1,4 +1,4 @@
-import { escapeXmlText, findChild, findChildren, getAttr, type XmlElement } from '../xml/surgicalXml.js';
+import { escapeXmlAttr, escapeXmlText, findChild, findChildren, getAttr, type XmlElement } from '../xml/surgicalXml.js';
 
 /**
  * Pure TypeScript OMML (<m:oMath> / <m:oMathPara>) -> Semantic HTML renderer.
@@ -20,7 +20,10 @@ function renderOmmlNode(node: XmlElement): string {
     if (!text) return '';
     // Keep operators/digits upright, italicize single Latin variables
     const escaped = escapeXmlText(text);
-    const isPlain = /^[0-9.,+\-−=<>≤≥≠±×÷·()[\]{}\s:;]+$/.test(text);
+    const props = findChild(node, 'm:rPr');
+    const normal = props && findChild(props, 'm:nor');
+    const isPlain = Boolean(normal && !/^(0|false|off)$/.test(getAttr(normal, 'val') ?? '')) ||
+      /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(text) || /^[0-9.,+\-−=<>≤≥≠±×÷·()[\]{}\s:;]+$/.test(text);
     return isPlain
       ? `<span class="omml-op">${escaped}</span>`
       : `<span class="omml-var">${escaped}</span>`;
@@ -120,14 +123,17 @@ function renderOmmlNode(node: XmlElement): string {
   if (ln === 'acc') {
     const pr = findChild(node, 'accPr');
     const chrEl = pr ? findChild(pr, 'chr') : undefined;
-    const acc = escapeXmlText((chrEl ? getAttr(chrEl, 'val') : undefined) || '̂');
+    const acc = escapeXmlAttr((chrEl ? getAttr(chrEl, 'val') : undefined) || '̂');
     const e = findChild(node, 'e');
     return `<span class="omml-acc" data-acc="${acc}">${e ? renderChildren(e) : ''}</span>`;
   }
 
   if (ln === 'bar') {
     const e = findChild(node, 'e');
-    return `<span class="omml-bar">${e ? renderChildren(e) : ''}</span>`;
+    const props = findChild(node, 'barPr');
+    const pos = props && findChild(props, 'pos');
+    const bottom = pos && getAttr(pos, 'val') === 'bot';
+    return `<span class="omml-bar${bottom ? ' omml-bar-bottom' : ''}">${e ? renderChildren(e) : ''}</span>`;
   }
 
   if (ln === 'func') {
@@ -139,7 +145,12 @@ function renderOmmlNode(node: XmlElement): string {
   if (ln === 'limLow' || ln === 'limUpp') {
     const e = findChild(node, 'e');
     const lim = findChild(node, 'lim');
-    return `<span class="omml-lim">${e ? renderChildren(e) : ''}<span class="omml-lim-sub">${lim ? renderChildren(lim) : ''}</span></span>`;
+    return `<span class="omml-lim${ln === 'limUpp' ? ' omml-upper' : ''}">${e ? renderChildren(e) : ''}<span class="omml-lim-sub">${lim ? renderChildren(lim) : ''}</span></span>`;
+  }
+
+  if (ln === 'eqArr') {
+    return '<span class="omml-array">' + findChildren(node, 'e')
+      .map(e => '<span>' + renderChildren(e) + '</span>').join('') + '</span>';
   }
 
   if (ln.endsWith('Pr')) return '';
