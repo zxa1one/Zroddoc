@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="./apps/desktop/build/icon.png" width="104" height="104" alt="Zroddoc 应用图标" />
+  <img src="./apps/desktop/build/icon.png" width="104" height="104" alt="Zroddoc 深色底红色折纸 Z 图标" />
 </p>
 
 <h1 align="center">Zroddoc</h1>
@@ -10,8 +10,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/zxa1one/Zroddoc/releases/download/v1.0.7/Zroddoc-1.0.7-arm64.dmg"><strong>下载 macOS 安装包 · v1.0.7 · Apple Silicon</strong></a>
-  &nbsp; · &nbsp; <a href="https://github.com/zxa1one/Zroddoc/releases/tag/v1.0.7">更新记录</a>
+  <a href="https://github.com/zxa1one/Zroddoc/releases/download/v1.0.8/Zroddoc-1.0.8-arm64.dmg"><strong>下载 macOS 安装包 · v1.0.8 · Apple Silicon</strong></a>
+  &nbsp; · &nbsp; <a href="https://github.com/zxa1one/Zroddoc/releases/tag/v1.0.8">更新记录</a>
   &nbsp; · &nbsp; <a href="https://github.com/zxa1one/Zroddoc/issues">反馈问题</a>
 </p>
 
@@ -24,7 +24,7 @@
 
 ## 下载与安装
 
-1. 下载 [Zroddoc-1.0.7-arm64.dmg](https://github.com/zxa1one/Zroddoc/releases/download/v1.0.7/Zroddoc-1.0.7-arm64.dmg)。此安装包适用于 **Apple 芯片 Mac**，不含 Intel 版本。
+1. 下载 [Zroddoc-1.0.8-arm64.dmg](https://github.com/zxa1one/Zroddoc/releases/download/v1.0.8/Zroddoc-1.0.8-arm64.dmg)。此安装包适用于 **Apple 芯片 Mac**，不含 Intel 版本。
 2. 打开磁盘映像，将 **Zroddoc** 拖到「应用程序」。更新前请先保存文档并退出旧版。
 3. 从「应用程序」启动，按 `⌘O` 选取文件，或将 `.docx`、`.docm` 拖到启动页。首次处理重要文档时，建议按 `⌘⇧S` 另存副本。
 
@@ -33,17 +33,21 @@
 <details>
 <summary>校验下载文件（SHA-256）</summary>
 
-将 [校验文件](https://github.com/zxa1one/Zroddoc/releases/download/v1.0.7/Zroddoc-1.0.7-arm64.dmg.sha256) 和 DMG 放在同一目录，保留原文件名。在该目录打开终端，运行以下命令。
+将 [校验文件](https://github.com/zxa1one/Zroddoc/releases/download/v1.0.8/Zroddoc-1.0.8-arm64.dmg.sha256) 和 DMG 放在同一目录，保留原文件名。在该目录打开终端，运行以下命令。
 
 ```sh
-shasum -a 256 -c Zroddoc-1.0.7-arm64.dmg.sha256
+shasum -a 256 -c Zroddoc-1.0.8-arm64.dmg.sha256
 ```
 
-输出 `Zroddoc-1.0.7-arm64.dmg: OK` 表示文件与此版本发布的校验值一致。
+输出 `Zroddoc-1.0.8-arm64.dmg: OK` 表示文件与此版本发布的校验值一致。
 
 </details>
 
-## 这版改进了什么
+## v1.0.8 更新
+
+Zroddoc 换上了深蓝黑底、红色折纸 Z 的新图标。应用、安装镜像和仓库首页使用同一套图标。本次更新仅调整图标和版本信息，文档编辑与保存方式和 v1.0.7 一致。
+
+## 使用亮点
 
 - **改一处文字，保留周围格式。** 修复删除软换行、制表符时内容回弹，以及同一段内多处替换导致中间格式丢失的问题。跨段选中后可以切换加粗、斜体和下划线，取消中文输入时保留原选区。
 - **处理多节报告。** 显示首页及奇偶页不同的页眉页脚、动态页码、目录前导点和参考文献悬挂缩进。长表格可按原文设置重复表头，导出 PDF 时各节保留独立纸张尺寸和方向。
@@ -92,7 +96,7 @@ npm run build
 npm --workspace=@intact-office/desktop run start
 ```
 
-v1.0.7 包含 **29 个测试文件、172 项测试**。核心读写逻辑位于 [packages/core](./packages/core)，桌面界面和文件操作位于 [apps/desktop](./apps/desktop)。
+v1.0.8 包含 **29 个测试文件、172 项测试**。核心读写逻辑位于 [packages/core](./packages/core)，桌面界面和文件操作位于 [apps/desktop](./apps/desktop)。
 
 <details>
 <summary>打包 macOS 应用与自定义封面</summary>

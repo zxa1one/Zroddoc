@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-label="Zroddoc">
+  <defs>
+    <linearGradient id="ink" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#17232e"/>
+      <stop offset="1" stop-color="#0c141d"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#424e5b"/>
+      <stop offset="1" stop-color="#18232c"/>
+    </linearGradient>
+    <linearGradient id="red" x1="0" y1="0" x2="0.25" y2="1">
+      <stop stop-color="#ff5561"/>
+      <stop offset="0.55" stop-color="#ff4655"/>
+      <stop offset="1" stop-color="#fa384b"/>
+    </linearGradient>
+    <linearGradient id="fold" x1="0" y1="0" x2="1" y2="0">
+      <stop stop-color="#b41d36"/>
+      <stop offset="1" stop-color="#f9394c"/>
+    </linearGradient>
+    <path id="tile" d="M300 100H724C792 100 830 107 867 135C878 143 881 146 889 157C917 194 924 232 924 300V724C924 792 917 830 889 867C881 878 878 881 867 889C830 917 792 924 724 924H300C232 924 194 917 157 889C146 881 143 878 135 867C107 830 100 792 100 724V300C100 232 107 194 135 157C143 146 146 143 157 135C194 107 232 100 300 100Z"/>
+    <filter id="shadow" x="-15%" y="-15%" width="130%" height="135%">
+      <feGaussianBlur stdDeviation="18"/>
+    </filter>
+  </defs>
+  <use href="#tile" y="15" fill="#000" opacity=".26" filter="url(#shadow)"/>
+  <use href="#tile" fill="url(#ink)" stroke="url(#rim)" stroke-width="2.5"/>
+  <path fill="url(#fold)" d="M404 379H590L505 452Z"/>
+  <path fill="url(#fold)" d="M404 379H590L505 452Z" transform="rotate(180 512 512)"/>
+  <path fill="url(#red)" d="M332 260H799L776 366L448 640H778L692 764H225L248 658L576 384H246Z"/>
+</svg>
